@@ -17,6 +17,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::core::Value;
+
 /// A source breakpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Breakpoint {
@@ -82,6 +84,49 @@ pub enum DebugCommand {
     Pause,
     /// Terminate debugging.
     Stop,
+}
+
+/// One executed statement recorded by the interpreter.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraceEntry {
+    pub line: usize,
+    /// Routine containing the statement (`None` for the module body).
+    pub routine: Option<String>,
+    /// 0-based call depth.
+    pub depth: usize,
+    /// Variables of the innermost frame at that moment.
+    pub locals: BTreeMap<String, Value>,
+}
+
+/// Post-mortem execution trace: the debugger UI can step forward/back through
+/// the statements and inspect the variables of each step.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DebugTrace {
+    pub entries: Vec<TraceEntry>,
+}
+
+impl DebugTrace {
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn entry(&self, index: usize) -> Option<&TraceEntry> {
+        self.entries.get(index)
+    }
+
+    /// Executed lines in order.
+    pub fn lines(&self) -> Vec<usize> {
+        self.entries.iter().map(|e| e.line).collect()
+    }
+
+    /// Entries executed at `line`.
+    pub fn at_line(&self, line: usize) -> Vec<&TraceEntry> {
+        self.entries.iter().filter(|e| e.line == line).collect()
+    }
 }
 
 /// Debugger state.

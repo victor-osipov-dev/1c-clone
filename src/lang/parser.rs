@@ -204,6 +204,11 @@ impl Parser {
     }
 
     fn parse_stmt(&mut self) -> PResult<Stmt> {
+        let line = self.line();
+        Ok(Stmt::Located(line, Box::new(self.parse_stmt_inner()?)))
+    }
+
+    fn parse_stmt_inner(&mut self) -> PResult<Stmt> {
         if self.eat_kw(Kw::Var) {
             let names = self.parse_name_list()?;
             self.eat(&Tok::Semicolon);

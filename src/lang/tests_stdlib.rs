@@ -55,6 +55,38 @@ fn server_cannot_call_client_routine() {
 }
 
 #[test]
+fn trace_records_statements_lines_and_locals() {
+    let trace = super::trace_module(
+        "А = 1;\nПроцедура Удвоить(Значение)\n\tРезультат = Значение * 2;\n\tВозврат Результат;\nКонецПроцедуры\nБ = Удвоить(А);",
+    )
+    .expect("trace module");
+
+    assert!(!trace.is_empty());
+    assert_eq!(trace.entries[0].line, 1);
+    assert_eq!(trace.entries[0].routine, None);
+    assert_eq!(trace.entries[0].depth, 0);
+
+    let inside: Vec<&super::TraceEntry> = trace
+        .entries
+        .iter()
+        .filter(|e| e.routine.as_deref() == Some("Удвоить"))
+        .collect();
+    assert!(inside.len() >= 2, "{:?}", trace);
+    assert_eq!(inside[0].depth, 1);
+    assert_eq!(
+        inside[0].locals.get("значение"),
+        Some(&Value::Number(1.0))
+    );
+
+    assert_eq!(trace.lines().first(), Some(&1));
+    assert!(trace.lines().contains(&6));
+    assert!(!trace.at_line(3).is_empty());
+    assert!(trace.at_line(99).is_empty());
+    assert!(trace.entry(0).is_some());
+    assert!(trace.entry(10_000).is_none());
+}
+
+#[test]
 fn string_utility_functions() {
     let res = run_module(
         r#"Стр = "первая" + Символ(10) + "вторая" + Символ(10) + "третья";

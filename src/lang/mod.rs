@@ -30,6 +30,21 @@ pub use check::{
     is_valid_module, procedure_contexts, ContextIssue, Diagnostic, ModuleDiagnostic,
     ProcedureContext, ProcedureContextInfo,
 };
+pub use debug::{
+    Breakpoint, DebugCommand, DebugPosition, DebugTrace, Debugger, Pause, PauseReason, StackFrame,
+    StepMode, TraceEntry,
+};
+
+/// Parse and execute a 1C module, recording a [`DebugTrace`] of every
+/// executed statement (line, routine, depth and local variables) for
+/// post-mortem stepping in the debugger.
+pub fn trace_module(source: &str) -> Result<DebugTrace, LangError> {
+    let module = parse_module(source).map_err(LangError::Parse)?;
+    let mut interp = Interp::new();
+    interp.enable_trace();
+    interp.run(&module)?;
+    Ok(interp.take_trace())
+}
 
 /// Parse and execute a 1C module; returns printed messages and global variables.
 pub fn run_module(source: &str) -> Result<RunResult, LangError> {

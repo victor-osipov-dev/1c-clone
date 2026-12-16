@@ -13,6 +13,7 @@
 //! Identifiers and builtins are matched case-insensitively (1C rule).
 
 use super::ast::*;
+use super::debug::{DebugTrace, TraceEntry};
 use crate::core::{CatalogItem, Db, DocumentObject, Ref, Value};
 use crate::meta::{MetadataObject, ObjectKind, TypeDef};
 use crate::query::QueryResult as EngineQueryResult;
@@ -281,6 +282,10 @@ pub struct Interp {
     /// Directives of the routines being executed (innermost last); `None`
     /// for code without a declared context (module body).
     routine_stack: Vec<Option<RoutineDirective>>,
+    /// Name of the running routine (`None` in the module body).
+    current_routine: Option<String>,
+    /// Executed statements when tracing is enabled.
+    trace: Option<Vec<TraceEntry>>,
 }
 
 impl Default for Interp {
@@ -310,6 +315,8 @@ impl Interp {
             value_table_rows: Vec::new(),
             context: RoutineDirective::Server,
             routine_stack: Vec::new(),
+            current_routine: None,
+            trace: None,
         }
     }
 
@@ -320,6 +327,24 @@ impl Interp {
 
     pub fn context(&self) -> RoutineDirective {
         self.context
+    }
+
+    /// Starts recording executed statements (see [`DebugTrace`]).
+    pub fn enable_trace(&mut self) {
+        if self.trace.is_none() {
+            self.trace = Some(Vec::new());
+        }
+    }
+
+    pub fn is_tracing(&self) -> bool {
+        self.trace.is_some()
+    }
+
+    /// Stops tracing and returns the recorded steps.
+    pub fn take_trace(&mut self) -> DebugTrace {
+        DebugTrace {
+            entries: self.trace.take().unwrap_or_default(),
+        }
     }
 
     pub fn into_result(mut self) -> RunResult {
@@ -739,6 +764,30 @@ impl Interp {
     fn exec_stmt(&mut self, stmt: &Stmt) -> Result<Flow, LangError> {
         self.tick()?;
         match stmt {
+            Stmt::Located(line, inner) => {
+                if self.trace.is_some() {
+                    let locals: BTreeMap<String, Value> = self
+                        .frames
+                        .last()
+                        .map(|frame| {
+                            frame
+                                .iter()
+                                .map(|(name, value)| (name.clone(), value.clone()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let entry = TraceEntry {
+                        line: *line,
+                        routine: self.current_routine.clone(),
+                        depth: self.frames.len().saturating_sub(1),
+                        locals,
+                    };
+                    if let Some(trace) = self.trace.as_mut() {
+                        trace.push(entry);
+                    }
+                }
+                self.exec_stmt(inner)
+            }
             Stmt::VarDecl(names) => {
                 for n in names {
                     self.declare(n);
@@ -1324,6 +1373,7 @@ impl Interp {
         let key = norm(name);
         if let Some(f) = self.funcs.get(&key).cloned() {
             let previous_context = self.enter_routine(name, &f)?;
+            let previous_routine = self.current_routine.replace(name.to_string());
             let mut frame = HashMap::new();
             for (i, p) in f.params.iter().enumerate() {
                 frame.insert(norm(p), args.get(i).cloned().unwrap_or(Value::Undefined));
@@ -1332,6 +1382,7 @@ impl Interp {
             let result = self.exec_block(&f.body);
             self.frames.pop();
             self.routine_stack.pop();
+            self.current_routine = previous_routine;
             if let Some(previous) = previous_context {
                 self.context = previous;
             }

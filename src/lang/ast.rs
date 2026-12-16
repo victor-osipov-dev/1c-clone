@@ -77,6 +77,9 @@ pub enum LValue {
 
 #[derive(Debug, Clone)]
 pub enum Stmt {
+    /// A statement with its 1-based source line (the parser wraps every
+    /// statement); the interpreter unwraps it and can trace execution.
+    Located(usize, Box<Stmt>),
     VarDecl(Vec<String>),
     Assign {
         target: LValue,
