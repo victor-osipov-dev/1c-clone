@@ -43,6 +43,7 @@
 mod lexer;
 mod parser;
 mod exec;
+pub mod dcs;
 
 use crate::core::{Db, Value};
 use std::collections::BTreeMap;
