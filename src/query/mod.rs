@@ -1,11 +1,14 @@
 //! 1C query language engine.
 //!
 //! Self-contained lexer/parser/executor over `core::Db`. Sources: catalogs,
-//! documents, document tabular sections, registers, register balance virtual
-//! tables (`ОстаткиТоваров.Остатки[(Период)]`,
-//! `РегистрНакопления.ОстаткиТоваров.Остатки[(Период)]`) and INNER / LEFT /
-//! RIGHT / FULL joins (including chained joins) plus comma-separated
-//! (cross) sources. Supports `ВЫБРАТЬ`/`SELECT`, `РАЗЛИЧНЫЕ`/`DISTINCT`,
+//! documents, document tabular sections, registers, register virtual tables
+//! (`ОстаткиТоваров.Остатки[(Период)]` and
+//! `ОстаткиТоваров.Обороты[(Начало, Конец)]`, also prefixed with
+//! `РегистрНакопления.`/`AccumulationRegister.`) and INNER / LEFT / RIGHT /
+//! FULL joins (including chained joins) plus comma-separated (cross) sources.
+//! Turnover bounds are inclusive to the second and may be omitted
+//! (`Обороты(, Конец)`); a third "periodicity" argument is not supported
+//! (modeled restriction). Supports `ВЫБРАТЬ`/`SELECT`, `РАЗЛИЧНЫЕ`/`DISTINCT`,
 //! `ПЕРВЫЕ`/`TOP`, arithmetic, aggregates (`СУММА`/`SUM`, `КОЛИЧЕСТВО`/`COUNT`,
 //! `МАКСИМУМ`/`MAX`, `МИНИМУМ`/`MIN`, `СРЕДНЕЕ`/`AVG`), `СГРУППИРОВАТЬ ПО`/
 //! `GROUP BY`, `ИМЕЮЩИЕ`/`HAVING`, `ГДЕ`/`WHERE` (with `В`/`IN`,

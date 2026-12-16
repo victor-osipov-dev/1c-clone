@@ -465,8 +465,18 @@ fn build_tabular_source(
     source
 }
 
-fn is_balance_table_name(name: &str) -> bool {
-    matches!(name.to_lowercase().as_str(), "остатки" | "balances")
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VirtualTableKind {
+    Balance,
+    Turnover,
+}
+
+fn virtual_table_kind(name: &str) -> Option<VirtualTableKind> {
+    match name.to_lowercase().as_str() {
+        "остатки" | "balances" => Some(VirtualTableKind::Balance),
+        "обороты" | "turnovers" => Some(VirtualTableKind::Turnover),
+        _ => None,
+    }
 }
 
 fn is_register_prefix(name: &str) -> bool {
@@ -476,13 +486,24 @@ fn is_register_prefix(name: &str) -> bool {
     )
 }
 
-fn balance_namespaces(register_name: &str, alias: Option<&str>) -> Vec<String> {
+fn virtual_namespaces(
+    register_name: &str,
+    alias: Option<&str>,
+    kind: VirtualTableKind,
+) -> Vec<String> {
     let lower_reg = register_name.to_lowercase();
+    let (ru, en) = match kind {
+        VirtualTableKind::Balance => ("остатки", "balances"),
+        VirtualTableKind::Turnover => ("обороты", "turnovers"),
+    };
     let mut names = vec![
         lower_reg.clone(),
-        "остатки".to_string(),
-        format!("{}.остатки", lower_reg),
-        format!("регистрнакопления.{}.остатки", lower_reg),
+        ru.to_string(),
+        en.to_string(),
+        format!("{}.{}", lower_reg, ru),
+        format!("{}.{}", lower_reg, en),
+        format!("регистрнакопления.{}.{}", lower_reg, ru),
+        format!("accumulationregister.{}.{}", lower_reg, en),
     ];
     if let Some(a) = alias {
         let lower = a.to_lowercase();
@@ -510,21 +531,54 @@ fn period_key_from_expr(expr: &Expr, env: &EvalEnv) -> Result<i64, QueryError> {
     }
 }
 
-fn build_balance_source(
+fn optional_period_arg(
+    args: &[Option<Expr>],
+    index: usize,
+    env: &EvalEnv,
+) -> Result<Option<i64>, QueryError> {
+    match args.get(index) {
+        Some(Some(e)) => Ok(Some(period_key_from_expr(e, env)?)),
+        _ => Ok(None),
+    }
+}
+
+fn movement_period_key(db: &Db, movement: &Movement) -> Option<i64> {
+    let doc = db.document(&movement.registrar.object, &movement.registrar.key)?;
+    if doc.date.trim().is_empty() {
+        return None;
+    }
+    parse_date_key(&doc.date)
+}
+
+fn build_virtual_source(
     db: &Db,
     register: &MetadataObject,
     alias: Option<&str>,
-    args: &[Expr],
+    args: &[Option<Expr>],
     env: &EvalEnv,
+    kind: VirtualTableKind,
 ) -> Result<SourceData, QueryError> {
-    if args.len() > 1 {
-        return Err(QueryError::Unsupported(
-            "virtual balance table accepts at most one period argument".into(),
-        ));
-    }
-    let period = match args.first() {
-        Some(e) => Some(period_key_from_expr(e, env)?),
-        None => None,
+    let (balance_period, start_key, end_key) = match kind {
+        VirtualTableKind::Balance => {
+            if args.len() > 1 {
+                return Err(QueryError::Unsupported(
+                    "virtual balance table accepts at most one period argument".into(),
+                ));
+            }
+            (optional_period_arg(args, 0, env)?, None, None)
+        }
+        VirtualTableKind::Turnover => {
+            if args.len() > 2 {
+                return Err(QueryError::Unsupported(
+                    "virtual turnover table accepts at most two period arguments".into(),
+                ));
+            }
+            (
+                None,
+                optional_period_arg(args, 0, env)?,
+                optional_period_arg(args, 1, env)?,
+            )
+        }
     };
 
     let dim_names: Vec<String> = register
@@ -543,7 +597,7 @@ fn build_balance_source(
     for r in &resource_names {
         push_unique(&mut base_names, r);
     }
-    let ns_names = balance_namespaces(&register.name, alias);
+    let ns_names = virtual_namespaces(&register.name, alias, kind);
     let mut schema = SourceSchema::default();
     for n in &base_names {
         schema.add_bare_name(n);
@@ -562,20 +616,33 @@ fn build_balance_source(
     // composition). Groups preserve first-seen movement order.
     let mut groups: Vec<(Vec<Value>, Vec<f64>)> = Vec::new();
     for movement in db.register_movements(&register.name) {
-        if let Some(period_key) = period {
-            let Some(doc) =
-                db.document(&movement.registrar.object, &movement.registrar.key)
-            else {
-                continue;
-            };
-            if doc.date.trim().is_empty() {
-                continue;
+        match kind {
+            VirtualTableKind::Balance => {
+                if let Some(period_key) = balance_period {
+                    let Some(doc_key) = movement_period_key(db, movement) else {
+                        continue;
+                    };
+                    if doc_key > period_key {
+                        continue;
+                    }
+                }
             }
-            let Some(doc_key) = parse_date_key(&doc.date) else {
-                continue;
-            };
-            if doc_key > period_key {
-                continue;
+            VirtualTableKind::Turnover => {
+                if start_key.is_some() || end_key.is_some() {
+                    let Some(doc_key) = movement_period_key(db, movement) else {
+                        continue;
+                    };
+                    if let Some(start) = start_key {
+                        if doc_key < start {
+                            continue;
+                        }
+                    }
+                    if let Some(end) = end_key {
+                        if doc_key > end {
+                            continue;
+                        }
+                    }
+                }
             }
         }
         let dim_values: Vec<Value> = dim_names
@@ -659,38 +726,41 @@ fn build_source(env: &EvalEnv, src: &SourceRef) -> Result<SourceData, QueryError
     }
     let db = env.db;
     let full = src.path.join(".");
-    // Virtual balance tables for accumulation registers:
-    // `ОстаткиТоваров.Остатки[(Период)]` and
-    // `РегистрНакопления.ОстаткиТоваров.Остатки[(Период)]`.
-    if src.path.len() == 2 && is_balance_table_name(&src.path[1]) {
-        if let Some(obj) = find_object(db, &src.path[0]) {
-            if obj.kind == ObjectKind::AccumulationRegister {
-                return build_balance_source(
-                    db,
-                    obj,
-                    src.alias.as_deref(),
-                    &src.args,
-                    env,
-                );
+    // Virtual tables for accumulation registers:
+    // `ОстаткиТоваров.Остатки[(Период)]` / `.Обороты[(Начало, Конец)]` and
+    // `РегистрНакопления.ОстаткиТоваров.<virtual table>`.
+    if src.path.len() == 2 {
+        if let Some(kind) = virtual_table_kind(&src.path[1]) {
+            if let Some(obj) = find_object(db, &src.path[0]) {
+                if obj.kind == ObjectKind::AccumulationRegister {
+                    return build_virtual_source(
+                        db,
+                        obj,
+                        src.alias.as_deref(),
+                        &src.args,
+                        env,
+                        kind,
+                    );
+                }
             }
         }
     }
-    if src.path.len() == 3
-        && is_register_prefix(&src.path[0])
-        && is_balance_table_name(&src.path[2])
-    {
-        let obj = find_object(db, &src.path[1])
-            .ok_or_else(|| QueryError::UnknownTable(full.clone()))?;
-        if obj.kind != ObjectKind::AccumulationRegister {
-            return Err(QueryError::UnknownTable(full));
+    if src.path.len() == 3 && is_register_prefix(&src.path[0]) {
+        if let Some(kind) = virtual_table_kind(&src.path[2]) {
+            let obj = find_object(db, &src.path[1])
+                .ok_or_else(|| QueryError::UnknownTable(full.clone()))?;
+            if obj.kind != ObjectKind::AccumulationRegister {
+                return Err(QueryError::UnknownTable(full));
+            }
+            return build_virtual_source(
+                db,
+                obj,
+                src.alias.as_deref(),
+                &src.args,
+                env,
+                kind,
+            );
         }
-        return build_balance_source(
-            db,
-            obj,
-            src.alias.as_deref(),
-            &src.args,
-            env,
-        );
     }
     if !src.args.is_empty() {
         return Err(QueryError::Unsupported(format!(
@@ -1711,7 +1781,9 @@ fn collect_source_subqueries(
     out: &mut HashMap<usize, Vec<Value>>,
 ) -> Result<(), QueryError> {
     for arg in &src.args {
-        collect_expr_subqueries(arg, db, params, out)?;
+        if let Some(arg) = arg {
+            collect_expr_subqueries(arg, db, params, out)?;
+        }
     }
     if let Some(sub) = &src.subquery {
         collect_subqueries(sub, db, params, out)?;

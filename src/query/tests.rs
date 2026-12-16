@@ -1594,3 +1594,121 @@ fn subquery_errors_propagate() {
     let unclosed = execute(&db, "ВЫБРАТЬ * ИЗ (ВЫБРАТЬ Код ИЗ Номенклатура КАК Т", &params(&[]));
     assert!(matches!(unclosed, Err(QueryError::Syntax(_))));
 }
+
+#[test]
+fn turnover_virtual_table_period_bounds() {
+    let mut db = demo_db();
+    db.post_document("Заказы", "00000002").unwrap();
+
+    let nom1 = Value::Ref(Ref::new("Номенклатура", "000000001"));
+    let nom2 = Value::Ref(Ref::new("Номенклатура", "000000002"));
+
+    // No arguments: all movements (doc1 + posted doc2).
+    let all = execute(
+        &db,
+        "ВЫБРАТЬ Номенклатура, Количество ИЗ ОстаткиТоваров.Обороты УПОРЯДОЧИТЬ ПО Номенклатура",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(all.columns, vec!["Номенклатура", "Количество"]);
+    assert_eq!(
+        all.rows,
+        vec![
+            vec![nom1.clone(), Value::Number(4.0)],
+            vec![nom2.clone(), Value::Number(4.0)],
+        ]
+    );
+
+    // Explicit period: only January movements (posted doc2).
+    let january = execute(
+        &db,
+        "ВЫБРАТЬ О.Номенклатура, О.Количество ИЗ РегистрНакопления.ОстаткиТоваров.Обороты('20270101', '20270131') КАК О УПОРЯДОЧИТЬ ПО О.Номенклатура",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        january.rows,
+        vec![
+            vec![nom1.clone(), Value::Number(2.0)],
+            vec![nom2.clone(), Value::Number(4.0)],
+        ]
+    );
+
+    // Omitted start: only doc1 (31.12.2026 23:00).
+    let early = execute(
+        &db,
+        "ВЫБРАТЬ Номенклатура, Количество ИЗ ОстаткиТоваров.Обороты(, '20270101')",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(early.rows, vec![vec![nom1.clone(), Value::Number(2.0)]]);
+
+    // Omitted end: only doc2 (02.01.2027 10:00).
+    let late = execute(
+        &db,
+        "ВЫБРАТЬ Номенклатура, Количество ИЗ ОстаткиТоваров.Обороты('20270101', ) УПОРЯДОЧИТЬ ПО Номенклатура",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        late.rows,
+        vec![
+            vec![nom1.clone(), Value::Number(2.0)],
+            vec![nom2.clone(), Value::Number(4.0)],
+        ]
+    );
+
+    // Bounds are inclusive to the second.
+    let exact = execute(
+        &db,
+        "ВЫБРАТЬ Номенклатура, Количество ИЗ ОстаткиТоваров.Обороты('20261231230000', '20261231230000')",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(exact.rows, vec![vec![nom1.clone(), Value::Number(2.0)]]);
+
+    // Reversed bounds yield no rows.
+    let reversed = execute(
+        &db,
+        "ВЫБРАТЬ * ИЗ ОстаткиТоваров.Обороты('20270201', '20270101')",
+        &params(&[]),
+    )
+    .unwrap();
+    assert!(reversed.rows.is_empty());
+
+    // English virtual table name and parameter expression.
+    let p = params(&[("Начало", Value::String("01.01.2027".into()))]);
+    let english = execute(
+        &db,
+        "ВЫБРАТЬ Количество ИЗ ОстаткиТоваров.Turnovers(&Начало, '20270131') УПОРЯДОЧИТЬ ПО Номенклатура",
+        &params(&[]),
+    );
+    assert!(matches!(english, Err(QueryError::Unsupported(_))));
+    let param = execute(
+        &db,
+        "ВЫБРАТЬ Номенклатура, Количество ИЗ ОстаткиТоваров.Обороты(&Начало, '20270131') УПОРЯДОЧИТЬ ПО Номенклатура",
+        &p,
+    )
+    .unwrap();
+    assert_eq!(
+        param.rows,
+        vec![
+            vec![nom1.clone(), Value::Number(2.0)],
+            vec![nom2.clone(), Value::Number(4.0)],
+        ]
+    );
+
+    // Arity checks.
+    let too_many_balance = execute(
+        &db,
+        "ВЫБРАТЬ * ИЗ ОстаткиТоваров.Остатки('20270101', '20270131')",
+        &params(&[]),
+    );
+    assert!(matches!(too_many_balance, Err(QueryError::Unsupported(_))));
+    let too_many_turnover = execute(
+        &db,
+        "ВЫБРАТЬ * ИЗ ОстаткиТоваров.Обороты('20270101', '20270131', \"Месяц\")",
+        &params(&[]),
+    );
+    assert!(matches!(too_many_turnover, Err(QueryError::Unsupported(_))));
+}
