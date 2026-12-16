@@ -1,388 +1,603 @@
-//! Project management for the configurator: open/create/save a configuration
-//! project and keep the list of recent projects.
+//! Configurator project: an editable configuration model plus the file it was
+//! loaded from, a dirty flag, and the recent-projects list.
 //!
-//! A [`Project`] wraps a [`ConfigModel`] together with its file path and the
-//! text it was last saved as, so unsaved edits are detected by comparing the
-//! serialized project. [`RecentProjects`] keeps an ordered, de-duplicated list
-//! of recently opened project files and can persist it to a small text file.
+//! # Project files
+//!
+//! A project is stored with the designer text format of
+//! [`ConfigModel::save_to_str`]/[`ConfigModel::load_from_str`] (see
+//! [`super::model`]). The project file *is* the configuration text file, so it
+//! can also be inspected or edited by hand.
+//!
+//! Loading never writes: [`Project::open`] and [`Project::load_into`] read and
+//! parse the file first and only replace the in-memory model on success, so a
+//! broken file cannot destroy the project (or itself).
+//!
+//! # Recent projects
+//!
+//! [`RecentProjects`] keeps the last [`MAX_RECENT_PROJECTS`] opened/saved
+//! project paths, newest first, without duplicates, dropping entries whose file
+//! no longer exists. It is persisted as one path per line in a small text file
+//! (`%APPDATA%\clone1c\recent-projects.txt` by default, see
+//! [`default_recent_path`]).
 
-use super::ConfigModel;
 use std::fmt;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
-/// Error produced while opening, saving or reverting a project.
-///
-/// `line` is 1-based when the underlying model error reports a source line,
-/// and 0 for I/O errors or errors without a line.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProjectError {
-    pub line: usize,
-    pub message: String,
-}
+use super::model::ConfigModel;
 
-impl ProjectError {
-    pub fn new(line: usize, message: impl Into<String>) -> Self {
-        Self {
-            line,
-            message: message.into(),
-        }
-    }
+/// Maximum number of entries kept in the recent-projects list.
+pub const MAX_RECENT_PROJECTS: usize = 10;
 
-    /// Builds an error from a model error string such as
-    /// `"line 3: unknown keyword 'x'"`, extracting the line when present.
-    pub fn from_model_message(message: impl Into<String>) -> Self {
-        let message = message.into();
-        if let Some(rest) = message.strip_prefix("line ") {
-            if let Some((number, tail)) = rest.split_once(':') {
-                if let Ok(line) = number.trim().parse::<usize>() {
-                    return Self::new(line, tail.trim_start());
-                }
-            }
-        }
-        Self::new(0, message)
-    }
+/// Name of the file used by [`default_recent_path`].
+pub const RECENT_FILE_NAME: &str = "recent-projects.txt";
+
+// ---------------------------------------------------------------------------
+// Project
+// ---------------------------------------------------------------------------
+
+/// Errors of the project file operations.
+#[derive(Debug)]
+pub enum ProjectError {
+    /// [`Project::save`] was called on a project that has no file yet.
+    NoPath,
+    /// The file could not be read or written.
+    Io { path: PathBuf, source: io::Error },
+    /// The file was read but is not a valid configuration file.
+    Parse { path: PathBuf, message: String },
 }
 
 impl fmt::Display for ProjectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.line == 0 {
-            write!(f, "{}", self.message)
-        } else {
-            write!(f, "line {}: {}", self.line, self.message)
+        match self {
+            ProjectError::NoPath => write!(
+                f,
+                "project has no file yet: use «Сохранить как...» first"
+            ),
+            ProjectError::Io { path, source } => {
+                write!(f, "{}: {}", path.display(), source)
+            }
+            ProjectError::Parse { path, message } => {
+                write!(f, "{}: {}", path.display(), message)
+            }
         }
     }
 }
 
-impl std::error::Error for ProjectError {}
+impl std::error::Error for ProjectError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ProjectError::Io { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
 
-/// An open configuration project.
-#[derive(Debug, Clone, PartialEq)]
+/// An open configuration project: the editable model, the file it belongs to
+/// (`None` until the first save) and whether it has unsaved changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Project {
-    path: Option<PathBuf>,
-    model: ConfigModel,
-    saved_text: String,
+    pub path: Option<PathBuf>,
+    pub model: ConfigModel,
+    pub dirty: bool,
 }
 
 impl Project {
-    /// Creates an in-memory project (no path yet) that is not dirty.
-    pub fn new(model: ConfigModel) -> Self {
-        let saved_text = model.save_to_str();
-        Self {
+    /// New unsaved project over `model` (no file, not dirty).
+    pub fn new(model: ConfigModel) -> Project {
+        Project {
             path: None,
             model,
-            saved_text,
+            dirty: false,
         }
     }
 
-    /// Opens and validates a project file.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, ProjectError> {
-        let path = path.as_ref().to_path_buf();
-        let model =
-            ConfigModel::load_from_file(&path).map_err(ProjectError::from_model_message)?;
-        let saved_text = model.save_to_str();
-        Ok(Self {
-            path: Some(path),
+    /// Load a project file into a new project. The file is only read.
+    pub fn open(path: impl AsRef<Path>) -> Result<Project, ProjectError> {
+        let path = path.as_ref();
+        let model = read_model(path)?;
+        Ok(Project {
+            path: Some(path.to_path_buf()),
             model,
-            saved_text,
+            dirty: false,
         })
     }
 
-    pub fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
+    /// Load a project file into this project.
+    ///
+    /// The file is read and parsed before anything is changed, so on error the
+    /// project keeps its previous path and model.
+    pub fn load_into(&mut self, path: impl AsRef<Path>) -> Result<(), ProjectError> {
+        let path = path.as_ref();
+        let model = read_model(path)?;
+        self.path = Some(path.to_path_buf());
+        self.model = model;
+        self.dirty = false;
+        Ok(())
     }
 
-    pub fn model(&self) -> &ConfigModel {
-        &self.model
-    }
-
-    /// Mutable access to the model; any change makes the project dirty.
-    pub fn model_mut(&mut self) -> &mut ConfigModel {
-        &mut self.model
-    }
-
-    /// `true` when the model differs from the last saved text.
-    pub fn is_dirty(&self) -> bool {
-        self.model.save_to_str() != self.saved_text
-    }
-
-    /// Saves to the current path. Fails if the project was never saved.
+    /// Save to the current file. Fails with [`ProjectError::NoPath`] when the
+    /// project has no file yet (use [`Project::save_as`]).
     pub fn save(&mut self) -> Result<(), ProjectError> {
-        let Some(path) = self.path.clone() else {
-            return Err(ProjectError::new(
-                0,
-                "project has no path yet: use save_as",
-            ));
-        };
-        self.write_to(&path)?;
-        self.saved_text = self.model.save_to_str();
-        Ok(())
+        let path = self.path.clone().ok_or(ProjectError::NoPath)?;
+        self.write(path)
     }
 
-    /// Saves the project to `path`, remembering it.
+    /// Save to `path` and remember it as the project file.
+    ///
+    /// On error the path and dirty flag are left unchanged.
     pub fn save_as(&mut self, path: impl AsRef<Path>) -> Result<(), ProjectError> {
-        let path = path.as_ref().to_path_buf();
-        self.write_to(&path)?;
-        self.saved_text = self.model.save_to_str();
+        self.write(path.as_ref().to_path_buf())
+    }
+
+    fn write(&mut self, path: PathBuf) -> Result<(), ProjectError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|source| ProjectError::Io {
+                    path: parent.to_path_buf(),
+                    source,
+                })?;
+            }
+        }
+        self.model
+            .save_to_file(&path)
+            .map_err(|source| ProjectError::Io {
+                path: path.clone(),
+                source,
+            })?;
         self.path = Some(path);
+        self.dirty = false;
         Ok(())
     }
 
-    fn write_to(&self, path: &Path) -> Result<(), ProjectError> {
-        self.model.save_to_file(path).map_err(|e| {
-            ProjectError::new(0, format!("failed to write `{}`: {}", path.display(), e))
-        })
+    /// Mark the project as changed since the last save.
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
     }
 
-    /// Discards unsaved edits by reloading from disk (or from the last saved
-    /// text for projects that were never saved).
-    pub fn revert(&mut self) -> Result<(), ProjectError> {
-        match &self.path {
-            Some(path) => {
-                self.model = ConfigModel::load_from_file(path)
-                    .map_err(ProjectError::from_model_message)?;
-                self.saved_text = self.model.save_to_str();
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Short name shown in the caption: the configuration name, falling back to
+    /// the project file stem, then to a placeholder.
+    pub fn name(&self) -> String {
+        let name = self.model.name.trim();
+        if !name.is_empty() {
+            return name.to_string();
+        }
+        if let Some(stem) = self.path.as_deref().and_then(Path::file_stem) {
+            let stem = stem.to_string_lossy();
+            if !stem.is_empty() {
+                return stem.into_owned();
             }
-            None => {
-                self.model = ConfigModel::load_from_str(&self.saved_text)
-                    .map_err(ProjectError::from_model_message)?;
-            }
         }
-        Ok(())
+        "Безымянный".to_string()
     }
 
-    /// Short name shown in the title bar: the configuration name, or the file
-    /// stem when the configuration has no name yet.
-    pub fn display_name(&self) -> String {
-        if !self.model.name.trim().is_empty() {
-            return self.model.name.clone();
-        }
-        match &self.path {
-            Some(path) => path
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "Без имени".to_string()),
-            None => "Без имени".to_string(),
-        }
-    }
-
-    /// Window title, marked with `*` when there are unsaved changes.
+    /// Caption of the project: [`Project::name`] plus ` *` while dirty.
     pub fn title(&self) -> String {
-        let marker = if self.is_dirty() { "*" } else { "" };
-        format!("{}{} - Конфигуратор", marker, self.display_name())
+        if self.dirty {
+            format!("{} *", self.name())
+        } else {
+            self.name()
+        }
     }
 }
 
-/// Ordered list of recently opened project files (most recent first).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Read and parse a project file without touching any project state.
+fn read_model(path: &Path) -> Result<ConfigModel, ProjectError> {
+    let text = fs::read_to_string(path).map_err(|source| ProjectError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    // Tolerate a UTF-8 BOM (Windows editors often add one).
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    ConfigModel::load_from_str(text).map_err(|message| ProjectError::Parse {
+        path: path.to_path_buf(),
+        message,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Recent projects
+// ---------------------------------------------------------------------------
+
+/// Most recently used project files, newest first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RecentProjects {
-    entries: Vec<PathBuf>,
-    capacity: usize,
+    paths: Vec<PathBuf>,
 }
 
 impl RecentProjects {
-    pub fn new(capacity: usize) -> Self {
-        Self {
-            entries: Vec::new(),
-            capacity,
-        }
+    pub fn new() -> RecentProjects {
+        RecentProjects::default()
     }
 
-    /// Loads the list from a text file (one path per line). A missing file is
-    /// an empty list; empty lines are skipped.
-    pub fn load(path: impl AsRef<Path>, capacity: usize) -> Self {
-        let mut list = Self::new(capacity);
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return list;
-        };
-        for line in text.lines() {
-            let line = line.trim();
-            if !line.is_empty() {
-                list.touch(PathBuf::from(line));
-            }
-        }
-        // `touch` puts each new entry first, so reverse to restore file order.
-        list.entries.reverse();
-        list
-    }
-
-    /// Persists the list (one path per line).
-    pub fn save(&self, path: impl AsRef<Path>) -> Result<(), std::io::Error> {
-        let mut text = String::new();
-        for entry in &self.entries {
-            text.push_str(&entry.to_string_lossy());
-            text.push('\n');
-        }
-        std::fs::write(path, text)
-    }
-
-    /// Moves `path` to the front, de-duplicating case-insensitively and
-    /// dropping the oldest entries beyond capacity.
-    pub fn touch(&mut self, path: impl Into<PathBuf>) {
-        let path = path.into();
-        let key = path_key(&path);
-        self.entries.retain(|e| path_key(e) != key);
-        self.entries.insert(0, path);
-        self.entries.truncate(self.capacity);
-    }
-
-    pub fn remove(&mut self, path: impl AsRef<Path>) {
-        let key = path_key(path.as_ref());
-        self.entries.retain(|e| path_key(e) != key);
-    }
-
-    pub fn clear(&mut self) {
-        self.entries.clear();
-    }
-
-    pub fn entries(&self) -> &[PathBuf] {
-        &self.entries
-    }
-
-    pub fn capacity(&self) -> usize {
-        self.capacity
+    pub fn items(&self) -> &[PathBuf] {
+        &self.paths
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.paths.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.paths.len()
+    }
+
+    /// Add `path` as the newest entry, then drop duplicates, missing files and
+    /// anything past [`MAX_RECENT_PROJECTS`].
+    ///
+    /// A path whose file does not exist is dropped as well (the entry is only
+    /// useful when it can be opened).
+    pub fn add_prune(&mut self, path: impl Into<PathBuf>) {
+        let path = path.into();
+        let mut next = Vec::with_capacity(self.paths.len() + 1);
+        next.push(path);
+        for old in self.paths.drain(..) {
+            if !same_path(&old, &next[0]) && old.exists() {
+                next.push(old);
+            }
+        }
+        next.retain(|p| p.exists());
+        next.truncate(MAX_RECENT_PROJECTS);
+        self.paths = next;
+    }
+
+    /// Drop entries whose file no longer exists.
+    pub fn prune_missing(&mut self) {
+        self.paths.retain(|p| p.exists());
+    }
+
+    /// Remove one entry (for example a project the user deleted).
+    pub fn remove(&mut self, path: impl AsRef<Path>) {
+        let path = path.as_ref();
+        self.paths.retain(|p| !same_path(p, path));
+    }
+
+    /// Load the list from a text file (one path per line).
+    ///
+    /// A missing or unreadable file yields an empty list; missing project files
+    /// are pruned. `#` lines and blank lines are ignored.
+    pub fn load(path: impl AsRef<Path>) -> RecentProjects {
+        let Ok(text) = fs::read_to_string(path) else {
+            return RecentProjects::new();
+        };
+        // Tolerate a UTF-8 BOM before the first path.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        let mut recent = RecentProjects {
+            paths: text
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .map(PathBuf::from)
+                .collect(),
+        };
+        recent.paths.truncate(MAX_RECENT_PROJECTS);
+        recent.prune_missing();
+        recent
+    }
+
+    /// Persist the list, creating the parent directory when needed.
+    pub fn save(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let mut text = String::from("# clone1c recent projects (newest first)\n");
+        for item in &self.paths {
+            text.push_str(&item.to_string_lossy());
+            text.push('\n');
+        }
+        fs::write(path, text)
     }
 }
 
-fn path_key(path: &Path) -> String {
-    path.to_string_lossy().to_lowercase()
+/// Default location of the recent-projects file:
+/// `%APPDATA%\clone1c\recent-projects.txt` on Windows (falls back to the home
+/// directory elsewhere). `None` only when no base directory is known.
+pub fn default_recent_path() -> Option<PathBuf> {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from))
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))?;
+    Some(base.join("clone1c").join(RECENT_FILE_NAME))
 }
+
+/// Windows paths are case-insensitive; compare them lowercased there.
+fn same_path(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    } else {
+        a == b
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use crate::designer::model::{AttrDef, ObjectRef, TabularDef, TypeDef};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
 
-    fn temp_path(extension: &str) -> PathBuf {
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
-            "clone1c_project_mgmt_{}_{}.{}",
-            std::process::id(),
-            n,
-            extension
-        ))
+    /// Self-cleaning temporary directory (no external crates).
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> TempDir {
+            let n = NEXT_TEMP.fetch_add(1, Ordering::SeqCst);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "clone1c-project-{}-{}-{}",
+                std::process::id(),
+                n,
+                nanos
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        /// Create an existing (empty) file so recent-list pruning keeps it.
+        fn touch(&self, name: &str) -> PathBuf {
+            let path = self.0.join(name);
+            fs::write(&path, b"").unwrap();
+            path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 
     fn sample_model() -> ConfigModel {
         let mut model = ConfigModel::new("Клон 1С", "Клон 1С");
         model.add_catalog("Номенклатура", "Номенклатура").unwrap();
+        model
+            .add_attribute(
+                &ObjectRef::catalog("Номенклатура"),
+                AttrDef::new("Наименование", "Наименование", TypeDef::String),
+            )
+            .unwrap();
         model.add_document("Заказы", "Заказы").unwrap();
+        model.set_document_posting("Заказы", true).unwrap();
+        model
+            .add_tabular_section(
+                &ObjectRef::document("Заказы"),
+                TabularDef::new("Товары", "Товары"),
+            )
+            .unwrap();
         model
     }
 
     #[test]
-    fn new_project_is_clean_and_titles_follow_edits() {
-        let mut project = Project::new(sample_model());
-        assert!(project.path().is_none());
+    fn new_project_is_clean_without_path() {
+        let project = Project::new(sample_model());
+        assert!(project.path.is_none());
         assert!(!project.is_dirty());
-        assert_eq!(project.display_name(), "Клон 1С");
-        assert_eq!(project.title(), "Клон 1С - Конфигуратор");
+        assert_eq!(project.title(), "Клон 1С");
+    }
 
-        project.model_mut().name = "Клон 1С (копия)".into();
+    #[test]
+    fn title_marks_dirty() {
+        let mut project = Project::new(ConfigModel::new("Моя конфигурация", ""));
+        assert_eq!(project.title(), "Моя конфигурация");
+        project.mark_dirty();
         assert!(project.is_dirty());
-        assert_eq!(project.title(), "*Клон 1С (копия) - Конфигуратор");
+        assert_eq!(project.title(), "Моя конфигурация *");
+    }
 
-        project.revert().expect("revert in-memory project");
+    #[test]
+    fn title_falls_back_to_file_stem_and_placeholder() {
+        let mut project = Project::new(ConfigModel::default());
+        assert_eq!(project.title(), "Безымянный");
+        project.path = Some(PathBuf::from("dir").join("склад.txt"));
+        assert_eq!(project.title(), "склад");
+    }
+
+    #[test]
+    fn save_without_path_is_an_error() {
+        let mut project = Project::new(sample_model());
+        project.mark_dirty();
+        assert!(matches!(project.save(), Err(ProjectError::NoPath)));
+        // Nothing changed on failure.
+        assert!(project.path.is_none());
+        assert!(project.is_dirty());
+    }
+
+    #[test]
+    fn save_as_then_open_round_trip() {
+        let dir = TempDir::new();
+        let file = dir.path().join("project.txt");
+        let mut project = Project::new(sample_model());
+        project.mark_dirty();
+        project.save_as(&file).unwrap();
+        assert_eq!(project.path.as_deref(), Some(file.as_path()));
         assert!(!project.is_dirty());
-        assert_eq!(project.model().name, "Клон 1С");
 
-        let err = project.save().unwrap_err();
-        assert_eq!(err.line, 0);
-        assert!(err.message.contains("no path"), "{}", err.message);
+        let reopened = Project::open(&file).unwrap();
+        assert_eq!(reopened.model, project.model);
+        assert_eq!(reopened.path.as_deref(), Some(file.as_path()));
+        assert!(!reopened.is_dirty());
     }
 
     #[test]
-    fn save_as_open_and_reload() {
-        let path = temp_path("1cproj");
-        let _ = std::fs::remove_file(&path);
-
-        let mut project = Project::new(ConfigModel::new("Проект клиента", ""));
-        project.save_as(&path).expect("save as");
-        assert_eq!(project.path(), Some(path.as_path()));
+    fn save_clears_dirty_and_reuses_path() {
+        let dir = TempDir::new();
+        let file = dir.path().join("p.txt");
+        let mut project = Project::new(sample_model());
+        project.save_as(&file).unwrap();
+        project.model.add_catalog("Новый", "").unwrap();
+        project.mark_dirty();
+        assert_eq!(project.title(), "Клон 1С *");
+        project.save().unwrap();
         assert!(!project.is_dirty());
-        assert!(path.exists());
-
-        let mut opened = Project::open(&path).expect("open saved project");
-        assert_eq!(opened, project);
-        assert_eq!(opened.model().name, "Проект клиента");
-        assert_eq!(opened.title(), "Проект клиента - Конфигуратор");
-        assert_eq!(opened.display_name(), "Проект клиента");
-
-        opened
-            .model_mut()
-            .add_catalog("Валюты", "Валюты")
-            .expect("add catalog");
-        assert!(opened.is_dirty());
-        opened.save().expect("save");
-        assert!(!opened.is_dirty());
-
-        let reopened = Project::open(&path).expect("reopen");
-        assert!(reopened.model().catalog("Валюты").is_some());
-
-        opened.model_mut().synonym = "изменено".into();
-        assert!(opened.is_dirty());
-        opened.revert().expect("revert from disk");
-        assert_eq!(opened.model().synonym, "");
-        assert!(!opened.is_dirty());
-
-        std::fs::remove_file(&path).ok();
+        assert_eq!(project.title(), "Клон 1С");
+        let reopened = Project::open(&file).unwrap();
+        assert!(reopened.model.catalog("Новый").is_some());
     }
 
     #[test]
-    fn open_reports_file_errors_and_parse_errors() {
-        let missing = temp_path("1cproj");
-        let _ = std::fs::remove_file(&missing);
-        let err = Project::open(&missing).unwrap_err();
-        assert_eq!(err.line, 0);
-        assert!(!err.message.is_empty());
-        assert!(!err.to_string().starts_with("line "));
-
-        let bad = temp_path("1cproj");
-        std::fs::write(&bad, "clone1c-config 1\ncatalog А\n  type string\n").unwrap();
-        let err = Project::open(&bad).unwrap_err();
-        assert_eq!(err.line, 3);
-        assert_eq!(err.to_string(), "line 3: 'type' is only allowed inside an attribute");
-        std::fs::remove_file(&bad).ok();
+    fn save_as_creates_missing_parent_directories() {
+        let dir = TempDir::new();
+        let file = dir.path().join("a").join("b").join("project.txt");
+        let mut project = Project::new(sample_model());
+        project.save_as(&file).unwrap();
+        assert!(file.is_file());
     }
 
     #[test]
-    fn recent_projects_deduplicate_and_persist() {
-        let mut recent = RecentProjects::new(3);
-        assert!(recent.is_empty());
-        recent.touch("a.1cproj");
-        recent.touch("b.1cproj");
-        recent.touch("c.1cproj");
-        // Case-insensitive duplicate moves to the front instead of repeating.
-        recent.touch("B.1CPROJ");
-        assert_eq!(
-            recent.entries(),
-            &[
-                PathBuf::from("B.1CPROJ"),
-                PathBuf::from("c.1cproj"),
-                PathBuf::from("a.1cproj"),
-            ]
-        );
-        recent.touch("d.1cproj");
-        assert_eq!(recent.entries().len(), 3);
-        assert_eq!(recent.entries()[0], PathBuf::from("d.1cproj"));
-        assert!(!recent.entries().contains(&PathBuf::from("a.1cproj")));
+    fn failed_load_keeps_the_project() {
+        let dir = TempDir::new();
+        let good = dir.path().join("good.txt");
+        let mut project = Project::new(sample_model());
+        project.save_as(&good).unwrap();
+        let before = project.clone();
 
-        recent.remove("c.1cproj");
-        assert!(!recent.entries().contains(&PathBuf::from("c.1cproj")));
+        let bad = dir.path().join("bad.txt");
+        fs::write(&bad, "not a configuration\n").unwrap();
+        let err = project.load_into(&bad).unwrap_err();
+        assert!(matches!(err, ProjectError::Parse { .. }));
+        assert_eq!(project, before);
 
-        let path = temp_path("recent");
-        recent.save(&path).expect("save recent list");
-        let loaded = RecentProjects::load(&path, 3);
+        // The invalid file is untouched (load never writes).
+        assert_eq!(fs::read_to_string(&bad).unwrap(), "not a configuration\n");
+    }
+
+    #[test]
+    fn open_missing_file_reports_io_error() {
+        let dir = TempDir::new();
+        let err = Project::open(dir.path().join("missing.txt")).unwrap_err();
+        assert!(matches!(err, ProjectError::Io { .. }));
+        assert!(err.to_string().contains("missing.txt"));
+    }
+
+    #[test]
+    fn recent_add_prune_dedupes_and_orders_newest_first() {
+        let dir = TempDir::new();
+        let a = dir.touch("a.txt");
+        let b = dir.touch("b.txt");
+        let c = dir.touch("c.txt");
+        let mut recent = RecentProjects::new();
+        recent.add_prune(&a);
+        recent.add_prune(&b);
+        recent.add_prune(&c);
+        assert_eq!(recent.items(), [c.clone(), b.clone(), a.clone()]);
+        // Re-adding moves to the front instead of duplicating.
+        recent.add_prune(&a);
+        assert_eq!(recent.items(), [a.clone(), c.clone(), b.clone()]);
+        assert_eq!(recent.len(), 3);
+    }
+
+    #[test]
+    fn recent_skips_missing_files() {
+        let dir = TempDir::new();
+        let alive = dir.touch("alive.txt");
+        let gone = dir.touch("gone.txt");
+        let mut recent = RecentProjects::new();
+        recent.add_prune(&gone);
+        recent.add_prune(&alive);
+        fs::remove_file(&gone).unwrap();
+        // Adding something else prunes the vanished entry.
+        recent.add_prune(&dir.touch("other.txt"));
+        assert!(!recent.items().iter().any(|p| p == &gone));
+        assert!(recent.items().iter().any(|p| p == &alive));
+        // A path that does not exist is not added at all.
+        recent.add_prune(dir.path().join("never.txt"));
+        assert!(!recent
+            .items()
+            .iter()
+            .any(|p| p.ends_with("never.txt")));
+    }
+
+    #[test]
+    fn recent_caps_at_max() {
+        let dir = TempDir::new();
+        let mut recent = RecentProjects::new();
+        let mut paths = Vec::new();
+        for i in 0..(MAX_RECENT_PROJECTS + 3) {
+            let path = dir.touch(&format!("p{}.txt", i));
+            recent.add_prune(&path);
+            paths.push(path);
+        }
+        assert_eq!(recent.len(), MAX_RECENT_PROJECTS);
+        // Newest first: the last 10 added survive.
+        let expected: Vec<PathBuf> = paths.iter().rev().take(MAX_RECENT_PROJECTS).cloned().collect();
+        assert_eq!(recent.items(), expected.as_slice());
+    }
+
+    #[test]
+    fn recent_persists_to_a_text_file() {
+        let dir = TempDir::new();
+        let a = dir.touch("a.txt");
+        let b = dir.touch("b.txt");
+        let mut recent = RecentProjects::new();
+        recent.add_prune(&a);
+        recent.add_prune(&b);
+        let store = dir.path().join("cfg").join("recent.txt");
+        recent.save(&store).unwrap();
+        let loaded = RecentProjects::load(&store);
         assert_eq!(loaded, recent);
-        std::fs::remove_file(&path).ok();
+        assert_eq!(loaded.items(), [b, a]);
+    }
 
-        let loaded = RecentProjects::load(temp_path("missing"), 5);
-        assert!(loaded.is_empty());
-        assert_eq!(loaded.capacity(), 5);
+    #[test]
+    fn utf8_bom_is_tolerated_in_project_and_recent_files() {
+        let dir = TempDir::new();
+        let project_file = dir.path().join("bom.txt");
+        let mut project = Project::new(sample_model());
+        project.save_as(&project_file).unwrap();
+        let body = fs::read(&project_file).unwrap();
+        let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+        with_bom.extend_from_slice(&body);
+        fs::write(&project_file, with_bom).unwrap();
+        let reopened = Project::open(&project_file).unwrap();
+        assert_eq!(reopened.model, project.model);
+
+        let recent_file = dir.path().join("recent.txt");
+        fs::write(
+            &recent_file,
+            format!("\u{feff}{}\n", project_file.display()),
+        )
+        .unwrap();
+        let recent = RecentProjects::load(&recent_file);
+        assert_eq!(recent.items(), [project_file]);
+    }
+
+    #[test]
+    fn recent_load_missing_file_is_empty_and_prunes_missing_entries() {
+        let dir = TempDir::new();
+        assert!(RecentProjects::load(dir.path().join("nope.txt")).is_empty());
+
+        let kept = dir.touch("kept.txt");
+        let store = dir.path().join("recent.txt");
+        fs::write(
+            &store,
+            format!(
+                "# comment\n\n{}\n{}\n",
+                kept.display(),
+                dir.path().join("gone.txt").display()
+            ),
+        )
+        .unwrap();
+        let loaded = RecentProjects::load(&store);
+        assert_eq!(loaded.items(), [kept]);
     }
 }

@@ -8,6 +8,7 @@
 pub mod lexer;
 pub mod ast;
 pub mod parser;
+pub mod check;
 pub mod interp;
 
 #[cfg(test)]
@@ -21,6 +22,7 @@ pub use interp::{
 };
 pub use lexer::{tokenize, Kw, Token};
 pub use parser::parse_module;
+pub use check::{check_module, is_valid_module, Diagnostic};
 
 /// Parse and execute a 1C module; returns printed messages and global variables.
 pub fn run_module(source: &str) -> Result<RunResult, LangError> {
