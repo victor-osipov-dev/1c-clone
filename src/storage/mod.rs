@@ -7,4 +7,6 @@
 pub mod cd1;
 pub mod deflate;
 
-pub use cd1::{Cd1BlobRef, Cd1Error, Cd1Field, Cd1File, Cd1Row, Cd1Table, Cd1Value, DateTime};
+pub use cd1::{
+    Cd1BlobRef, Cd1Error, Cd1Field, Cd1File, Cd1Row, Cd1Table, Cd1Value, Cd1Writer, DateTime,
+};
