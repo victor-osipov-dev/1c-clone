@@ -2848,4 +2848,28 @@ mod tests {
         assert_eq!(object.forms[2].kind, meta::FormKind::List);
         assert_eq!(object.forms[3].kind, meta::FormKind::Item);
     }
+
+    #[test]
+    fn example_project_file_loads() {
+        let text = include_str!("../../examples/gui_project.txt");
+        let model = ConfigModel::load_from_str(text).unwrap();
+        assert_eq!(model.name, "Клон 1С");
+        assert_eq!(model.catalogs.len(), 1);
+        assert_eq!(model.catalogs[0].name, "Номенклатура");
+        assert_eq!(model.catalogs[0].attributes[0].ty, TypeDef::String);
+        assert_eq!(model.documents.len(), 1);
+        let document = &model.documents[0];
+        assert_eq!(document.name, "Заказы");
+        assert!(document.posting);
+        assert_eq!(document.tabular_sections.len(), 1);
+        assert_eq!(
+            document.tabular_sections[0].attributes[0].ty,
+            TypeDef::Ref {
+                to: "Номенклатура".into()
+            }
+        );
+        // Re-saving and loading keeps the example stable.
+        let again = ConfigModel::load_from_str(&model.save_to_str()).unwrap();
+        assert_eq!(again, model);
+    }
 }
