@@ -11,6 +11,7 @@ pub mod demo;
 pub mod loader;
 pub mod forms;
 pub mod rights;
+pub mod extension;
 
 use std::collections::HashMap;
 
