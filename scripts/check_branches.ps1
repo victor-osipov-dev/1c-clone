@@ -17,7 +17,7 @@ try {
   git ls-remote --heads origin
   Write-Output ""
   $branches = git for-each-ref --format='%(refname:short)' refs/remotes/origin |
-    Where-Object { $_ -notmatch 'HEAD' -and $_ -ne "origin/$Base" }
+    Where-Object { $_ -notmatch 'HEAD' -and $_ -ne 'origin' -and $_ -ne "origin/$Base" }
   foreach ($b in $branches) {
     Write-Output "== $b (not in $Base) =="
     git log --oneline "origin/$Base..$b" 2>$null
