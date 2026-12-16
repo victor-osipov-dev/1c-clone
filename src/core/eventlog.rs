@@ -336,4 +336,49 @@ mod tests {
         assert!(log.is_empty());
         assert_eq!(log.level_counts(), [0, 0, 0]);
     }
+
+    #[test]
+    fn db_writes_are_logged() {
+        use crate::meta::demo::demo_configuration;
+
+        let mut db = crate::core::Db::new(demo_configuration());
+        db.set_session_context("Иванов", "20260101120000");
+
+        let reference = db
+            .create_catalog_item("Номенклатура", "", "Товар")
+            .unwrap();
+        let last = db.event_log.entries().last().unwrap();
+        assert_eq!(last.event, "Данные.Добавление");
+        assert_eq!(last.level, EventLevel::Information);
+        assert_eq!(last.user, "Иванов");
+        assert_eq!(last.date, "20260101120000");
+        assert_eq!(last.metadata, "Номенклатура");
+        assert_eq!(last.data, reference.key);
+
+        let document = db.new_document("Заказы").unwrap();
+        let number = db.save_document("Заказы", document).unwrap();
+        let last = db.event_log.entries().last().unwrap();
+        assert_eq!(last.event, "Данные.Запись");
+        assert_eq!(last.data, number);
+
+        db.post_document("Заказы", &number).unwrap();
+        assert_eq!(
+            db.event_log.entries().last().unwrap().event,
+            "Данные.Проведение"
+        );
+
+        db.unpost_document("Заказы", &number).unwrap();
+        assert_eq!(
+            db.event_log.entries().last().unwrap().event,
+            "Данные.ОтменаПроведения"
+        );
+
+        db.delete_catalog_item("Номенклатура", &reference.key)
+            .unwrap();
+        assert_eq!(
+            db.event_log.entries().last().unwrap().event,
+            "Данные.Удаление"
+        );
+        assert_eq!(db.event_log.len(), 5);
+    }
 }

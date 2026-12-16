@@ -6,6 +6,7 @@
 //! [`crate::storage::Cd1File`].
 
 use super::value::{Ref, Value};
+use super::eventlog::{EventLevel, EventLog};
 use crate::meta::{Configuration, ObjectKind, TypeDef};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -122,6 +123,11 @@ pub struct Db {
     /// Records of information registers (`РегистрыСведений`).
     pub information_registers: BTreeMap<String, Vec<InformationRecord>>,
     pub posting_rules: Vec<PostingRule>,
+    /// Journal of data events (writes, postings, deletions).
+    pub event_log: EventLog,
+    /// User and timestamp stamped into new event log entries.
+    session_user: String,
+    session_date: String,
     /// Object module source (1C built-in language) per document type.
     /// Attached programmatically via [`Db::set_document_module`]; the real
     /// `CONFIG` module extraction is a later slice.
@@ -142,6 +148,9 @@ impl Db {
             registers: BTreeMap::new(),
             information_registers: BTreeMap::new(),
             posting_rules: Vec::new(),
+            event_log: EventLog::new(1000),
+            session_user: String::new(),
+            session_date: String::new(),
             document_modules: BTreeMap::new(),
             module_depth: 0,
             next_catalog_code: BTreeMap::new(),
@@ -167,6 +176,34 @@ impl Db {
             }
         }
         db
+    }
+
+    /// Set the user and timestamp stamped into event log entries.
+    pub fn set_session_context(&mut self, user: impl Into<String>, date: impl Into<String>) {
+        self.session_user = user.into();
+        self.session_date = date.into();
+    }
+
+    pub fn session_user(&self) -> &str {
+        &self.session_user
+    }
+
+    pub fn session_date(&self) -> &str {
+        &self.session_date
+    }
+
+    fn log(
+        &mut self,
+        level: EventLevel,
+        event: &str,
+        metadata: &str,
+        data: &str,
+        comment: &str,
+    ) {
+        let user = self.session_user.clone();
+        let date = self.session_date.clone();
+        self.event_log
+            .write(date, level, event, user, metadata, data, comment, 0);
     }
 
     /// Set the next auto-generated catalog code counter (used by the
@@ -288,7 +325,15 @@ impl Db {
             attrs: BTreeMap::new(),
             marked: false,
         });
-        Ok(Ref::new(catalog, &code))
+        let reference = Ref::new(catalog, &code);
+        self.log(
+            EventLevel::Information,
+            "Данные.Добавление",
+            catalog,
+            &code,
+            description,
+        );
+        Ok(reference)
     }
 
     pub fn catalog_items(&self, catalog: &str) -> &[CatalogItem] {
@@ -312,6 +357,13 @@ impl Db {
         if items.len() == before {
             return Err(DbError::ObjectNotFound(format!("{}.{}", catalog, code)));
         }
+        self.log(
+            EventLevel::Information,
+            "Данные.Удаление",
+            catalog,
+            code,
+            "",
+        );
         Ok(())
     }
 
@@ -394,6 +446,13 @@ impl Db {
             self.restore_snapshot(&snapshot);
             return Err(e);
         }
+        self.log(
+            EventLevel::Information,
+            "Данные.Запись",
+            doc_type,
+            &number,
+            "",
+        );
         Ok(number)
     }
 
@@ -501,6 +560,13 @@ impl Db {
         if let Some(d) = self.document_mut(doc_type, number) {
             d.posted = true;
         }
+        self.log(
+            EventLevel::Information,
+            "Данные.Проведение",
+            doc_type,
+            number,
+            "",
+        );
         Ok(())
     }
 
@@ -514,10 +580,17 @@ impl Db {
         match self.document_mut(doc_type, number) {
             Some(d) => {
                 d.posted = false;
-                Ok(())
             }
-            None => Err(DbError::ObjectNotFound(format!("{}.{}", doc_type, number))),
+            None => return Err(DbError::ObjectNotFound(format!("{}.{}", doc_type, number))),
         }
+        self.log(
+            EventLevel::Information,
+            "Данные.ОтменаПроведения",
+            doc_type,
+            number,
+            "",
+        );
+        Ok(())
     }
 
     // ---- Registers --------------------------------------------------------
@@ -557,6 +630,7 @@ impl Db {
         if !meta.periodic {
             record.period = None;
         }
+        let data = record.period.clone().unwrap_or_default();
         let list = self
             .information_registers
             .entry(register.to_string())
@@ -569,6 +643,13 @@ impl Db {
         } else {
             list.push(record);
         }
+        self.log(
+            EventLevel::Information,
+            "Данные.Запись",
+            register,
+            &data,
+            "Информационный регистр",
+        );
         Ok(())
     }
 
