@@ -18,6 +18,7 @@ pub mod lang;
 pub mod query;
 pub mod forms;
 pub mod ui;
+pub mod designer;
 pub mod app;
 pub mod api;
 
