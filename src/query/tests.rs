@@ -316,10 +316,13 @@ fn query_errors_syntax_table_field_join() {
         execute(&db, "ВЫБРАТЬ Номер ИЗ Заказы ГДЕ НетПоля = 1", &params(&[])),
         Err(QueryError::UnknownField(_))
     ));
-    match execute(&db, "ВЫБРАТЬ * ИЗ Заказы, Номенклатура", &params(&[])) {
-        Err(QueryError::Unsupported(s)) => assert_eq!(s, "JOIN"),
-        other => panic!("expected Unsupported(JOIN), got {:?}", other),
-    }
+    // Comma sources are a cross join now, not an error.
+    let cross = execute(&db, "ВЫБРАТЬ * ИЗ Заказы, Номенклатура", &params(&[])).unwrap();
+    assert_eq!(cross.rows.len(), 4);
+    assert!(matches!(
+        execute(&db, "ВЫБРАТЬ * ИЗ Заказы КАК Д ЛЕВОЕ СОЕДИНЕНИЕ Номенклатура КАК Н", &params(&[])),
+        Err(QueryError::Syntax(_))
+    ));
 }
 
 #[test]
@@ -1268,7 +1271,7 @@ fn right_join_matched_and_unmatched_rows() {
 }
 
 #[test]
-fn right_join_english_all_unmatched_and_full_unsupported() {
+fn right_join_english_all_unmatched_rows() {
     let db = demo_db();
     let res = execute(
         &db,
@@ -1288,13 +1291,118 @@ fn right_join_english_all_unmatched_and_full_unsupported() {
             vec![Value::String("00000002".into()), Value::Undefined],
         ]
     );
+}
 
-    let full = execute(
+#[test]
+fn full_join_emits_unmatched_rows_on_both_sides() {
+    let db = demo_db();
+    let res = execute(
         &db,
-        "ВЫБРАТЬ * ИЗ Заказы КАК Д ПОЛНОЕ СОЕДИНЕНИЕ Номенклатура КАК Н ПО Д.Номер = Н.Код",
+        r#"
+        ВЫБРАТЬ Д.Номер, Н.Код
+        ИЗ Номенклатура КАК Н
+        ПОЛНОЕ ВНЕШНЕЕ СОЕДИНЕНИЕ Заказы КАК Д
+            ПО Н.Наименование = "Демо-товар" И Д.Номер = "00000001"
+        УПОРЯДОЧИТЬ ПО Н.Код
+        "#,
         &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(res.columns, vec!["Номер", "Код"]);
+    assert_eq!(
+        res.rows,
+        vec![
+            // matched pair
+            vec![
+                Value::String("00000001".into()),
+                Value::String("000000001".into()),
+            ],
+            // unmatched left row (Номенклатура.000000002)
+            vec![Value::Undefined, Value::String("000000002".into())],
+            // unmatched right row (Заказы.00000002)
+            vec![Value::String("00000002".into()), Value::Undefined],
+        ]
     );
-    assert!(matches!(full, Err(QueryError::Unsupported(_))));
+
+    // English spelling with FULL JOIN and no OUTER.
+    let all = execute(
+        &db,
+        r#"
+        ВЫБРАТЬ Д.Номер, Н.Код
+        ИЗ Номенклатура КАК Н
+        FULL JOIN Заказы КАК Д ON Н.Код = Д.Номер
+        УПОРЯДОЧИТЬ ПО Д.Номер, Н.Код
+        "#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(all.rows.len(), 4);
+}
+
+#[test]
+fn comma_separated_sources_form_cross_join() {
+    let db = demo_db();
+    let res = execute(
+        &db,
+        "ВЫБРАТЬ Н.Код, Д.Номер ИЗ Номенклатура КАК Н, Заказы КАК Д УПОРЯДОЧИТЬ ПО Н.Код, Д.Номер",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        res.rows,
+        vec![
+            vec![
+                Value::String("000000001".into()),
+                Value::String("00000001".into())
+            ],
+            vec![
+                Value::String("000000001".into()),
+                Value::String("00000002".into())
+            ],
+            vec![
+                Value::String("000000002".into()),
+                Value::String("00000001".into())
+            ],
+            vec![
+                Value::String("000000002".into()),
+                Value::String("00000002".into())
+            ],
+        ]
+    );
+
+    let filtered = execute(
+        &db,
+        r#"
+        ВЫБРАТЬ Н.Код, Д.Номер
+        ИЗ Номенклатура КАК Н, Заказы КАК Д
+        ГДЕ Н.Код = "000000002" И Д.Номер = "00000002"
+        "#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        filtered.rows,
+        vec![vec![
+            Value::String("000000002".into()),
+            Value::String("00000002".into())
+        ]]
+    );
+
+    // Comma source after an explicit JOIN: cross-join the joined result.
+    let chained = execute(
+        &db,
+        r#"
+        ВЫБРАТЬ Д.Номер, Н.Код
+        ИЗ Заказы КАК Д
+        ЛЕВОЕ СОЕДИНЕНИЕ Заказы.Товары КАК Т ПО Д.Номер = Т.Номер
+        , Номенклатура КАК Н
+        ГДЕ Д.Номер = "00000002" И Н.Код = "000000001"
+        УПОРЯДОЧИТЬ ПО Д.Номер
+        "#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(chained.rows.len(), 2);
 }
 
 #[test]

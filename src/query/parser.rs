@@ -30,13 +30,17 @@ pub enum JoinKind {
     Inner,
     Left,
     Right,
+    Full,
+    /// Comma-separated source in FROM (`ИЗ А, Б`) = cartesian product.
+    Cross,
 }
 
 #[derive(Debug, Clone)]
 pub struct JoinClause {
     pub kind: JoinKind,
     pub source: SourceRef,
-    pub on: Expr,
+    /// None only for `Cross` (comma) joins.
+    pub on: Option<Expr>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -296,10 +300,21 @@ impl Parser {
 
         let mut joins = Vec::new();
         loop {
-            if self.peek_word(&["полное", "full"]) {
-                return Err(QueryError::Unsupported("FULL JOIN is not supported".into()));
+            // Comma-separated source = cross join.
+            if self.eat_tok(&Tok::Comma) {
+                let join_source = self.parse_source_ref()?;
+                joins.push(JoinClause {
+                    kind: JoinKind::Cross,
+                    source: join_source,
+                    on: None,
+                });
+                continue;
             }
-            let kind = if self.eat_word(&["левое", "left"]) {
+            let kind = if self.eat_word(&["полное", "full"]) {
+                let _ = self.eat_word(&["внешнее", "outer"]);
+                self.expect_word(&["соединение", "join"], "СОЕДИНЕНИЕ/JOIN")?;
+                JoinKind::Full
+            } else if self.eat_word(&["левое", "left"]) {
                 let _ = self.eat_word(&["внешнее", "outer"]);
                 self.expect_word(&["соединение", "join"], "СОЕДИНЕНИЕ/JOIN")?;
                 JoinKind::Left
@@ -321,11 +336,8 @@ impl Parser {
             joins.push(JoinClause {
                 kind,
                 source: join_source,
-                on,
+                on: Some(on),
             });
-            if matches!(self.peek(), Tok::Comma) {
-                return Err(QueryError::Unsupported("JOIN".into()));
-            }
         }
 
         let where_expr = if self.eat_word(&["где", "where"]) {
@@ -434,9 +446,6 @@ impl Parser {
         } else {
             None
         };
-        if matches!(self.peek(), Tok::Comma) {
-            return Err(QueryError::Unsupported("JOIN".into()));
-        }
         Ok(SourceRef { path, args, alias })
     }
 

@@ -1,5 +1,5 @@
-//! Query execution over `core::Db` (slice 2: joins, aggregates, grouping,
-//! IN/BETWEEN/LIKE/IS NULL).
+//! Query execution over `core::Db` (joins INNER/LEFT/RIGHT/FULL/CROSS,
+//! aggregates, grouping, IN/BETWEEN/LIKE/IS NULL).
 
 use super::parser::{
     AggFunc, BinOp, Expr, JoinClause, JoinKind, OrderItem, Query, SelectItem, SourceRef, UnOp,
@@ -872,10 +872,34 @@ fn apply_join(
 ) -> Result<SourceData, QueryError> {
     let right = build_source(db, &join.source, params)?;
     let schema = combine_schemas(&left.schema, &right.schema);
-    reject_aggregate(Some(&join.on), "ON")?;
-    validate_expr(&join.on, &schema)?;
+    let mut columns = left.columns;
+    for col in &right.columns {
+        push_unique(&mut columns, col);
+    }
+
+    if join.kind == JoinKind::Cross {
+        // Comma-separated sources: cartesian product, no ON condition.
+        let mut rows = Vec::with_capacity(left.rows.len() * right.rows.len());
+        for left_row in &left.rows {
+            for right_row in &right.rows {
+                rows.push(combine_rows(left_row, right_row));
+            }
+        }
+        return Ok(SourceData {
+            schema,
+            columns,
+            rows,
+        });
+    }
+
+    let on = join.on.as_ref().ok_or_else(|| {
+        QueryError::Syntax("JOIN requires ON/ПО condition".into())
+    })?;
+    reject_aggregate(Some(on), "ON")?;
+    validate_expr(on, &schema)?;
     let empty_right = empty_row(&right.schema);
-    let empty_left = if join.kind == JoinKind::Right {
+    let needs_empty_left = matches!(join.kind, JoinKind::Right | JoinKind::Full);
+    let empty_left = if needs_empty_left {
         Some(empty_row(&left.schema))
     } else {
         None
@@ -886,29 +910,25 @@ fn apply_join(
         let mut matched = false;
         for (ri, right_row) in right.rows.iter().enumerate() {
             let combined = combine_rows(left_row, right_row);
-            if eval_expr(&join.on, &combined, params)?.truthy() {
+            if eval_expr(on, &combined, params)?.truthy() {
                 matched = true;
-                if join.kind == JoinKind::Right {
+                if needs_empty_left {
                     right_matched[ri] = true;
                 }
                 rows.push(combined);
             }
         }
-        if !matched && join.kind == JoinKind::Left {
+        if !matched && matches!(join.kind, JoinKind::Left | JoinKind::Full) {
             rows.push(combine_rows(left_row, &empty_right));
         }
     }
-    if join.kind == JoinKind::Right {
+    if needs_empty_left {
         let empty_left = empty_left.as_ref().unwrap();
         for (ri, right_row) in right.rows.iter().enumerate() {
             if !right_matched[ri] {
                 rows.push(combine_rows_right_unmatched(empty_left, right_row));
             }
         }
-    }
-    let mut columns = left.columns;
-    for col in &right.columns {
-        push_unique(&mut columns, col);
     }
     Ok(SourceData {
         schema,
