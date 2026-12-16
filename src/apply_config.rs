@@ -35,15 +35,35 @@
 //! Applying is atomic: it runs inside [`Db::transaction`], which works on a
 //! snapshot and commits only on success, so a failed apply leaves the database
 //! exactly as it was.
+//!
+//! # Applying a model to a real infobase copy
+//!
+//! [`apply_model_to_base_copy`] loads a [`Db`] from a `1Cv8.1CD` file, applies
+//! the model like [`apply_to_db`] and writes the result to a *separate* target
+//! file with [`crate::core::persist::save_database_copy`]. The source file is
+//! only read: a target that resolves to the source is refused, and the target
+//! is written through a temporary file in its directory that is renamed only
+//! after a successful save, so a failed apply leaves no partial target.
+//!
+//! The writer rewrites the target's *data* tables only. The `CONFIG` metadata
+//! table is not written back yet, so reopening the written target with
+//! [`crate::core::persist::load_from_cd1`] still describes the source
+//! configuration. Module and form edits applied by this function live in the
+//! resulting `Db` (and are counted in [`ApplyReport`]); the target keeps the
+//! source's metadata and the data written under the applied mapping.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::core::migration::{self, MigrationError, MigrationPlan};
-use crate::core::{Db, DbError};
+use crate::core::{persist, Db, DbError};
+use crate::designer::model::{FormDef, FormKind as ModelFormKind};
 use crate::designer::{AttrDef, ConfigModel, TabularDef};
 use crate::meta::demo::demo_configuration;
-use crate::meta::{Attribute, Configuration, MetadataObject};
+use crate::meta::{self, Attribute, Configuration, MetadataObject, ObjectKind};
+use crate::storage::Cd1File;
 
 /// What applying a [`ConfigModel`] changed in the database.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -58,6 +78,12 @@ pub struct ApplyReport {
     /// Attributes kept by name whose definition changed (type, required,
     /// synonym, role), as `(object or section.attribute, attribute)`.
     pub changed_attributes: Vec<(String, String)>,
+    /// Object modules written into the configuration metadata by this apply:
+    /// objects whose module source changed, plus new objects that carry one.
+    pub applied_modules: usize,
+    /// Forms written into the configuration metadata by this apply: objects
+    /// whose form list changed, plus new objects that have forms.
+    pub applied_forms: usize,
 }
 
 impl ApplyReport {
@@ -66,6 +92,8 @@ impl ApplyReport {
         self.migration.is_empty()
             && self.changed_objects.is_empty()
             && self.changed_attributes.is_empty()
+            && self.applied_modules == 0
+            && self.applied_forms == 0
     }
 }
 
@@ -80,6 +108,12 @@ pub enum ApplyError {
     /// A database operation failed while applying; the database was not
     /// changed.
     Database(DbError),
+    /// The target resolves to the source infobase; writing it would modify the
+    /// source, so it is refused.
+    TargetIsSource(String),
+    /// Reading the source or writing the target failed; the target was left
+    /// untouched.
+    Io(String),
 }
 
 impl fmt::Display for ApplyError {
@@ -94,6 +128,12 @@ impl fmt::Display for ApplyError {
             ApplyError::Database(err) => {
                 write!(f, "database error while applying the configuration: {}", err)
             }
+            ApplyError::TargetIsSource(path) => write!(
+                f,
+                "refusing to overwrite the source infobase {}: choose a different target",
+                path
+            ),
+            ApplyError::Io(message) => write!(f, "{}", message),
         }
     }
 }
@@ -103,7 +143,7 @@ impl std::error::Error for ApplyError {
         match self {
             ApplyError::Migration(err) => Some(err),
             ApplyError::Database(err) => Some(err),
-            ApplyError::InvalidModel(_) => None,
+            ApplyError::InvalidModel(_) | ApplyError::TargetIsSource(_) | ApplyError::Io(_) => None,
         }
     }
 }
@@ -246,15 +286,210 @@ pub fn enterprise_db(model: &ConfigModel) -> Result<Db, ApplyError> {
     Ok(db)
 }
 
+/// Applies `model` to the infobase stored in `source` and writes the result to
+/// `target`.
+///
+/// The database is loaded from `source` with
+/// [`crate::core::persist::load_from_cd1`], the model is applied atomically
+/// with [`apply_to_db`] (so an invalid model or a data-losing migration fails
+/// before anything is written), object modules and forms are written into the
+/// configuration metadata, and the result is saved with
+/// [`crate::core::persist::save_database_copy`].
+///
+/// `source` is never modified: `target` resolving to the same file is refused
+/// with [`ApplyError::TargetIsSource`]. The target is written through a
+/// temporary file next to it and renamed only on success, so on any error the
+/// target is left untouched (and a pre-existing target keeps its content).
+///
+/// # Model fields that cannot be applied
+///
+/// The persisted metadata only stores an object's module source and a form's
+/// name and kind. These model fields are applied in memory but have no place in
+/// the written infobase:
+///
+/// * form modules, form synonyms and form elements (name, kind, data path,
+///   title) - [`meta::FormMeta`] has only `name` and `kind`;
+/// * [`ModelFormKind::Other`] - mapped to the closest standard kind by name
+///   (see [`meta_form`]);
+/// * attribute roles and string/number lengths implied by the model types.
+///
+/// The `CONFIG` table of the target is not rewritten by the current writer, so
+/// reopening the target still shows the source configuration; the applied
+/// model is reflected in the returned [`ApplyReport`] and in the data written
+/// under its mapping.
+pub fn apply_model_to_base_copy(
+    model: &ConfigModel,
+    source: &Path,
+    target: &Path,
+) -> Result<ApplyReport, ApplyError> {
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                ApplyError::Io(format!("creating {}: {}", parent.display(), e))
+            })?;
+        }
+    }
+    refuse_source_target(source, target)?;
+
+    let file = Cd1File::open(source).map_err(|e| {
+        ApplyError::Io(format!("opening source infobase {}: {}", source.display(), e))
+    })?;
+    let (_config, mut db) = persist::load_from_cd1(&file)?;
+    let before = db.config.clone();
+
+    let report = apply_to_db(model, &mut db)?;
+    apply_model_metadata(model, &mut db.config);
+    let report = build_report(&before, &db.config, report.migration);
+
+    let temp = temp_path_for(target);
+    match persist::save_database_copy(&db, source, &temp) {
+        Ok(()) => {}
+        Err(err) => {
+            let _ = std::fs::remove_file(&temp);
+            return Err(ApplyError::Database(err));
+        }
+    }
+    if let Err(err) = std::fs::rename(&temp, target) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(ApplyError::Io(format!(
+            "replacing {}: {}",
+            target.display(),
+            err
+        )));
+    }
+    Ok(report)
+}
+
+/// Refuses a target that resolves to the source file.
+///
+/// A target that does not exist cannot be the (existing) source. Existing
+/// paths are canonicalized first; on Windows the comparison is
+/// case-insensitive.
+fn refuse_source_target(source: &Path, target: &Path) -> Result<(), ApplyError> {
+    if !target.exists() {
+        return Ok(());
+    }
+    let resolve = |path: &Path| {
+        std::fs::canonicalize(path)
+            .map_err(|e| ApplyError::Io(format!("resolving {}: {}", path.display(), e)))
+    };
+    let source = resolve(source)?;
+    let target = resolve(target)?;
+    let same = if cfg!(windows) {
+        source.to_string_lossy().to_lowercase() == target.to_string_lossy().to_lowercase()
+    } else {
+        source == target
+    };
+    if same {
+        return Err(ApplyError::TargetIsSource(
+            target.to_string_lossy().into_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Unique temporary file next to `target` (same directory, so the final rename
+/// stays on one volume).
+fn temp_path_for(target: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "target".to_string());
+    let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+    target.with_file_name(format!(
+        ".{}.tmp-{}-{}",
+        name,
+        std::process::id(),
+        unique
+    ))
+}
+
+/// Writes modules and forms of the model into an already-migrated
+/// configuration.
+///
+/// The migration already copies the exported model metadata; this pass makes
+/// the module/form intent explicit and keeps the model's own form-kind mapping
+/// (the export maps [`ModelFormKind::Other`] by name too).
+fn apply_model_metadata(model: &ConfigModel, config: &mut Configuration) {
+    for catalog in &model.catalogs {
+        apply_object_metadata(
+            config,
+            &catalog.name,
+            ObjectKind::Catalog,
+            &catalog.module,
+            &catalog.forms,
+        );
+    }
+    for document in &model.documents {
+        apply_object_metadata(
+            config,
+            &document.name,
+            ObjectKind::Document,
+            &document.module,
+            &document.forms,
+        );
+    }
+}
+
+fn apply_object_metadata(
+    config: &mut Configuration,
+    name: &str,
+    kind: ObjectKind,
+    module: &str,
+    forms: &[FormDef],
+) {
+    let Some(object) = config
+        .objects
+        .iter_mut()
+        .find(|o| o.name == name && o.kind == kind)
+    else {
+        return;
+    };
+    object.module = module.to_string();
+    object.forms = forms.iter().map(meta_form).collect();
+}
+
+/// Converts a model form to persisted metadata.
+///
+/// [`meta::FormMeta`] stores only a name and a kind, so the form's synonym,
+/// module and elements are dropped. `meta::FormKind` has no "other" variant:
+/// an unknown model kind is matched by its (localized) name and otherwise
+/// becomes [`meta::FormKind::Item`].
+fn meta_form(form: &FormDef) -> meta::FormMeta {
+    let kind = match &form.kind {
+        ModelFormKind::Item => meta::FormKind::Item,
+        ModelFormKind::List => meta::FormKind::List,
+        ModelFormKind::Choice => meta::FormKind::Choice,
+        ModelFormKind::Other(name) => {
+            let lower = name.to_lowercase();
+            if lower.contains("list") || lower.contains("списк") {
+                meta::FormKind::List
+            } else if lower.contains("choice") || lower.contains("выбор") {
+                meta::FormKind::Choice
+            } else {
+                meta::FormKind::Item
+            }
+        }
+    };
+    meta::FormMeta {
+        name: form.name.clone(),
+        kind,
+    }
+}
+
 fn build_report(
     before: &Configuration,
     target: &Configuration,
     plan: MigrationPlan,
 ) -> ApplyReport {
+    let (applied_modules, applied_forms) = metadata_changes(before, target);
     let mut report = ApplyReport {
         migration: plan,
         changed_objects: Vec::new(),
         changed_attributes: Vec::new(),
+        applied_modules,
+        applied_forms,
     };
     for new in &target.objects {
         let Some(old) = before.object(&new.name) else {
@@ -279,6 +514,36 @@ fn build_report(
     report
 }
 
+/// Counts objects whose module source or form list changed by this apply.
+///
+/// A new object counts only when it actually carries a module/forms, so adding
+/// an empty object does not look like an applied module.
+fn metadata_changes(before: &Configuration, target: &Configuration) -> (usize, usize) {
+    let mut modules = 0;
+    let mut forms = 0;
+    for new in &target.objects {
+        match before.object(&new.name) {
+            Some(old) => {
+                if old.module != new.module {
+                    modules += 1;
+                }
+                if old.forms != new.forms {
+                    forms += 1;
+                }
+            }
+            None => {
+                if !new.module.is_empty() {
+                    modules += 1;
+                }
+                if !new.forms.is_empty() {
+                    forms += 1;
+                }
+            }
+        }
+    }
+    (modules, forms)
+}
+
 /// Attributes of an object by field name, with tabular columns keyed as
 /// `section.attribute`.
 fn fields(object: &MetadataObject) -> BTreeMap<String, &Attribute> {
@@ -300,7 +565,9 @@ mod tests {
     use super::*;
     use crate::core::migration::MigrationError;
     use crate::core::{TabularRow, Value};
+    use crate::designer::model::{FormElementDef, FormKind};
     use crate::designer::{ObjectRef, TypeDef};
+    use crate::meta::FormKind as MetaFormKind;
     use crate::meta::TypeDef as MetaType;
 
     fn demo_db() -> Db {
@@ -679,5 +946,322 @@ mod tests {
         );
         assert_eq!(db.catalogs.len(), model.catalogs.len());
         assert_eq!(db.documents.len(), model.documents.len());
+    }
+
+    // ---- modules and forms ------------------------------------------------
+
+    fn module_and_form_model() -> ConfigModel {
+        let mut model = ConfigModel::new("Тестовая", "Тестовая");
+        model.add_catalog("Товары", "Товары").unwrap();
+        let object = ObjectRef::catalog("Товары");
+        model
+            .set_module(&object, "Процедура Тест()\nКонецПроцедуры")
+            .unwrap();
+        let mut form = FormDef::new("ФормаСписка", "Форма списка", FormKind::List);
+        form.module = "Процедура ПриОткрытии()\nКонецПроцедуры".into();
+        form.elements.push(FormElementDef::new("Список", "table"));
+        model.add_form(&object, form).unwrap();
+        model
+    }
+
+    #[test]
+    fn module_and_forms_are_written_to_config_metadata() {
+        let model = module_and_form_model();
+        let mut db = demo_db();
+        let report = apply_to_db(&model, &mut db).unwrap();
+
+        let object = db.config.object("Товары").unwrap();
+        assert_eq!(object.module, "Процедура Тест()\nКонецПроцедуры");
+        assert_eq!(object.forms.len(), 1);
+        assert_eq!(object.forms[0].name, "ФормаСписка");
+        assert_eq!(object.forms[0].kind, MetaFormKind::List);
+        assert_eq!(report.applied_modules, 1);
+        assert_eq!(report.applied_forms, 1);
+
+        // The persisted form metadata has no room for the form module or its
+        // elements; only name and kind survive (documented limitation).
+        assert_eq!(object.forms[0].name, "ФормаСписка");
+        assert_eq!(object.forms[0].kind, MetaFormKind::List);
+    }
+
+    #[test]
+    fn unknown_form_kinds_are_mapped_by_name() {
+        let mut model = ConfigModel::new("Тестовая", "Тестовая");
+        model.add_catalog("Товары", "Товары").unwrap();
+        let object = ObjectRef::catalog("Товары");
+        for (name, kind) in [
+            ("Список", FormKind::Other("Форма списка".into())),
+            ("Выбор", FormKind::Other("Форма выбора".into())),
+            ("Произвольная", FormKind::Other("Произвольная".into())),
+        ] {
+            model
+                .add_form(&object, FormDef::new(name, name, kind))
+                .unwrap();
+        }
+        let mut db = demo_db();
+        apply_to_db(&model, &mut db).unwrap();
+
+        let forms = &db.config.object("Товары").unwrap().forms;
+        assert_eq!(forms[0].kind, MetaFormKind::List);
+        assert_eq!(forms[1].kind, MetaFormKind::Choice);
+        assert_eq!(forms[2].kind, MetaFormKind::Item);
+    }
+
+    #[test]
+    fn module_and_form_counts_are_zero_when_nothing_changed() {
+        let model = module_and_form_model();
+        let mut db = demo_db();
+        let first = apply_to_db(&model, &mut db).unwrap();
+        assert_eq!((first.applied_modules, first.applied_forms), (1, 1));
+
+        let second = apply_to_db(&model, &mut db).unwrap();
+        assert_eq!((second.applied_modules, second.applied_forms), (0, 0));
+        assert!(second.is_empty(), "{:?}", second);
+
+        // Removing the module and the form is a change too.
+        let mut shrunk = model.clone();
+        shrunk
+            .set_module(&ObjectRef::catalog("Товары"), "")
+            .unwrap();
+        shrunk
+            .remove_form(&ObjectRef::catalog("Товары"), "ФормаСписка")
+            .unwrap();
+        let third = apply_to_db(&shrunk, &mut db).unwrap();
+        assert_eq!((third.applied_modules, third.applied_forms), (1, 1));
+        assert!(db.config.object("Товары").unwrap().module.is_empty());
+        assert!(db.config.object("Товары").unwrap().forms.is_empty());
+    }
+
+    #[test]
+    fn invalid_model_built_directly_leaves_db_unchanged() {
+        let mut model = ConfigModel::new("Тестовая", "Тестовая");
+        model.add_catalog("Хороший", "Хороший").unwrap();
+        // Bypass the editing API to build a model the configuration rejects.
+        model.catalogs[0].name = "  ".into();
+
+        let mut db = demo_db();
+        let before = db.config.clone();
+        let items_before = db.catalog_items("Номенклатура").len();
+        let err = apply_to_db(&model, &mut db).unwrap_err();
+        assert!(matches!(err, ApplyError::InvalidModel(_)), "{:?}", err);
+        assert!(err.to_string().contains("must not be empty"));
+        assert_eq!(db.config, before);
+        assert_eq!(db.catalog_items("Номенклатура").len(), items_before);
+    }
+
+    // ---- applying to a real infobase copy ----------------------------------
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> TempDir {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "clone1c-apply-{}-{}-{}",
+                tag,
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            TempDir(path)
+        }
+
+        fn entries(&self) -> Vec<String> {
+            std::fs::read_dir(&self.0)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn real_base() -> Option<std::path::PathBuf> {
+        let path =
+            std::path::PathBuf::from(r"C:\Users\victor\Documents\InfoBaseClone\1Cv8.1CD");
+        path.exists().then_some(path)
+    }
+
+    fn temp_source(dir: &TempDir) -> std::path::PathBuf {
+        let real = real_base().expect("caller checked the real base");
+        let source = dir.0.join("source.1CD");
+        std::fs::copy(real, &source).unwrap();
+        source
+    }
+
+    fn fnv1a(bytes: &[u8]) -> u64 {
+        let mut hash = 0xcbf29ce484222325u64;
+        for &byte in bytes {
+            hash ^= byte as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash
+    }
+
+    fn file_hash(path: &Path) -> u64 {
+        fnv1a(&std::fs::read(path).unwrap())
+    }
+
+    #[test]
+    fn base_copy_keeps_the_source_and_writes_the_applied_data() {
+        let Some(_real) = real_base() else {
+            return;
+        };
+        let dir = TempDir::new("base-copy");
+        let source = temp_source(&dir);
+        let source_hash = file_hash(&source);
+
+        let file = Cd1File::open(&source).unwrap();
+        let (config, loaded) = persist::load_from_cd1(&file).unwrap();
+        let mut model = ConfigModel::from_configuration(&config);
+        let catalog = model.catalogs.first().cloned().unwrap();
+        let object = ObjectRef::catalog(&catalog.name);
+        model
+            .set_module(&object, "Процедура Тест()\nКонецПроцедуры")
+            .unwrap();
+        let form_name = format!("ФормаТест{}", catalog.forms.len());
+        model
+            .add_form(&object, FormDef::new(&form_name, &form_name, FormKind::Item))
+            .unwrap();
+
+        let target = dir.0.join("nested").join("target.1CD");
+        let report = apply_model_to_base_copy(&model, &source, &target).unwrap();
+
+        assert!(target.exists());
+        assert_eq!(file_hash(&source), source_hash, "source must not change");
+        assert!(report.applied_modules >= 1, "{:?}", report);
+        assert!(report.applied_forms >= 1, "{:?}", report);
+
+        // The target reloads with the source data intact.
+        let target_file = Cd1File::open(&target).unwrap();
+        let (_target_config, target_db) = persist::load_from_cd1(&target_file).unwrap();
+        assert_eq!(
+            target_db.catalog_items(&catalog.name).len(),
+            loaded.catalog_items(&catalog.name).len()
+        );
+        assert_eq!(
+            target_db.documents("Заказы").len(),
+            loaded.documents("Заказы").len()
+        );
+
+        // The `CONFIG` table is not rewritten by the current writer, so the
+        // target's metadata still describes the source; reloading its data
+        // with the applied configuration shows the model changes.
+        let applied = model.to_configuration();
+        let applied_db = persist::load_demo(&target_file, &applied).unwrap();
+        assert_eq!(
+            applied_db.catalog_items(&catalog.name).len(),
+            loaded.catalog_items(&catalog.name).len()
+        );
+        let applied_catalog = applied.object(&catalog.name).unwrap();
+        assert!(applied_catalog.module.contains("Процедура Тест"));
+        assert!(
+            applied_catalog.forms.iter().any(|f| f.name == form_name),
+            "added form is missing: {:?}",
+            applied_catalog.forms
+        );
+    }
+
+    #[test]
+    fn base_copy_refuses_a_target_that_is_the_source() {
+        let Some(_real) = real_base() else {
+            return;
+        };
+        let dir = TempDir::new("same-path");
+        let source = temp_source(&dir);
+        let before = std::fs::read(&source).unwrap();
+
+        let err =
+            apply_model_to_base_copy(&ConfigModel::default(), &source, &source).unwrap_err();
+        assert!(matches!(err, ApplyError::TargetIsSource(_)), "{:?}", err);
+        assert!(err.to_string().contains("refusing"));
+        assert_eq!(std::fs::read(&source).unwrap(), before);
+
+        // A different spelling of the same existing file is refused too.
+        let alias = source.parent().unwrap().join(".").join("source.1CD");
+        let err =
+            apply_model_to_base_copy(&ConfigModel::default(), &source, &alias).unwrap_err();
+        assert!(matches!(err, ApplyError::TargetIsSource(_)), "{:?}", err);
+        assert_eq!(std::fs::read(&source).unwrap(), before);
+    }
+
+    #[test]
+    fn failed_apply_leaves_no_partial_target() {
+        let Some(_real) = real_base() else {
+            return;
+        };
+        let dir = TempDir::new("no-partial");
+        let source = temp_source(&dir);
+        let target = dir.0.join("target.1CD");
+
+        // Invalid model: two objects with the same name.
+        let mut model = ConfigModel::new("Тестовая", "Тестовая");
+        model.add_catalog("Дубль", "Дубль").unwrap();
+        model.add_document("Дубль", "Дубль").unwrap();
+        let err = apply_model_to_base_copy(&model, &source, &target).unwrap_err();
+        assert!(matches!(err, ApplyError::InvalidModel(_)), "{:?}", err);
+        assert!(!target.exists());
+        assert!(
+            dir.entries().iter().all(|e| !e.contains(".tmp-")),
+            "temporary file left behind: {:?}",
+            dir.entries()
+        );
+
+        // A pre-existing target keeps its content on failure.
+        std::fs::write(&target, b"keep me").unwrap();
+        let err = apply_model_to_base_copy(&model, &source, &target).unwrap_err();
+        assert!(matches!(err, ApplyError::InvalidModel(_)), "{:?}", err);
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep me");
+        assert!(dir.entries().iter().all(|e| !e.contains(".tmp-")));
+    }
+
+    #[test]
+    fn data_loss_is_refused_and_leaves_no_target() {
+        let Some(_real) = real_base() else {
+            return;
+        };
+        let dir = TempDir::new("data-loss");
+        let source = temp_source(&dir);
+
+        let file = Cd1File::open(&source).unwrap();
+        let (config, db) = persist::load_from_cd1(&file).unwrap();
+        let mut model = ConfigModel::from_configuration(&config);
+        let Some(catalog) = model.catalogs.first().cloned() else {
+            return;
+        };
+        if db.catalog_items(&catalog.name).is_empty() {
+            return;
+        }
+        model.remove_catalog(&catalog.name).unwrap();
+
+        let target = dir.0.join("target.1CD");
+        let err = apply_model_to_base_copy(&model, &source, &target).unwrap_err();
+        assert!(matches!(err, ApplyError::Migration(_)), "{:?}", err);
+        assert!(!target.exists());
+        assert!(dir.entries().iter().all(|e| !e.contains(".tmp-")));
+    }
+
+    #[test]
+    fn base_copy_with_an_unchanged_model_writes_the_target_with_no_module_changes() {
+        let Some(_real) = real_base() else {
+            return;
+        };
+        let dir = TempDir::new("unchanged");
+        let source = temp_source(&dir);
+        let source_hash = file_hash(&source);
+        let file = Cd1File::open(&source).unwrap();
+        let (config, _db) = persist::load_from_cd1(&file).unwrap();
+        let model = ConfigModel::from_configuration(&config);
+
+        let target = dir.0.join("target.1CD");
+        let report = apply_model_to_base_copy(&model, &source, &target).unwrap();
+        assert!(target.exists());
+        assert_eq!((report.applied_modules, report.applied_forms), (0, 0));
+        assert_eq!(file_hash(&source), source_hash);
     }
 }
