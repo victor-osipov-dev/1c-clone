@@ -1,0 +1,688 @@
+//! Recursive-descent parser for the 1C built-in language.
+
+use super::ast::*;
+use super::lexer::{tokenize, Kw, Tok, Token};
+
+pub struct Parser {
+    tokens: Vec<Token>,
+    pos: usize,
+}
+
+type PResult<T> = Result<T, String>;
+
+impl Parser {
+    pub fn new(tokens: Vec<Token>) -> Self {
+        Parser { tokens, pos: 0 }
+    }
+
+    fn peek(&self) -> &Tok {
+        &self.tokens[self.pos.min(self.tokens.len() - 1)].tok
+    }
+
+    fn line(&self) -> usize {
+        self.tokens[self.pos.min(self.tokens.len() - 1)].line
+    }
+
+    fn advance(&mut self) -> &Tok {
+        let i = self.pos.min(self.tokens.len() - 1);
+        if self.pos < self.tokens.len() {
+            self.pos += 1;
+        }
+        &self.tokens[i].tok
+    }
+
+    fn eat(&mut self, tok: &Tok) -> bool {
+        if self.peek() == tok {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect(&mut self, tok: &Tok) -> PResult<()> {
+        if self.peek() == tok {
+            self.advance();
+            Ok(())
+        } else {
+            Err(format!(
+                "line {}: expected {:?}, found {}",
+                self.line(),
+                tok,
+                self.peek().describe()
+            ))
+        }
+    }
+
+    fn expect_ident(&mut self) -> PResult<String> {
+        match self.peek().clone() {
+            Tok::Ident(s) => {
+                self.advance();
+                Ok(s)
+            }
+            other => Err(format!(
+                "line {}: expected identifier, found {}",
+                self.line(),
+                other.describe()
+            )),
+        }
+    }
+
+    fn eat_kw(&mut self, kw: Kw) -> bool {
+        if self.peek() == &Tok::Kw(kw) {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_kw(&mut self, kw: Kw) -> PResult<()> {
+        if self.eat_kw(kw) {
+            Ok(())
+        } else {
+            Err(format!(
+                "line {}: expected {:?}, found {}",
+                self.line(),
+                kw,
+                self.peek().describe()
+            ))
+        }
+    }
+
+    fn at_eof(&self) -> bool {
+        matches!(self.peek(), Tok::Eof)
+    }
+
+    // ---- Module -----------------------------------------------------------
+
+    pub fn parse_module(&mut self) -> PResult<Module> {
+        let mut module = Module::default();
+        while !self.at_eof() {
+            if self.eat(&Tok::Semicolon) {
+                continue;
+            }
+            match self.peek() {
+                Tok::Kw(Kw::Var) => {
+                    self.advance();
+                    let names = self.parse_name_list()?;
+                    self.eat(&Tok::Semicolon);
+                    // Only module-level vars are stored in the module header.
+                    module.vars.extend(names);
+                }
+                Tok::Kw(Kw::Procedure) | Tok::Kw(Kw::Function) => {
+                    let f = self.parse_function()?;
+                    module.functions.push(f);
+                }
+                // `Асинх Процедура` / `Async Procedure`: the async marker is
+                // accepted and ignored (execution is synchronous).
+                Tok::Ident(w) if matches!(w.to_lowercase().as_str(), "асинх" | "async") => {
+                    self.advance();
+                }
+                _ => {
+                    let s = self.parse_stmt()?;
+                    module.body.push(s);
+                }
+            }
+        }
+        Ok(module)
+    }
+
+    fn parse_name_list(&mut self) -> PResult<Vec<String>> {
+        let mut names = vec![self.expect_ident()?];
+        while self.eat(&Tok::Comma) {
+            names.push(self.expect_ident()?);
+        }
+        Ok(names)
+    }
+
+    fn parse_function(&mut self) -> PResult<FunctionDef> {
+        let is_function = self.eat_kw(Kw::Function);
+        if !is_function {
+            self.expect_kw(Kw::Procedure)?;
+        }
+        let name = self.expect_ident()?;
+        self.expect(&Tok::LParen)?;
+        let mut params = Vec::new();
+        if !self.eat(&Tok::RParen) {
+            loop {
+                self.eat_kw(Kw::Val);
+                params.push(self.expect_ident()?);
+                // Optional default value: skip its expression.
+                if self.eat(&Tok::Assign) {
+                    let _ = self.parse_expr()?;
+                }
+                if self.eat(&Tok::Comma) {
+                    continue;
+                }
+                self.expect(&Tok::RParen)?;
+                break;
+            }
+        }
+        let exported = self.eat_kw(Kw::Export);
+        let end_kw = if is_function {
+            Kw::EndFunction
+        } else {
+            Kw::EndProcedure
+        };
+        let body = self.parse_block(&[Tok::Kw(end_kw)])?;
+        self.expect_kw(end_kw)?;
+        self.eat(&Tok::Semicolon);
+        let _ = exported;
+        Ok(FunctionDef {
+            name,
+            params,
+            body,
+            is_function,
+            exported,
+        })
+    }
+
+    /// Parse statements until one of the terminator tokens is at the current position.
+    fn parse_block(&mut self, terminators: &[Tok]) -> PResult<Vec<Stmt>> {
+        let mut out = Vec::new();
+        while !self.at_eof() && !terminators.contains(self.peek()) {
+            if self.eat(&Tok::Semicolon) {
+                continue;
+            }
+            out.push(self.parse_stmt()?);
+        }
+        Ok(out)
+    }
+
+    fn parse_stmt(&mut self) -> PResult<Stmt> {
+        if self.eat_kw(Kw::Var) {
+            let names = self.parse_name_list()?;
+            self.eat(&Tok::Semicolon);
+            return Ok(Stmt::VarDecl(names));
+        }
+        if self.peek() == &Tok::Kw(Kw::If) {
+            return self.parse_if();
+        }
+        if self.eat_kw(Kw::While) {
+            let cond = self.parse_expr()?;
+            self.expect_kw(Kw::Do)?;
+            let body = self.parse_block(&[Tok::Kw(Kw::EndDo)])?;
+            self.expect_kw(Kw::EndDo)?;
+            self.eat(&Tok::Semicolon);
+            return Ok(Stmt::While { cond, body });
+        }
+        if self.eat_kw(Kw::For) {
+            return self.parse_for();
+        }
+        if self.eat_kw(Kw::Return) {
+            let value = if matches!(self.peek(), Tok::Semicolon | Tok::Kw(Kw::EndFunction) | Tok::Kw(Kw::EndProcedure)) {
+                None
+            } else {
+                Some(self.parse_expr()?)
+            };
+            self.eat(&Tok::Semicolon);
+            return Ok(Stmt::Return(value));
+        }
+        if self.eat_kw(Kw::Break) {
+            self.eat(&Tok::Semicolon);
+            return Ok(Stmt::Break);
+        }
+        if self.eat_kw(Kw::Continue) {
+            self.eat(&Tok::Semicolon);
+            return Ok(Stmt::Continue);
+        }
+        if self.eat_kw(Kw::Try) {
+            let body = self.parse_block(&[Tok::Kw(Kw::Except)])?;
+            self.expect_kw(Kw::Except)?;
+            let handler = self.parse_block(&[Tok::Kw(Kw::EndTry)])?;
+            self.expect_kw(Kw::EndTry)?;
+            self.eat(&Tok::Semicolon);
+            return Ok(Stmt::Try { body, handler });
+        }
+        if self.eat_kw(Kw::Raise) {
+            let expr = self.parse_expr()?;
+            self.eat(&Tok::Semicolon);
+            return Ok(Stmt::Raise(expr));
+        }
+
+        // Assignment or expression statement. A leading postfix chain followed
+        // by `=` is an assignment target; otherwise parse a full expression.
+        let (expr, is_assign) = self.parse_assignable_expr()?;
+        if is_assign {
+            self.expect(&Tok::Assign)?;
+            let target = self.expr_to_lvalue(expr)?;
+            let value = self.parse_expr()?;
+            self.eat(&Tok::Semicolon);
+            return Ok(Stmt::Assign { target, value });
+        }
+        self.eat(&Tok::Semicolon);
+        Ok(Stmt::ExprStmt(expr))
+    }
+
+    fn parse_if(&mut self) -> PResult<Stmt> {
+        self.expect_kw(Kw::If)?;
+        let cond = self.parse_expr()?;
+        self.expect_kw(Kw::Then)?;
+        let mut branches = Vec::new();
+        let body = self.parse_block(&[Tok::Kw(Kw::ElsIf), Tok::Kw(Kw::Else), Tok::Kw(Kw::EndIf)])?;
+        branches.push((cond, body));
+        while self.eat_kw(Kw::ElsIf) {
+            let c = self.parse_expr()?;
+            self.expect_kw(Kw::Then)?;
+            let b = self.parse_block(&[Tok::Kw(Kw::ElsIf), Tok::Kw(Kw::Else), Tok::Kw(Kw::EndIf)])?;
+            branches.push((c, b));
+        }
+        let else_branch = if self.eat_kw(Kw::Else) {
+            self.parse_block(&[Tok::Kw(Kw::EndIf)])?
+        } else {
+            Vec::new()
+        };
+        self.expect_kw(Kw::EndIf)?;
+        self.eat(&Tok::Semicolon);
+        Ok(Stmt::If {
+            branches,
+            else_branch,
+        })
+    }
+
+    fn parse_for(&mut self) -> PResult<Stmt> {
+        if self.eat_kw(Kw::Each) {
+            let var = self.expect_ident()?;
+            self.expect_kw(Kw::In)?;
+            let iter = self.parse_expr()?;
+            self.expect_kw(Kw::Do)?;
+            let body = self.parse_block(&[Tok::Kw(Kw::EndDo)])?;
+            self.expect_kw(Kw::EndDo)?;
+            self.eat(&Tok::Semicolon);
+            return Ok(Stmt::ForEach { var, iter, body });
+        }
+        let var = self.expect_ident()?;
+        self.expect(&Tok::Assign)?;
+        let start = self.parse_expr()?;
+        self.expect_kw(Kw::To)?;
+        let end = self.parse_expr()?;
+        self.expect_kw(Kw::Do)?;
+        let body = self.parse_block(&[Tok::Kw(Kw::EndDo)])?;
+        self.expect_kw(Kw::EndDo)?;
+        self.eat(&Tok::Semicolon);
+        Ok(Stmt::ForRange {
+            var,
+            start,
+            end,
+            body,
+        })
+    }
+
+    fn expr_to_lvalue(&self, e: Expr) -> PResult<LValue> {
+        match e {
+            Expr::Var(name) => Ok(LValue::Var(name)),
+            Expr::Field { target, name } => Ok(LValue::Field { target, name }),
+            Expr::Index { target, index } => Ok(LValue::Index { target, index }),
+            _ => Err(format!("line {}: expression is not assignable", self.line())),
+        }
+    }
+
+    // ---- Expressions ------------------------------------------------------
+
+    pub fn parse_expr(&mut self) -> PResult<Expr> {
+        self.parse_or()
+    }
+
+    fn parse_or(&mut self) -> PResult<Expr> {
+        let mut left = self.parse_and()?;
+        while self.eat_kw(Kw::Or) {
+            let right = self.parse_and()?;
+            left = Expr::Binary {
+                op: BinOp::Or,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_and(&mut self) -> PResult<Expr> {
+        let mut left = self.parse_not()?;
+        while self.eat_kw(Kw::And) {
+            let right = self.parse_not()?;
+            left = Expr::Binary {
+                op: BinOp::And,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_not(&mut self) -> PResult<Expr> {
+        if self.eat_kw(Kw::Not) {
+            let e = self.parse_not()?;
+            Ok(Expr::Unary {
+                op: UnOp::Not,
+                expr: Box::new(e),
+            })
+        } else {
+            self.parse_comparison()
+        }
+    }
+
+    fn parse_comparison(&mut self) -> PResult<Expr> {
+        let mut left = self.parse_additive()?;
+        loop {
+            let op = match self.peek() {
+                Tok::Assign => Some(BinOp::Eq),
+                Tok::Ne => Some(BinOp::Ne),
+                Tok::Lt => Some(BinOp::Lt),
+                Tok::Gt => Some(BinOp::Gt),
+                Tok::Le => Some(BinOp::Le),
+                Tok::Ge => Some(BinOp::Ge),
+                _ => None,
+            };
+            let Some(op) = op else { break };
+            self.advance();
+            let right = self.parse_additive()?;
+            left = Expr::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_additive(&mut self) -> PResult<Expr> {
+        let mut left = self.parse_multiplicative()?;
+        loop {
+            let op = match self.peek() {
+                Tok::Plus => Some(BinOp::Add),
+                Tok::Minus => Some(BinOp::Sub),
+                _ => None,
+            };
+            let Some(op) = op else { break };
+            self.advance();
+            let right = self.parse_multiplicative()?;
+            left = Expr::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_multiplicative(&mut self) -> PResult<Expr> {
+        let mut left = self.parse_unary()?;
+        loop {
+            let op = match self.peek() {
+                Tok::Star => Some(BinOp::Mul),
+                Tok::Slash => Some(BinOp::Div),
+                Tok::Percent => Some(BinOp::Mod),
+                _ => None,
+            };
+            let Some(op) = op else { break };
+            self.advance();
+            let right = self.parse_unary()?;
+            left = Expr::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_unary(&mut self) -> PResult<Expr> {
+        match self.peek() {
+            Tok::Minus => {
+                self.advance();
+                let e = self.parse_unary()?;
+                Ok(Expr::Unary {
+                    op: UnOp::Neg,
+                    expr: Box::new(e),
+                })
+            }
+            Tok::Plus => {
+                self.advance();
+                let e = self.parse_unary()?;
+                Ok(Expr::Unary {
+                    op: UnOp::Pos,
+                    expr: Box::new(e),
+                })
+            }
+            _ => self.parse_postfix(),
+        }
+    }
+
+    fn parse_args(&mut self) -> PResult<Vec<Expr>> {
+        self.expect(&Tok::LParen)?;
+        let mut args = Vec::new();
+        if self.eat(&Tok::RParen) {
+            return Ok(args);
+        }
+        loop {
+            args.push(self.parse_expr()?);
+            if self.eat(&Tok::Comma) {
+                continue;
+            }
+            self.expect(&Tok::RParen)?;
+            break;
+        }
+        Ok(args)
+    }
+
+    fn parse_postfix(&mut self) -> PResult<Expr> {
+        let mut e = self.parse_primary()?;
+        loop {
+            if self.eat(&Tok::Dot) {
+                let name = self.expect_member_name()?;
+                if self.peek() == &Tok::LParen {
+                    let args = self.parse_args()?;
+                    e = Expr::Method {
+                        target: Box::new(e),
+                        name,
+                        args,
+                    };
+                } else {
+                    e = Expr::Field {
+                        target: Box::new(e),
+                        name,
+                    };
+                }
+            } else if self.eat(&Tok::LBracket) {
+                let index = self.parse_expr()?;
+                self.expect(&Tok::RBracket)?;
+                e = Expr::Index {
+                    target: Box::new(e),
+                    index: Box::new(index),
+                };
+            } else if self.peek() == &Tok::LParen {
+                match e {
+                    Expr::Var(name) => {
+                        let args = self.parse_args()?;
+                        e = Expr::Call { name, args };
+                    }
+                    other => {
+                        e = other;
+                        break;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+        Ok(e)
+    }
+
+    /// Member names after `.` may coincide with keywords (e.g. a structure key
+    /// or property named like a keyword); accept identifiers and keyword words.
+    fn expect_member_name(&mut self) -> PResult<String> {
+        match self.peek().clone() {
+            Tok::Ident(s) => {
+                self.advance();
+                Ok(s)
+            }
+            Tok::Kw(_) => {
+                // Recover the source spelling for keyword tokens.
+                let desc = match self.peek() {
+                    Tok::Kw(k) => keyword_to_member(*k),
+                    _ => unreachable!(),
+                };
+                self.advance();
+                Ok(desc.to_string())
+            }
+            other => Err(format!(
+                "line {}: expected member name, found {}",
+                self.line(),
+                other.describe()
+            )),
+        }
+    }
+
+    fn parse_primary(&mut self) -> PResult<Expr> {
+        match self.peek().clone() {
+            Tok::Number(n) => {
+                self.advance();
+                Ok(Expr::Number(n))
+            }
+            Tok::Str(s) => {
+                self.advance();
+                Ok(Expr::Str(s))
+            }
+            Tok::DateLit(s) => {
+                self.advance();
+                Ok(Expr::DateLit(s))
+            }
+            Tok::Kw(Kw::True) => {
+                self.advance();
+                Ok(Expr::Bool(true))
+            }
+            Tok::Kw(Kw::False) => {
+                self.advance();
+                Ok(Expr::Bool(false))
+            }
+            Tok::Kw(Kw::Undefined) => {
+                self.advance();
+                Ok(Expr::Undefined)
+            }
+            Tok::Kw(Kw::Null) => {
+                self.advance();
+                Ok(Expr::Null)
+            }
+            Tok::Kw(Kw::New) => {
+                self.advance();
+                let type_name = self.expect_ident()?;
+                let args = if self.peek() == &Tok::LParen {
+                    self.parse_args()?
+                } else {
+                    Vec::new()
+                };
+                Ok(Expr::New { type_name, args })
+            }
+            Tok::Ident(name) => {
+                self.advance();
+                Ok(Expr::Var(name))
+            }
+            Tok::LParen => {
+                self.advance();
+                let e = self.parse_expr()?;
+                self.expect(&Tok::RParen)?;
+                Ok(e)
+            }
+            other => Err(format!(
+                "line {}: unexpected {} in expression",
+                self.line(),
+                other.describe()
+            )),
+        }
+    }
+}
+
+fn keyword_to_member(kw: Kw) -> &'static str {
+    match kw {
+        Kw::Var => "Var",
+        Kw::Procedure => "Procedure",
+        Kw::EndProcedure => "EndProcedure",
+        Kw::Function => "Function",
+        Kw::EndFunction => "EndFunction",
+        Kw::If => "If",
+        Kw::Then => "Then",
+        Kw::ElsIf => "ElsIf",
+        Kw::Else => "Else",
+        Kw::EndIf => "EndIf",
+        Kw::While => "While",
+        Kw::Do => "Do",
+        Kw::EndDo => "EndDo",
+        Kw::For => "For",
+        Kw::Each => "Each",
+        Kw::In => "In",
+        Kw::To => "To",
+        Kw::Return => "Return",
+        Kw::Break => "Break",
+        Kw::Continue => "Continue",
+        Kw::Try => "Try",
+        Kw::Except => "Except",
+        Kw::EndTry => "EndTry",
+        Kw::Raise => "Raise",
+        Kw::New => "New",
+        Kw::True => "True",
+        Kw::False => "False",
+        Kw::Undefined => "Undefined",
+        Kw::Null => "Null",
+        Kw::And => "And",
+        Kw::Or => "Or",
+        Kw::Not => "Not",
+        Kw::Val => "Val",
+        Kw::Export => "Export",
+    }
+}
+
+/// Assignment-aware statement parser needs the left side parsed without
+/// consuming `=` as a comparison. `parse_stmt` uses `parse_expr`; we handle the
+/// ambiguity by checking in `parse_comparison`: `=` is NOT consumed there. To
+/// keep comparisons working (e.g. `Если А = 1 Тогда`), the comparison parser
+/// consumes `=`; therefore statement-level parsing must first try assignment.
+/// The `Parser` overrides this in `parse_stmt` by scanning: see `parse_stmt_expr`.
+impl Parser {
+    /// Parse the leading expression of a statement, stopping before an
+    /// assignment `=` if the expression is assignable.
+    fn parse_assignable_expr(&mut self) -> PResult<(Expr, bool)> {
+        // Save position; try to parse a primary/postfix chain only. If the next
+        // token is `=`, it's an assignment target.
+        let save = self.pos;
+        let e = self.parse_postfix();
+        if let Ok(expr) = e {
+            if self.peek() == &Tok::Assign && matches!(expr, Expr::Var(_) | Expr::Field { .. } | Expr::Index { .. }) {
+                return Ok((expr, true));
+            }
+        }
+        self.pos = save;
+        let e = self.parse_expr()?;
+        Ok((e, false))
+    }
+}
+
+/// Parse a whole module from source text.
+pub fn parse_module(src: &str) -> Result<Module, String> {
+    let tokens = tokenize(src).map_err(|(m, l, c)| format!("{}:{}: {}", l, c, m))?;
+    let mut p = Parser::new(tokens);
+    p.parse_module()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_module_with_function_and_if() {
+        let m = parse_module(
+            "Перем Счетчик;\nФункция Удвоить(Х)\n Если Х > 0 Тогда\n Возврат Х * 2;\n Иначе\n Возврат 0;\n КонецЕсли;\nКонецФункции",
+        )
+        .unwrap();
+        assert_eq!(m.vars, vec!["Счетчик".to_string()]);
+        assert_eq!(m.functions.len(), 1);
+        assert_eq!(m.functions[0].name, "Удвоить");
+        assert_eq!(m.functions[0].params, vec!["Х".to_string()]);
+    }
+
+    #[test]
+    fn parses_assignment_and_comparison() {
+        let m = parse_module("А = 1;\nЕсли А = 1 Тогда\nБ = А + 2;\nКонецЕсли;").unwrap();
+        assert_eq!(m.body.len(), 2);
+    }
+}

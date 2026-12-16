@@ -1,0 +1,1345 @@
+use super::{execute, QueryError};
+use crate::core::{Db, PostingRule, Ref, TabularRow, Value};
+use crate::lang::run_module_with_db;
+use crate::meta::demo::demo_configuration;
+use std::collections::BTreeMap;
+
+fn params(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.clone()))
+        .collect()
+}
+
+fn demo_db() -> Db {
+    let mut db = Db::new(demo_configuration());
+    db.add_posting_rule(PostingRule {
+        document: "Заказы".into(),
+        tabular_section: "Товары".into(),
+        register: "ОстаткиТоваров".into(),
+        dim_map: vec![("Номенклатура".into(), "Номенклатура".into())],
+        resource_map: vec![("Количество".into(), "Количество".into())],
+    });
+    let nom1 = db
+        .create_catalog_item("Номенклатура", "", "Демо-товар")
+        .unwrap();
+    if let Some(item) = db.catalog_item_mut("Номенклатура", "000000001") {
+        item.attrs.insert("Цена".into(), Value::Number(100.0));
+    }
+    let nom2 = db
+        .create_catalog_item("Номенклатура", "", "ДТест-товар")
+        .unwrap();
+    if let Some(item) = db.catalog_item_mut("Номенклатура", "000000002") {
+        item.attrs.insert("Цена".into(), Value::Number(250.0));
+    }
+
+    let mut doc1 = db.new_document("Заказы").unwrap();
+    doc1.date = "31.12.2026 23:00:00".into();
+    doc1.attrs
+        .insert("Комментарий".into(), Value::String("Первый".into()));
+    let mut row = TabularRow::new();
+    row.insert("Номенклатура".into(), Value::Ref(nom1.clone()));
+    row.insert("Цена".into(), Value::Number(100.0));
+    row.insert("Количество".into(), Value::Number(2.0));
+    row.insert("Скидка".into(), Value::Number(10.0));
+    row.insert("Сумма".into(), Value::Number(180.0));
+    doc1.tabular_rows_mut("Товары").push(row);
+    let num1 = db.save_document("Заказы", doc1).unwrap();
+    db.post_document("Заказы", &num1).unwrap();
+
+    let mut doc2 = db.new_document("Заказы").unwrap();
+    doc2.date = "02.01.2027 10:00:00".into();
+    doc2.attrs
+        .insert("Комментарий".into(), Value::String("Второй".into()));
+    let mut r1 = TabularRow::new();
+    r1.insert("Номенклатура".into(), Value::Ref(nom1));
+    r1.insert("Цена".into(), Value::Number(100.0));
+    r1.insert("Количество".into(), Value::Number(2.0));
+    r1.insert("Скидка".into(), Value::Number(10.0));
+    r1.insert("Сумма".into(), Value::Number(180.0));
+    let mut r2 = TabularRow::new();
+    r2.insert("Номенклатура".into(), Value::Ref(nom2));
+    r2.insert("Цена".into(), Value::Number(250.0));
+    r2.insert("Количество".into(), Value::Number(4.0));
+    r2.insert("Скидка".into(), Value::Number(0.0));
+    r2.insert("Сумма".into(), Value::Number(1000.0));
+    doc2.tabular_rows_mut("Товары").push(r1);
+    doc2.tabular_rows_mut("Товары").push(r2);
+    let _ = db.save_document("Заказы", doc2).unwrap();
+    db
+}
+
+#[test]
+fn catalog_select_with_where_and_star() {
+    let db = demo_db();
+    let res = execute(
+        &db,
+        "ВЫБРАТЬ Код, Наименование, Цена, Ссылка ИЗ Номенклатура ГДЕ Цена >= 200 УПОРЯДОЧИТЬ ПО Код",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(res.columns, vec!["Код", "Наименование", "Цена", "Ссылка"]);
+    assert_eq!(res.rows.len(), 1);
+    assert_eq!(res.rows[0][0], Value::String("000000002".into()));
+    assert_eq!(res.rows[0][1], Value::String("ДТест-товар".into()));
+    assert_eq!(res.rows[0][2], Value::Number(250.0));
+    assert_eq!(
+        res.rows[0][3],
+        Value::Ref(Ref::new("Номенклатура", "000000002"))
+    );
+    assert_eq!(res.column_index("цена"), Some(2));
+
+    let star = execute(
+        &db,
+        "ВЫБРАТЬ * ИЗ Номенклатура ГДЕ Наименование = \"Демо-товар\"",
+        &params(&[]),
+    )
+    .unwrap();
+    for name in ["Код", "Наименование", "ПометкаУдаления", "Цена", "Ссылка"] {
+        assert!(star.column_index(name).is_some(), "missing {}", name);
+    }
+    let price_idx = star.column_index("Цена").unwrap();
+    assert_eq!(star.rows[0][price_idx], Value::Number(100.0));
+    assert_eq!(star.rows.len(), 1);
+}
+
+#[test]
+fn document_order_desc_top_and_date_chronology() {
+    let db = demo_db();
+    let res = execute(
+        &db,
+        "ВЫБРАТЬ ПЕРВЫЕ 1 Д.Номер, Д.Дата, Д.Проведен ИЗ Заказы КАК Д УПОРЯДОЧИТЬ ПО Д.Дата УБЫВ",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(res.columns, vec!["Номер", "Дата", "Проведен"]);
+    assert_eq!(
+        res.rows,
+        vec![vec![
+            Value::String("00000002".into()),
+            Value::Date("02.01.2027 10:00:00".into()),
+            Value::Bool(false)
+        ]]
+    );
+
+    // Chronological (not DD.MM.YYYY lexicographic) ascending order.
+    let all = execute(
+        &db,
+        "ВЫБРАТЬ Номер, Дата ИЗ Заказы УПОРЯДОЧИТЬ ПО Дата ВОЗР",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(all.rows.len(), 2);
+    assert_eq!(all.rows[0][0], Value::String("00000001".into()));
+    assert_eq!(all.rows[1][0], Value::String("00000002".into()));
+}
+
+#[test]
+fn distinct_and_top_order_of_operations() {
+    let db = demo_db();
+    let res = execute(
+        &db,
+        "ВЫБРАТЬ РАЗЛИЧНЫЕ Т.Цена ИЗ Заказы.Товары КАК Т",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        res.rows,
+        vec![
+            vec![Value::Number(100.0)],
+            vec![Value::Number(250.0)]
+        ]
+    );
+
+    // Pipeline: WHERE -> projection -> DISTINCT -> ORDER BY -> TOP.
+    let res = execute(
+        &db,
+        "ВЫБРАТЬ РАЗЛИЧНЫЕ ПЕРВЫЕ 1 Т.Цена ИЗ Заказы.Товары КАК Т УПОРЯДОЧИТЬ ПО Т.Цена УБЫВ",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(res.rows, vec![vec![Value::Number(250.0)]]);
+}
+
+#[test]
+fn aliases_quoted_aliases_and_table_qualification() {
+    let db = demo_db();
+    let res = execute(
+        &db,
+        "ВЫБРАТЬ Д.Номер КАК \"НомерДок\", Д.Комментарий КАК Комм ИЗ Заказы КАК Д УПОРЯДОЧИТЬ ПО НомерДок",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(res.columns, vec!["НомерДок", "Комм"]);
+    assert_eq!(res.rows.len(), 2);
+    assert_eq!(res.rows[0][0], Value::String("00000001".into()));
+    assert_eq!(res.rows[0][1], Value::String("Первый".into()));
+    assert_eq!(res.rows[1][0], Value::String("00000002".into()));
+    assert_eq!(res.rows[1][1], Value::String("Второй".into()));
+
+    let by_table = execute(
+        &db,
+        "ВЫБРАТЬ Заказы.Номер, Заказы.Дата ИЗ Заказы УПОРЯДОЧИТЬ ПО 2 УБЫВ",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(by_table.rows[0][0], Value::String("00000002".into()));
+    assert_eq!(by_table.rows[1][0], Value::String("00000001".into()));
+}
+
+#[test]
+fn parameters_and_arithmetic_precedence() {
+    let db = demo_db();
+    let p = params(&[
+        ("МинЦена", Value::Number(200.0)),
+        ("Надбавка", Value::Number(10.0)),
+    ]);
+    let res = execute(
+        &db,
+        "ВЫБРАТЬ Наименование, Цена + &Надбавка КАК Итог ИЗ Номенклатура ГДЕ Цена >= &МинЦена",
+        &p,
+    )
+    .unwrap();
+    assert_eq!(res.columns, vec!["Наименование", "Итог"]);
+    assert_eq!(
+        res.rows,
+        vec![vec![
+            Value::String("ДТест-товар".into()),
+            Value::Number(260.0)
+        ]]
+    );
+
+    let calc = execute(
+        &db,
+        "ВЫБРАТЬ ПЕРВЫЕ 1 2 + 3 * 4 КАК Результат, (2 + 3) * 4 КАК Другой, -2 + 10 / 2 КАК Третий ИЗ Номенклатура",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        calc.rows,
+        vec![vec![
+            Value::Number(14.0),
+            Value::Number(20.0),
+            Value::Number(3.0)
+        ]]
+    );
+}
+
+#[test]
+fn tabular_source_computed_columns_and_parent_fields() {
+    let db = demo_db();
+    let res = execute(
+        &db,
+        "ВЫБРАТЬ Заказы.Номер КАК НомерЗаказа, Т.Номенклатура, Т.Цена * Т.Количество КАК Сумма2 ИЗ Заказы.Товары КАК Т ГДЕ Т.Цена * Т.Количество > 500 УПОРЯДОЧИТЬ ПО Сумма2 УБЫВ",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(res.columns, vec!["НомерЗаказа", "Номенклатура", "Сумма2"]);
+    assert_eq!(res.rows.len(), 1);
+    assert_eq!(res.rows[0][0], Value::String("00000002".into()));
+    assert_eq!(
+        res.rows[0][1],
+        Value::Ref(Ref::new("Номенклатура", "000000002"))
+    );
+    assert_eq!(res.rows[0][2], Value::Number(1000.0));
+
+    let p = params(&[(
+        "Ном",
+        Value::Ref(Ref::new("Номенклатура", "000000002")),
+    )]);
+    let parent_alias = execute(
+        &db,
+        "ВЫБРАТЬ Т.Номер, Цена, Количество ИЗ Заказы.Товары КАК Т ГДЕ Т.Номенклатура = &Ном",
+        &p,
+    )
+    .unwrap();
+    assert_eq!(parent_alias.rows.len(), 1);
+    assert_eq!(parent_alias.rows[0][0], Value::String("00000002".into()));
+    assert_eq!(parent_alias.rows[0][1], Value::Number(250.0));
+    assert_eq!(parent_alias.rows[0][2], Value::Number(4.0));
+
+    let full_path = execute(
+        &db,
+        "ВЫБРАТЬ Заказы.Товары.Номенклатура ИЗ Заказы.Товары ГДЕ Заказы.Номер = \"00000001\"",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(full_path.rows.len(), 1);
+    assert_eq!(
+        full_path.rows[0][0],
+        Value::Ref(Ref::new("Номенклатура", "000000001"))
+    );
+}
+
+#[test]
+fn register_movements_select() {
+    let db = demo_db();
+    let res = execute(
+        &db,
+        "ВЫБРАТЬ Регистратор, Номенклатура, Количество ИЗ ОстаткиТоваров",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(res.columns, vec!["Регистратор", "Номенклатура", "Количество"]);
+    assert_eq!(res.rows.len(), 1);
+    assert_eq!(
+        res.rows[0][0],
+        Value::Ref(Ref::new("Заказы", "00000001"))
+    );
+    assert_eq!(
+        res.rows[0][1],
+        Value::Ref(Ref::new("Номенклатура", "000000001"))
+    );
+    assert_eq!(res.rows[0][2], Value::Number(2.0));
+}
+
+#[test]
+fn query_errors_syntax_table_field_join() {
+    let db = demo_db();
+    assert!(matches!(
+        execute(&db, "ВЫБРАТЬ ИЗ Заказы", &params(&[])),
+        Err(QueryError::Syntax(_))
+    ));
+    assert!(matches!(
+        execute(&db, "ВЫБРАТЬ * ИЗ НетТакойТаблицы", &params(&[])),
+        Err(QueryError::UnknownTable(_))
+    ));
+    assert!(matches!(
+        execute(&db, "ВЫБРАТЬ * ИЗ Заказы.НетТакойТЧ", &params(&[])),
+        Err(QueryError::UnknownTable(_))
+    ));
+    assert!(matches!(
+        execute(&db, "ВЫБРАТЬ НетПоля ИЗ Заказы", &params(&[])),
+        Err(QueryError::UnknownField(_))
+    ));
+    assert!(matches!(
+        execute(&db, "ВЫБРАТЬ Номер ИЗ Заказы ГДЕ НетПоля = 1", &params(&[])),
+        Err(QueryError::UnknownField(_))
+    ));
+    match execute(&db, "ВЫБРАТЬ * ИЗ Заказы, Номенклатура", &params(&[])) {
+        Err(QueryError::Unsupported(s)) => assert_eq!(s, "JOIN"),
+        other => panic!("expected Unsupported(JOIN), got {:?}", other),
+    }
+}
+
+#[test]
+fn english_keywords_and_distinct() {
+    let db = demo_db();
+    let res = execute(
+        &db,
+        "select top 1 d.Номер as Num, d.Дата as Dt from Заказы as d where not d.Проведен and d.Номер <> \"000\" order by Dt desc",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(res.columns, vec!["Num", "Dt"]);
+    assert_eq!(res.rows.len(), 1);
+    assert_eq!(res.rows[0][0], Value::String("00000002".into()));
+    assert_eq!(
+        res.rows[0][1],
+        Value::Date("02.01.2027 10:00:00".into())
+    );
+
+    let distinct = execute(
+        &db,
+        "SELECT DISTINCT T.Цена FROM Заказы.Товары AS T ORDER BY T.Цена ASC",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        distinct.rows,
+        vec![
+            vec![Value::Number(100.0)],
+            vec![Value::Number(250.0)]
+        ]
+    );
+}
+
+#[test]
+fn date_literal_comparison_and_selection() {
+    let db = demo_db();
+    let res = execute(
+        &db,
+        "ВЫБРАТЬ Номер ИЗ Заказы ГДЕ Дата >= '20270101' УПОРЯДОЧИТЬ ПО Номер",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(res.rows, vec![vec![Value::String("00000002".into())]]);
+
+    let exact = execute(
+        &db,
+        "ВЫБРАТЬ Номер ИЗ Заказы ГДЕ Дата = '20261231230000'",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(exact.rows, vec![vec![Value::String("00000001".into())]]);
+
+    let literal = execute(
+        &db,
+        "ВЫБРАТЬ ПЕРВЫЕ 1 '20261231230000' КАК Д ИЗ Номенклатура",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        literal.rows[0][0],
+        Value::Date("31.12.2026 23:00:00".into())
+    );
+}
+
+#[test]
+fn null_equality_and_undefined_sorts_last() {
+    let mut db = demo_db();
+    if let Some(item) = db.catalog_item_mut("Номенклатура", "000000001") {
+        item.attrs.insert("Доп".into(), Value::Undefined);
+    }
+    if let Some(item) = db.catalog_item_mut("Номенклатура", "000000002") {
+        item.attrs.insert("Доп".into(), Value::Number(5.0));
+    }
+
+    for direction in ["ВОЗР", "УБЫВ"] {
+        let res = execute(
+            &db,
+            &format!(
+                "ВЫБРАТЬ Код ИЗ Номенклатура УПОРЯДОЧИТЬ ПО Доп {}",
+                direction
+            ),
+            &params(&[]),
+        )
+        .unwrap();
+        assert_eq!(res.rows[0][0], Value::String("000000002".into()));
+        assert_eq!(res.rows[1][0], Value::String("000000001".into()));
+    }
+
+    let null_eq = execute(
+        &db,
+        "ВЫБРАТЬ Код ИЗ Номенклатура ГДЕ NULL = NULL",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(null_eq.rows.len(), 2);
+
+    let null_cmp = execute(
+        &db,
+        "ВЫБРАТЬ Код ИЗ Номенклатура ГДЕ NULL < 1",
+        &params(&[]),
+    )
+    .unwrap();
+    assert!(null_cmp.rows.is_empty());
+
+    let undef_eq = execute(
+        &db,
+        "ВЫБРАТЬ Код ИЗ Номенклатура ГДЕ Доп = Неопределено",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(undef_eq.rows, vec![vec![Value::String("000000001".into())]]);
+}
+
+#[test]
+fn boolean_logic_and_not() {
+    let db = demo_db();
+    let posted = execute(
+        &db,
+        "ВЫБРАТЬ Номер ИЗ Заказы ГДЕ Проведен = Истина",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(posted.rows, vec![vec![Value::String("00000001".into())]]);
+
+    let not_posted = execute(
+        &db,
+        "ВЫБРАТЬ Номер ИЗ Заказы ГДЕ НЕ Проведен",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(not_posted.rows, vec![vec![Value::String("00000002".into())]]);
+
+    let or_res = execute(
+        &db,
+        "ВЫБРАТЬ Номер ИЗ Заказы ГДЕ Проведен ИЛИ Номер = \"00000002\" УПОРЯДОЧИТЬ ПО Номер",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(or_res.rows.len(), 2);
+}
+
+#[test]
+fn in_list_predicate_with_values_and_params() {
+    let db = demo_db();
+    let p = params(&[("Second", Value::String("000000002".into()))]);
+    let res = execute(
+        &db,
+        r#"ВЫБРАТЬ Код ИЗ Номенклатура ГДЕ Код В ("000000001", &Second) УПОРЯДОЧИТЬ ПО Код"#,
+        &p,
+    )
+    .unwrap();
+    assert_eq!(
+        res.rows,
+        vec![
+            vec![Value::String("000000001".into())],
+            vec![Value::String("000000002".into())],
+        ]
+    );
+
+    let one = execute(
+        &db,
+        "ВЫБРАТЬ Код ИЗ Номенклатура ГДЕ Цена IN (100)",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(one.rows, vec![vec![Value::String("000000001".into())]]);
+
+    let none = execute(
+        &db,
+        "ВЫБРАТЬ Код ИЗ Номенклатура ГДЕ Цена В (300, 400)",
+        &params(&[]),
+    )
+    .unwrap();
+    assert!(none.rows.is_empty());
+}
+
+#[test]
+fn between_predicate_numeric_and_date() {
+    let db = demo_db();
+    let num = execute(
+        &db,
+        "ВЫБРАТЬ Код ИЗ Номенклатура ГДЕ Цена МЕЖДУ 100 И 200 УПОРЯДОЧИТЬ ПО Код",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(num.rows, vec![vec![Value::String("000000001".into())]]);
+
+    let both = execute(
+        &db,
+        "ВЫБРАТЬ Код ИЗ Номенклатура ГДЕ Цена BETWEEN 100 AND 250 УПОРЯДОЧИТЬ ПО Код",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(both.rows.len(), 2);
+
+    let date = execute(
+        &db,
+        "ВЫБРАТЬ Номер ИЗ Заказы ГДЕ Дата МЕЖДУ '20270101' И '20270131'",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(date.rows, vec![vec![Value::String("00000002".into())]]);
+
+    let wrong_order = execute(
+        &db,
+        "ВЫБРАТЬ Код ИЗ Номенклатура ГДЕ Цена МЕЖДУ 250 И 100",
+        &params(&[]),
+    )
+    .unwrap();
+    assert!(wrong_order.rows.is_empty());
+}
+
+#[test]
+fn like_predicate_percent_and_underscore_case_sensitive() {
+    let db = demo_db();
+    let under = execute(
+        &db,
+        r#"ВЫБРАТЬ Наименование ИЗ Номенклатура ГДЕ Наименование ПОДОБНО "Д_мо-товар""#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        under.rows,
+        vec![vec![Value::String("Демо-товар".into())]]
+    );
+
+    let pct = execute(
+        &db,
+        r#"ВЫБРАТЬ Наименование ИЗ Номенклатура ГДЕ Наименование LIKE "%Тест%" УПОРЯДОЧИТЬ ПО Наименование"#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        pct.rows,
+        vec![vec![Value::String("ДТест-товар".into())]]
+    );
+
+    // Modeled slice-1 restriction: LIKE is case-sensitive.
+    let lower = execute(
+        &db,
+        r#"ВЫБРАТЬ Наименование ИЗ Номенклатура ГДЕ Наименование LIKE "д%""#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert!(lower.rows.is_empty());
+}
+
+#[test]
+fn is_null_and_is_not_null_predicates() {
+    let mut db = demo_db();
+    if let Some(item) = db.catalog_item_mut("Номенклатура", "000000001") {
+        item.attrs.insert("Доп".into(), Value::Undefined);
+    }
+    if let Some(item) = db.catalog_item_mut("Номенклатура", "000000002") {
+        item.attrs.insert("Доп".into(), Value::Number(5.0));
+    }
+
+    let null_ru = execute(
+        &db,
+        "ВЫБРАТЬ Код ИЗ Номенклатура ГДЕ Доп ЕСТЬ NULL",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        null_ru.rows,
+        vec![vec![Value::String("000000001".into())]]
+    );
+
+    let not_null_ru = execute(
+        &db,
+        "ВЫБРАТЬ Код ИЗ Номенклатура ГДЕ Доп ЕСТЬНЕNULL",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        not_null_ru.rows,
+        vec![vec![Value::String("000000002".into())]]
+    );
+
+    let null_en = execute(
+        &db,
+        "ВЫБРАТЬ Код ИЗ Номенклатура ГДЕ Доп IS NULL",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(null_en.rows, null_ru.rows);
+
+    let not_null_en = execute(
+        &db,
+        "ВЫБРАТЬ Код ИЗ Номенклатура ГДЕ Доп IS NOT NULL",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(not_null_en.rows, not_null_ru.rows);
+
+    let literal_null = execute(
+        &db,
+        "ВЫБРАТЬ Код ИЗ Номенклатура ГДЕ NULL IS NULL",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(literal_null.rows.len(), 2);
+}
+
+#[test]
+fn left_join_emits_unmatched_rows_with_undefined_right_fields() {
+    let mut db = demo_db();
+    let _ = db
+        .create_catalog_item("Номенклатура", "", "Неиспользуемый")
+        .unwrap();
+    let res = execute(
+        &db,
+        r#"
+        ВЫБРАТЬ Н.Код КАК Код, Т.Номер КАК Док, Т.Цена КАК Цена
+        ИЗ Номенклатура КАК Н
+        ЛЕВОЕ ВНЕШНЕЕ СОЕДИНЕНИЕ Заказы.Товары КАК Т
+            ПО Н.Ссылка = Т.Номенклатура
+        УПОРЯДОЧИТЬ ПО Код, Док
+        "#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(res.columns, vec!["Код", "Док", "Цена"]);
+    assert_eq!(
+        res.rows,
+        vec![
+            vec![
+                Value::String("000000001".into()),
+                Value::String("00000001".into()),
+                Value::Number(100.0),
+            ],
+            vec![
+                Value::String("000000001".into()),
+                Value::String("00000002".into()),
+                Value::Number(100.0),
+            ],
+            vec![
+                Value::String("000000002".into()),
+                Value::String("00000002".into()),
+                Value::Number(250.0),
+            ],
+            vec![
+                Value::String("000000003".into()),
+                Value::Undefined,
+                Value::Undefined,
+            ],
+        ]
+    );
+
+    let english = execute(
+        &db,
+        r#"
+        ВЫБРАТЬ Н.Код
+        ИЗ Номенклатура КАК Н
+        LEFT JOIN Заказы.Товары КАК Т ON Н.Ссылка = Т.Номенклатура
+        ГДЕ Т.Номенклатура ЕСТЬ NULL
+        "#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        english.rows,
+        vec![vec![Value::String("000000003".into())]]
+    );
+}
+
+#[test]
+fn inner_join_matches_both_sides() {
+    let db = demo_db();
+    let res = execute(
+        &db,
+        r#"
+        ВЫБРАТЬ Н.Код, Т.Цена
+        ИЗ Номенклатура КАК Н
+        INNER JOIN Заказы.Товары КАК Т ON Н.Ссылка = Т.Номенклатура
+        УПОРЯДОЧИТЬ ПО Н.Код, Т.Цена
+        "#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        res.rows,
+        vec![
+            vec![Value::String("000000001".into()), Value::Number(100.0)],
+            vec![Value::String("000000001".into()), Value::Number(100.0)],
+            vec![Value::String("000000002".into()), Value::Number(250.0)],
+        ]
+    );
+
+    let none = execute(
+        &db,
+        r#"
+        ВЫБРАТЬ Н.Код
+        ИЗ Номенклатура КАК Н
+        ВНУТРЕННЕЕ СОЕДИНЕНИЕ Заказы КАК Д ПО Н.Код = Д.Номер
+        "#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert!(none.rows.is_empty());
+}
+
+#[test]
+fn chained_joins_with_two_joins() {
+    let db = demo_db();
+    let res = execute(
+        &db,
+        r#"
+        ВЫБРАТЬ Д.Номер, Т.Цена, Н.Наименование
+        ИЗ Заказы КАК Д
+        ВНУТРЕННЕЕ СОЕДИНЕНИЕ Заказы.Товары КАК Т ПО Д.Номер = Т.Номер
+        ЛЕВОЕ СОЕДИНЕНИЕ Номенклатура КАК Н ПО Т.Номенклатура = Н.Ссылка
+        УПОРЯДОЧИТЬ ПО Д.Номер, Т.Цена
+        "#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        res.rows,
+        vec![
+            vec![
+                Value::String("00000001".into()),
+                Value::Number(100.0),
+                Value::String("Демо-товар".into()),
+            ],
+            vec![
+                Value::String("00000002".into()),
+                Value::Number(100.0),
+                Value::String("Демо-товар".into()),
+            ],
+            vec![
+                Value::String("00000002".into()),
+                Value::Number(250.0),
+                Value::String("ДТест-товар".into()),
+            ],
+        ]
+    );
+}
+
+#[test]
+fn aggregate_functions_sum_count_max_min_avg() {
+    let db = demo_db();
+    let res = execute(
+        &db,
+        r#"
+        ВЫБРАТЬ
+            СУММА(Т.Цена * Т.Количество) КАК Сумма,
+            КОЛИЧЕСТВО(*) КАК Всего,
+            КОЛИЧЕСТВО(Т.Скидка) КАК Скидки,
+            МАКСИМУМ(Т.Цена) КАК Макс,
+            МИНИМУМ(Т.Цена) КАК Мин,
+            СРЕДНЕЕ(Т.Цена) КАК Среднее
+        ИЗ Заказы.Товары КАК Т
+        "#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        res.columns,
+        vec!["Сумма", "Всего", "Скидки", "Макс", "Мин", "Среднее"]
+    );
+    assert_eq!(
+        res.rows,
+        vec![vec![
+            Value::Number(1400.0),
+            Value::Number(3.0),
+            Value::Number(3.0),
+            Value::Number(250.0),
+            Value::Number(100.0),
+            Value::Number(150.0),
+        ]]
+    );
+}
+
+#[test]
+fn aggregate_skips_non_numeric_and_null_and_handles_empty_input() {
+    let mut db = demo_db();
+    if let Some(item) = db.catalog_item_mut("Номенклатура", "000000001") {
+        item.attrs.insert("Доп".into(), Value::Undefined);
+    }
+    if let Some(item) = db.catalog_item_mut("Номенклатура", "000000002") {
+        item.attrs.insert("Доп".into(), Value::Number(5.0));
+    }
+    let res = execute(
+        &db,
+        r#"
+        ВЫБРАТЬ
+            КОЛИЧЕСТВО(Доп) КАК Кол,
+            СУММА(Доп) КАК Сум,
+            СРЕДНЕЕ(Доп) КАК Ср,
+            МАКСИМУМ(Доп) КАК Макс,
+            МИНИМУМ(Доп) КАК Мин
+        ИЗ Номенклатура
+        "#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        res.rows,
+        vec![vec![
+            Value::Number(1.0),
+            Value::Number(5.0),
+            Value::Number(5.0),
+            Value::Number(5.0),
+            Value::Number(5.0),
+        ]]
+    );
+
+    let empty = execute(
+        &db,
+        r#"
+        ВЫБРАТЬ
+            КОЛИЧЕСТВО(*) КАК Кол,
+            СУММА(Цена) КАК Сум,
+            СРЕДНЕЕ(Цена) КАК Ср,
+            МАКСИМУМ(Цена) КАК Макс
+        ИЗ Номенклатура
+        ГДЕ Цена > 1000
+        "#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        empty.rows,
+        vec![vec![
+            Value::Number(0.0),
+            Value::Number(0.0),
+            Value::Undefined,
+            Value::Undefined,
+        ]]
+    );
+}
+
+#[test]
+fn group_by_multiple_groups_and_order() {
+    let db = demo_db();
+    let res = execute(
+        &db,
+        r#"
+        ВЫБРАТЬ Т.Номенклатура, КОЛИЧЕСТВО(*) КАК Строк, СУММА(Т.Количество) КАК Кол
+        ИЗ Заказы.Товары КАК Т
+        СГРУППИРОВАТЬ ПО Т.Номенклатура
+        УПОРЯДОЧИТЬ ПО Строк УБЫВ
+        "#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        res.rows,
+        vec![
+            vec![
+                Value::Ref(Ref::new("Номенклатура", "000000001")),
+                Value::Number(2.0),
+                Value::Number(4.0),
+            ],
+            vec![
+                Value::Ref(Ref::new("Номенклатура", "000000002")),
+                Value::Number(1.0),
+                Value::Number(4.0),
+            ],
+        ]
+    );
+
+    let multi = execute(
+        &db,
+        r#"
+        ВЫБРАТЬ Т.Номер, Т.Номенклатура, КОЛИЧЕСТВО(*) КАК Строк
+        ИЗ Заказы.Товары КАК Т
+        СГРУППИРОВАТЬ ПО Т.Номер, Т.Номенклатура
+        УПОРЯДОЧИТЬ ПО Т.Номер, Т.Номенклатура
+        "#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        multi.rows,
+        vec![
+            vec![
+                Value::String("00000001".into()),
+                Value::Ref(Ref::new("Номенклатура", "000000001")),
+                Value::Number(1.0),
+            ],
+            vec![
+                Value::String("00000002".into()),
+                Value::Ref(Ref::new("Номенклатура", "000000001")),
+                Value::Number(1.0),
+            ],
+            vec![
+                Value::String("00000002".into()),
+                Value::Ref(Ref::new("Номенклатура", "000000002")),
+                Value::Number(1.0),
+            ],
+        ]
+    );
+}
+
+#[test]
+fn having_filters_groups_by_aggregate_and_alias() {
+    let db = demo_db();
+    let by_agg = execute(
+        &db,
+        r#"
+        ВЫБРАТЬ Т.Номенклатура, КОЛИЧЕСТВО(*) КАК Строк
+        ИЗ Заказы.Товары КАК Т
+        СГРУППИРОВАТЬ ПО Т.Номенклатура
+        ИМЕЮЩИЕ КОЛИЧЕСТВО(*) > 1
+        "#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        by_agg.rows,
+        vec![vec![
+            Value::Ref(Ref::new("Номенклатура", "000000001")),
+            Value::Number(2.0),
+        ]]
+    );
+
+    let by_alias = execute(
+        &db,
+        r#"
+        ВЫБРАТЬ Т.Номенклатура, КОЛИЧЕСТВО(*) КАК Строк
+        ИЗ Заказы.Товары КАК Т
+        GROUP BY Т.Номенклатура
+        HAVING Строк >= 2
+        "#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(by_alias.rows, by_agg.rows);
+}
+
+#[test]
+fn aggregate_over_join_grouped_by_document_number() {
+    let db = demo_db();
+    let res = execute(
+        &db,
+        r#"
+        ВЫБРАТЬ Д.Номер, КОЛИЧЕСТВО(*) КАК Строк, СУММА(Т.Сумма) КАК Итого
+        ИЗ Заказы КАК Д
+        ВНУТРЕННЕЕ СОЕДИНЕНИЕ Заказы.Товары КАК Т ПО Д.Номер = Т.Номер
+        СГРУППИРОВАТЬ ПО Д.Номер
+        УПОРЯДОЧИТЬ ПО Д.Номер
+        "#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        res.rows,
+        vec![
+            vec![
+                Value::String("00000001".into()),
+                Value::Number(1.0),
+                Value::Number(180.0),
+            ],
+            vec![
+                Value::String("00000002".into()),
+                Value::Number(2.0),
+                Value::Number(1180.0),
+            ],
+        ]
+    );
+}
+
+#[test]
+fn query_script_via_new_query_with_grouping_still_works() {
+    let db = demo_db();
+    let res = run_module_with_db(
+        &db,
+        r#"
+        Запрос = Новый Запрос;
+        Запрос.Текст = "ВЫБРАТЬ Т.Номер, КОЛИЧЕСТВО(*) КАК Строк ИЗ Заказы.Товары КАК Т СГРУППИРОВАТЬ ПО Т.Номер УПОРЯДОЧИТЬ ПО Т.Номер";
+        Выборка = Запрос.Выполнить().Выбрать();
+        Пока Выборка.Следующий() Цикл
+            Сообщить(Выборка.Номер + " " + Строка(Выборка.Строк));
+        КонецЦикла;
+        "#,
+    )
+    .unwrap();
+    assert_eq!(res.output, vec!["00000001 1", "00000002 2"]);
+}
+
+#[test]
+fn not_in_values_and_english_infix() {
+    let db = demo_db();
+    let ru = execute(
+        &db,
+        r#"ВЫБРАТЬ Код ИЗ Номенклатура ГДЕ Код НЕ В ("000000001") УПОРЯДОЧИТЬ ПО Код"#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(ru.rows, vec![vec![Value::String("000000002".into())]]);
+
+    let en = execute(
+        &db,
+        r#"ВЫБРАТЬ Код ИЗ Номенклатура ГДЕ Код NOT IN ("000000001") УПОРЯДОЧИТЬ ПО Код"#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(en.rows, ru.rows);
+
+    let none = execute(
+        &db,
+        "ВЫБРАТЬ Код ИЗ Номенклатура ГДЕ Цена NOT IN (100, 250)",
+        &params(&[]),
+    )
+    .unwrap();
+    assert!(none.rows.is_empty());
+}
+
+#[test]
+fn not_in_with_parameter() {
+    let db = demo_db();
+    let p = params(&[("Excluded", Value::String("000000001".into()))]);
+    let ru = execute(
+        &db,
+        r#"ВЫБРАТЬ Код ИЗ Номенклатура ГДЕ Код НЕ В (&Excluded) УПОРЯДОЧИТЬ ПО Код"#,
+        &p,
+    )
+    .unwrap();
+    assert_eq!(ru.rows, vec![vec![Value::String("000000002".into())]]);
+
+    let p2 = params(&[
+        ("A", Value::String("000000001".into())),
+        ("B", Value::String("000000002".into())),
+    ]);
+    let none = execute(
+        &db,
+        "ВЫБРАТЬ Код ИЗ Номенклатура ГДЕ Код NOT IN (&A, &B)",
+        &p2,
+    )
+    .unwrap();
+    assert!(none.rows.is_empty());
+}
+
+#[test]
+fn not_like_patterns() {
+    let db = demo_db();
+    let ru = execute(
+        &db,
+        r#"ВЫБРАТЬ Наименование ИЗ Номенклатура ГДЕ Наименование НЕ ПОДОБНО "Д_мо-товар" УПОРЯДОЧИТЬ ПО Наименование"#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        ru.rows,
+        vec![vec![Value::String("ДТест-товар".into())]]
+    );
+
+    let en = execute(
+        &db,
+        r#"ВЫБРАТЬ Наименование ИЗ Номенклатура ГДЕ Наименование NOT LIKE "%Тест%" УПОРЯДОЧИТЬ ПО Наименование"#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        en.rows,
+        vec![vec![Value::String("Демо-товар".into())]]
+    );
+}
+
+#[test]
+fn not_between_values_and_dates() {
+    let db = demo_db();
+    let ru = execute(
+        &db,
+        "ВЫБРАТЬ Код ИЗ Номенклатура ГДЕ Цена НЕ МЕЖДУ 100 И 200",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(ru.rows, vec![vec![Value::String("000000002".into())]]);
+
+    let en = execute(
+        &db,
+        "ВЫБРАТЬ Код ИЗ Номенклатура ГДЕ Цена NOT BETWEEN 100 AND 250",
+        &params(&[]),
+    )
+    .unwrap();
+    assert!(en.rows.is_empty());
+
+    let date = execute(
+        &db,
+        "ВЫБРАТЬ Номер ИЗ Заказы ГДЕ Дата NOT BETWEEN '20270101' И '20270131'",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(date.rows, vec![vec![Value::String("00000001".into())]]);
+}
+
+#[test]
+fn balance_table_groups_dimensions_and_sums_resources() {
+    let mut db = demo_db();
+    if let Some(doc) = db.document_mut("Заказы", "00000002") {
+        doc.tabular_rows_mut("Товары")[0].insert("Количество".into(), Value::Number(7.0));
+    }
+    db.post_document("Заказы", "00000002").unwrap();
+
+    let res = execute(
+        &db,
+        "ВЫБРАТЬ Номенклатура, Количество ИЗ ОстаткиТоваров.Остатки УПОРЯДОЧИТЬ ПО Количество УБЫВ",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(res.columns, vec!["Номенклатура", "Количество"]);
+    assert_eq!(
+        res.rows,
+        vec![
+            vec![
+                Value::Ref(Ref::new("Номенклатура", "000000001")),
+                Value::Number(9.0),
+            ],
+            vec![
+                Value::Ref(Ref::new("Номенклатура", "000000002")),
+                Value::Number(4.0),
+            ],
+        ]
+    );
+
+    let star = execute(
+        &db,
+        "ВЫБРАТЬ * ИЗ ОстаткиТоваров.Остатки",
+        &params(&[]),
+    )
+    .unwrap();
+    assert!(star.column_index("Номенклатура").is_some());
+    assert!(star.column_index("Количество").is_some());
+    assert!(star.column_index("Регистратор").is_none());
+}
+
+#[test]
+fn balance_table_period_filter_inclusive_and_parameter() {
+    let mut db = demo_db();
+    db.post_document("Заказы", "00000002").unwrap();
+
+    // '20270101' includes doc 31.12.2026 23:00:00 and excludes 02.01.2027 10:00:00.
+    let jan1 = execute(
+        &db,
+        "ВЫБРАТЬ Номенклатура, Количество ИЗ ОстаткиТоваров.Остатки('20270101') УПОРЯДОЧИТЬ ПО Номенклатура",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        jan1.rows,
+        vec![vec![
+            Value::Ref(Ref::new("Номенклатура", "000000001")),
+            Value::Number(2.0),
+        ]]
+    );
+
+    let period_before = params(&[("Период", Value::Date("30.12.2026 0:00:00".into()))]);
+    let none = execute(
+        &db,
+        "ВЫБРАТЬ Номенклатура, Количество ИЗ ОстаткиТоваров.Остатки(&Период)",
+        &period_before,
+    )
+    .unwrap();
+    assert!(none.rows.is_empty());
+
+    let period_after = params(&[("Период", Value::String("02.01.2027 10:00:00".into()))]);
+    let all = execute(
+        &db,
+        "ВЫБРАТЬ Номенклатура, Количество ИЗ РегистрНакопления.ОстаткиТоваров.Остатки(&Период) УПОРЯДОЧИТЬ ПО Номенклатура",
+        &period_after,
+    )
+    .unwrap();
+    assert_eq!(all.rows.len(), 2);
+    assert_eq!(all.rows[0][1], Value::Number(4.0));
+    assert_eq!(all.rows[1][1], Value::Number(4.0));
+
+    let bad = execute(
+        &db,
+        "ВЫБРАТЬ Номенклатура ИЗ ОстаткиТоваров.Остатки(20270101)",
+        &params(&[]),
+    );
+    assert!(matches!(bad, Err(QueryError::Unsupported(_))));
+}
+
+#[test]
+fn balance_table_alias_where_order_and_full_spelling() {
+    let mut db = demo_db();
+    db.post_document("Заказы", "00000002").unwrap();
+    let p = params(&[(
+        "Ном",
+        Value::Ref(Ref::new("Номенклатура", "000000001")),
+    )]);
+    let res = execute(
+        &db,
+        r#"
+        ВЫБРАТЬ О.Номенклатура, О.Количество КАК Кол
+        ИЗ РегистрНакопления.ОстаткиТоваров.Остатки КАК О
+        ГДЕ О.Номенклатура = &Ном
+        УПОРЯДОЧИТЬ ПО Кол УБЫВ
+        "#,
+        &p,
+    )
+    .unwrap();
+    assert_eq!(res.columns, vec!["Номенклатура", "Кол"]);
+    assert_eq!(
+        res.rows,
+        vec![vec![
+            Value::Ref(Ref::new("Номенклатура", "000000001")),
+            Value::Number(4.0),
+        ]]
+    );
+
+    let all = execute(
+        &db,
+        r#"
+        ВЫБРАТЬ О.Номенклатура, О.Количество КАК Кол
+        ИЗ ОстаткиТоваров.Остатки КАК О
+        УПОРЯДОЧИТЬ ПО Кол УБЫВ, О.Номенклатура
+        "#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(all.rows.len(), 2);
+}
+
+#[test]
+fn right_join_matched_and_unmatched_rows() {
+    let db = demo_db();
+    let res = execute(
+        &db,
+        r#"
+        ВЫБРАТЬ Д.Номер, Н.Код
+        ИЗ Номенклатура КАК Н
+        ПРАВОЕ ВНЕШНЕЕ СОЕДИНЕНИЕ Заказы КАК Д
+            ПО Н.Код = "000000002" И Д.Номер = "00000002"
+        УПОРЯДОЧИТЬ ПО Д.Номер
+        "#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(res.columns, vec!["Номер", "Код"]);
+    assert_eq!(
+        res.rows,
+        vec![
+            vec![Value::String("00000001".into()), Value::Undefined],
+            vec![
+                Value::String("00000002".into()),
+                Value::String("000000002".into()),
+            ],
+        ]
+    );
+}
+
+#[test]
+fn right_join_english_all_unmatched_and_full_unsupported() {
+    let db = demo_db();
+    let res = execute(
+        &db,
+        r#"
+        ВЫБРАТЬ Д.Номер, Н.Код
+        ИЗ Номенклатура КАК Н
+        RIGHT OUTER JOIN Заказы КАК Д ON Н.Код = Д.Номер
+        УПОРЯДОЧИТЬ ПО Д.Номер
+        "#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        res.rows,
+        vec![
+            vec![Value::String("00000001".into()), Value::Undefined],
+            vec![Value::String("00000002".into()), Value::Undefined],
+        ]
+    );
+
+    let full = execute(
+        &db,
+        "ВЫБРАТЬ * ИЗ Заказы КАК Д ПОЛНОЕ СОЕДИНЕНИЕ Номенклатура КАК Н ПО Д.Номер = Н.Код",
+        &params(&[]),
+    );
+    assert!(matches!(full, Err(QueryError::Unsupported(_))));
+}
+
+#[test]
+fn negated_predicates_work_in_having_and_on() {
+    let db = demo_db();
+    let p = params(&[(
+        "Ном",
+        Value::Ref(Ref::new("Номенклатура", "000000002")),
+    )]);
+    let having = execute(
+        &db,
+        r#"
+        ВЫБРАТЬ Т.Номенклатура, КОЛИЧЕСТВО(*) КАК Строк
+        ИЗ Заказы.Товары КАК Т
+        СГРУППИРОВАТЬ ПО Т.Номенклатура
+        ИМЕЮЩИЕ Т.Номенклатура НЕ В (&Ном)
+        "#,
+        &p,
+    )
+    .unwrap();
+    assert_eq!(
+        having.rows,
+        vec![vec![
+            Value::Ref(Ref::new("Номенклатура", "000000001")),
+            Value::Number(2.0),
+        ]]
+    );
+
+    let on = execute(
+        &db,
+        r#"
+        ВЫБРАТЬ Д.Номер, Т.Цена
+        ИЗ Заказы КАК Д
+        ЛЕВОЕ СОЕДИНЕНИЕ Заказы.Товары КАК Т
+            ПО Д.Номер = Т.Номер И Т.Цена НЕ МЕЖДУ 200 И 300
+        УПОРЯДОЧИТЬ ПО Д.Номер, Т.Цена
+        "#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        on.rows,
+        vec![
+            vec![Value::String("00000001".into()), Value::Number(100.0)],
+            vec![Value::String("00000002".into()), Value::Number(100.0)],
+        ]
+    );
+}

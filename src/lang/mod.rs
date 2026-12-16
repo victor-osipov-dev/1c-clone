@@ -1,0 +1,48 @@
+//! 1C:Enterprise built-in language: lexer, AST, parser, interpreter.
+//!
+//! This is the entry point for the gradually growing language core. The first
+//! milestone covers module variables, procedures/functions, assignments,
+//! expressions, `Если`, `Пока`, `Для`, `Для Каждого`, `Попытка`, arrays and
+//! structures, string methods and core builtins (`Сообщить`, `Строка`, `Число`...).
+
+pub mod lexer;
+pub mod ast;
+pub mod parser;
+pub mod interp;
+
+#[cfg(test)]
+mod tests_slice5;
+
+pub use interp::{Interp, LangError, RunResult};
+pub use lexer::{tokenize, Kw, Token};
+pub use parser::parse_module;
+
+/// Parse and execute a 1C module; returns printed messages and global variables.
+pub fn run_module(source: &str) -> Result<RunResult, LangError> {
+    let module = parse_module(source).map_err(LangError::Parse)?;
+    let mut interp = Interp::new();
+    interp.run(&module)?;
+    Ok(interp.into_result())
+}
+
+/// Parse and execute a 1C module with a read-only `Db` context available to
+/// query objects (`Новый Запрос`, `Выполнить`, `Выбрать`, ...) and to the data
+/// collections (writes raise a runtime error).
+pub fn run_module_with_db(db: &crate::core::Db, source: &str) -> Result<RunResult, LangError> {
+    let module = parse_module(source).map_err(LangError::Parse)?;
+    let mut interp = Interp::new();
+    interp.run_with_db(db, &module)?;
+    Ok(interp.into_result())
+}
+
+/// Parse and execute a 1C module with a mutable `Db` working copy. Changes are
+/// committed back on success and rolled back on error.
+pub fn run_module_with_db_mut(
+    db: &mut crate::core::Db,
+    source: &str,
+) -> Result<RunResult, LangError> {
+    let module = parse_module(source).map_err(LangError::Parse)?;
+    let mut interp = Interp::new();
+    interp.run_with_db_mut(db, &module)?;
+    Ok(interp.into_result())
+}

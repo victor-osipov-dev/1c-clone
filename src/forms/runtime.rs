@@ -1,0 +1,1162 @@
+//! Logical form runtime bound to `core::Db` (no pixels, no egui).
+//!
+//! `ItemForm` edits a single catalog item or document (with tabular sections)
+//! and `ListForm` displays/filters a catalog or document list. Dirty-close
+//! behaviour models the measured 1C prompt: Да (save), Нет (discard), Отмена.
+
+use super::FormModel;
+use crate::core::{Db, DbError, DocumentObject, TabularRow, Value};
+use crate::meta::ObjectKind;
+use std::collections::BTreeMap;
+use std::fmt;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormError {
+    Db(DbError),
+    BadField(String),
+    BadTable(String),
+    BadRow(String),
+    NoRecord,
+}
+
+impl fmt::Display for FormError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FormError::Db(e) => write!(f, "{}", e),
+            FormError::BadField(s) => write!(f, "bad field: {}", s),
+            FormError::BadTable(s) => write!(f, "bad table section: {}", s),
+            FormError::BadRow(s) => write!(f, "bad table row: {}", s),
+            FormError::NoRecord => write!(f, "no current record"),
+        }
+    }
+}
+
+impl std::error::Error for FormError {}
+
+impl From<DbError> for FormError {
+    fn from(e: DbError) -> Self {
+        FormError::Db(e)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseDecision {
+    Save,
+    Discard,
+    Cancel,
+}
+
+#[derive(Debug, Clone)]
+struct FormSnapshot {
+    number: String,
+    date: String,
+    posted: bool,
+    marked: bool,
+    fields: BTreeMap<String, Value>,
+    tables: BTreeMap<String, Vec<TabularRow>>,
+}
+
+impl FormSnapshot {
+    fn capture(form: &ItemForm) -> Self {
+        FormSnapshot {
+            number: form.number.clone(),
+            date: form.date.clone(),
+            posted: form.posted,
+            marked: form.marked,
+            fields: form.fields.clone(),
+            tables: form.tables.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ItemForm {
+    pub model: FormModel,
+    pub is_new: bool,
+    pub object: String,
+    /// Document number or catalog code (assigned by `Db` on first write).
+    pub number: String,
+    pub date: String,
+    pub posted: bool,
+    pub fields: BTreeMap<String, Value>,
+    pub tables: BTreeMap<String, Vec<TabularRow>>,
+    pub dirty: bool,
+    pub closed: bool,
+    pub close_prompt: bool,
+    original_key: Option<String>,
+    marked: bool,
+    /// Metadata columns/defaults per tabular section (for `add_table_row`/`set_cell`).
+    table_columns: BTreeMap<String, Vec<String>>,
+    column_defaults: BTreeMap<String, BTreeMap<String, Value>>,
+    snapshot: FormSnapshot,
+}
+
+fn require_kind(db: &Db, name: &str, kind: ObjectKind) -> Result<(), FormError> {
+    let obj = db
+        .config
+        .object(name)
+        .ok_or_else(|| FormError::Db(DbError::ObjectNotFound(name.to_string())))?;
+    if obj.kind != kind {
+        return Err(FormError::Db(match kind {
+            ObjectKind::Catalog => DbError::NotACatalog(name.to_string()),
+            ObjectKind::Document => DbError::NotADocument(name.to_string()),
+            _ => DbError::ObjectNotFound(name.to_string()),
+        }));
+    }
+    Ok(())
+}
+
+fn build_model(db: &Db, name: &str) -> Result<FormModel, FormError> {
+    FormModel::build_item(&db.config, name)
+        .ok_or_else(|| FormError::BadField(name.to_string()))
+}
+
+/// Default values for the object's own metadata attributes (excluding special
+/// form attributes like Номер/Дата/Код).
+fn default_fields(db: &Db, object: &str) -> BTreeMap<String, Value> {
+    let mut fields = BTreeMap::new();
+    if let Some(obj) = db.config.object(object) {
+        for a in &obj.attributes {
+            fields.insert(a.name.clone(), a.ty.default_value());
+        }
+    }
+    fields
+}
+
+type TableSchema = (
+    BTreeMap<String, Vec<TabularRow>>,
+    BTreeMap<String, Vec<String>>,
+    BTreeMap<String, BTreeMap<String, Value>>,
+);
+
+fn build_table_schema(db: &Db, object: &str) -> TableSchema {
+    let mut tables = BTreeMap::new();
+    let mut columns = BTreeMap::new();
+    let mut defaults = BTreeMap::new();
+    if let Some(obj) = db.config.object(object) {
+        for ts in &obj.tabular_sections {
+            tables.insert(ts.name.clone(), Vec::new());
+            let mut cols = Vec::new();
+            let mut defs = BTreeMap::new();
+            for a in &ts.attributes {
+                cols.push(a.name.clone());
+                defs.insert(a.name.clone(), a.ty.default_value());
+            }
+            columns.insert(ts.name.clone(), cols);
+            defaults.insert(ts.name.clone(), defs);
+        }
+    }
+    (tables, columns, defaults)
+}
+
+impl ItemForm {
+    /// Create a new document item form (date defaults to now, number assigned
+    /// on first `write`).
+    pub fn new_document(db: &Db, doc_type: &str) -> Result<ItemForm, FormError> {
+        require_kind(db, doc_type, ObjectKind::Document)?;
+        let doc = db.new_document(doc_type)?;
+        let model = build_model(db, doc_type)?;
+        let object = model.object.clone();
+        let (tables, table_columns, column_defaults) = build_table_schema(db, &object);
+        let mut form = ItemForm {
+            model,
+            is_new: true,
+            object,
+            number: doc.number,
+            date: doc.date,
+            posted: doc.posted,
+            fields: default_fields(db, doc_type),
+            tables,
+            dirty: false,
+            closed: false,
+            close_prompt: false,
+            original_key: None,
+            marked: false,
+            table_columns,
+            column_defaults,
+            snapshot: FormSnapshot {
+                number: String::new(),
+                date: String::new(),
+                posted: false,
+                marked: false,
+                fields: BTreeMap::new(),
+                tables: BTreeMap::new(),
+            },
+        };
+        form.snapshot = FormSnapshot::capture(&form);
+        Ok(form)
+    }
+
+    /// Open an existing document item form.
+    pub fn open_document(db: &Db, doc_type: &str, number: &str) -> Result<ItemForm, FormError> {
+        require_kind(db, doc_type, ObjectKind::Document)?;
+        let doc = db
+            .document(doc_type, number)
+            .cloned()
+            .ok_or(FormError::NoRecord)?;
+        let model = build_model(db, doc_type)?;
+        let object = model.object.clone();
+        let (mut tables, table_columns, column_defaults) = build_table_schema(db, &object);
+        for (section, rows) in doc.tabular {
+            tables.insert(section, rows);
+        }
+        let mut fields = default_fields(db, doc_type);
+        for (k, v) in doc.attrs {
+            fields.insert(k, v);
+        }
+        let mut form = ItemForm {
+            model,
+            is_new: false,
+            object,
+            number: doc.number.clone(),
+            date: doc.date,
+            posted: doc.posted,
+            fields,
+            tables,
+            dirty: false,
+            closed: false,
+            close_prompt: false,
+            original_key: Some(doc.number),
+            marked: doc.marked,
+            table_columns,
+            column_defaults,
+            snapshot: FormSnapshot {
+                number: String::new(),
+                date: String::new(),
+                posted: false,
+                marked: false,
+                fields: BTreeMap::new(),
+                tables: BTreeMap::new(),
+            },
+        };
+        form.snapshot = FormSnapshot::capture(&form);
+        Ok(form)
+    }
+
+    /// Create a new catalog item form (code assigned on first `write`).
+    pub fn new_catalog(db: &Db, catalog: &str) -> Result<ItemForm, FormError> {
+        require_kind(db, catalog, ObjectKind::Catalog)?;
+        let model = build_model(db, catalog)?;
+        let object = model.object.clone();
+        let (tables, table_columns, column_defaults) = build_table_schema(db, &object);
+        let fields = default_fields(db, catalog);
+        let mut form = ItemForm {
+            model,
+            is_new: true,
+            object,
+            number: String::new(),
+            date: String::new(),
+            posted: false,
+            fields,
+            tables,
+            dirty: false,
+            closed: false,
+            close_prompt: false,
+            original_key: None,
+            marked: false,
+            table_columns,
+            column_defaults,
+            snapshot: FormSnapshot {
+                number: String::new(),
+                date: String::new(),
+                posted: false,
+                marked: false,
+                fields: BTreeMap::new(),
+                tables: BTreeMap::new(),
+            },
+        };
+        form.snapshot = FormSnapshot::capture(&form);
+        Ok(form)
+    }
+
+    /// Open an existing catalog item form.
+    pub fn open_catalog(
+        db: &Db,
+        catalog: &str,
+        code: &str,
+    ) -> Result<ItemForm, FormError> {
+        require_kind(db, catalog, ObjectKind::Catalog)?;
+        let item = db
+            .catalog_item(catalog, code)
+            .cloned()
+            .ok_or(FormError::NoRecord)?;
+        let model = build_model(db, catalog)?;
+        let object = model.object.clone();
+        let (tables, table_columns, column_defaults) = build_table_schema(db, &object);
+        let mut fields = default_fields(db, catalog);
+        for (k, v) in item.attrs {
+            fields.insert(k, v);
+        }
+        fields.insert(
+            "Наименование".to_string(),
+            Value::String(item.description.clone()),
+        );
+        let mut form = ItemForm {
+            model,
+            is_new: false,
+            object,
+            number: item.code.clone(),
+            date: String::new(),
+            posted: false,
+            fields,
+            tables,
+            dirty: false,
+            closed: false,
+            close_prompt: false,
+            original_key: Some(item.code),
+            marked: item.marked,
+            table_columns,
+            column_defaults,
+            snapshot: FormSnapshot {
+                number: String::new(),
+                date: String::new(),
+                posted: false,
+                marked: false,
+                fields: BTreeMap::new(),
+                tables: BTreeMap::new(),
+            },
+        };
+        form.snapshot = FormSnapshot::capture(&form);
+        Ok(form)
+    }
+
+    /// Update a field. Documents handle "Номер"/"Дата" specially; other fields
+    /// go into `fields`. Dirty is set only when the value actually changes.
+    pub fn set_field(&mut self, name: &str, value: Value) -> Result<(), FormError> {
+        let is_doc = self.model.object_kind == ObjectKind::Document;
+        if is_doc && name == "Номер" {
+            let s = match value {
+                Value::String(s) => s,
+                _ => return Err(FormError::BadField(name.to_string())),
+            };
+            if self.number != s {
+                self.number = s;
+                self.dirty = true;
+            }
+            return Ok(());
+        }
+        if is_doc && name == "Дата" {
+            let s = match value {
+                Value::String(s) | Value::Date(s) => s,
+                _ => return Err(FormError::BadField(name.to_string())),
+            };
+            if self.date != s {
+                self.date = s;
+                self.dirty = true;
+            }
+            return Ok(());
+        }
+        if name == "Наименование" || self.model.attribute(name).is_some() {
+            let old = self
+                .fields
+                .get(name)
+                .cloned()
+                .unwrap_or(Value::Undefined);
+            if old != value {
+                self.fields.insert(name.to_string(), value);
+                self.dirty = true;
+            }
+            return Ok(());
+        }
+        Err(FormError::BadField(name.to_string()))
+    }
+
+    /// Append a row to a tabular section with metadata default values (the
+    /// synthetic "N" column is not stored).
+    pub fn add_table_row(&mut self, section: &str) -> Result<usize, FormError> {
+        let cols = self
+            .table_columns
+            .get(section)
+            .cloned()
+            .ok_or_else(|| FormError::BadTable(section.to_string()))?;
+        let defaults = self.column_defaults.get(section);
+        let mut row = TabularRow::new();
+        for col in cols {
+            let value = defaults
+                .and_then(|m| m.get(&col))
+                .cloned()
+                .unwrap_or(Value::Undefined);
+            row.insert(col, value);
+        }
+        let rows = self.tables.entry(section.to_string()).or_default();
+        rows.push(row);
+        self.dirty = true;
+        Ok(rows.len() - 1)
+    }
+
+    pub fn remove_table_row(&mut self, section: &str, row: usize) -> Result<(), FormError> {
+        let rows = self
+            .tables
+            .get_mut(section)
+            .ok_or_else(|| FormError::BadTable(section.to_string()))?;
+        if row >= rows.len() {
+            return Err(FormError::BadRow(format!("{}[{}]", section, row)));
+        }
+        rows.remove(row);
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn set_cell(
+        &mut self,
+        section: &str,
+        row: usize,
+        col: &str,
+        value: Value,
+    ) -> Result<(), FormError> {
+        let cols = self
+            .table_columns
+            .get(section)
+            .ok_or_else(|| FormError::BadTable(section.to_string()))?;
+        if !cols.iter().any(|c| c == col) {
+            return Err(FormError::BadField(col.to_string()));
+        }
+        let changed = {
+            let rows = self
+                .tables
+                .get_mut(section)
+                .ok_or_else(|| FormError::BadTable(section.to_string()))?;
+            let row_data = rows
+                .get_mut(row)
+                .ok_or_else(|| FormError::BadRow(format!("{}[{}]", section, row)))?;
+            let old = row_data.get(col).cloned().unwrap_or(Value::Undefined);
+            if old != value {
+                row_data.insert(col.to_string(), value);
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.dirty = true;
+        }
+        Ok(())
+    }
+
+    pub fn table_rows(&self, section: &str) -> &[TabularRow] {
+        self.tables
+            .get(section)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn title(&self) -> String {
+        let mut t = match self.model.object_kind {
+            ObjectKind::Catalog => {
+                if self.is_new {
+                    format!("{} (создание)", self.object)
+                } else {
+                    format!("{} {}", self.object, self.number)
+                }
+            }
+            _ => {
+                if self.is_new {
+                    format!("{} (создание)", self.object)
+                } else {
+                    format!("{} {} от {}", self.object, self.number, self.date)
+                }
+            }
+        };
+        if self.dirty {
+            t.push_str(" *");
+        }
+        t
+    }
+
+    /// Save (insert or update) the record in `Db`.
+    pub fn write(&mut self, db: &mut Db) -> Result<(), FormError> {
+        if self.model.object_kind == ObjectKind::Catalog {
+            let description = self
+                .fields
+                .get("Наименование")
+                .map(|v| v.to_1c_string())
+                .unwrap_or_default();
+            let mut attrs = self.fields.clone();
+            attrs.remove("Наименование");
+            attrs.remove("Код");
+            let key = self
+                .original_key
+                .clone()
+                .unwrap_or_else(|| self.number.clone());
+            let code = if !key.is_empty() && db.catalog_item(&self.object, &key).is_some() {
+                if let Some(item) = db.catalog_item_mut(&self.object, &key) {
+                    item.description = description;
+                    item.attrs = attrs;
+                }
+                key
+            } else {
+                let r = db.create_catalog_item(&self.object, "", &description)?;
+                if let Some(item) = db.catalog_item_mut(&self.object, &r.key) {
+                    item.attrs = attrs;
+                }
+                r.key
+            };
+            self.number = code;
+        } else {
+            let doc = DocumentObject {
+                number: self.number.clone(),
+                date: self.date.clone(),
+                posted: self.posted,
+                written: true,
+                marked: self.marked,
+                attrs: self.fields.clone(),
+                tabular: self.tables.clone(),
+            };
+            let number = db.save_document(&self.object, doc)?;
+            self.number = number;
+        }
+        self.is_new = false;
+        self.dirty = false;
+        self.original_key = Some(self.number.clone());
+        self.snapshot = FormSnapshot::capture(self);
+        Ok(())
+    }
+
+    /// Write and post a document (re-posting is allowed).
+    pub fn post(&mut self, db: &mut Db) -> Result<(), FormError> {
+        if self.model.object_kind != ObjectKind::Document {
+            return Err(FormError::BadField("Провести".to_string()));
+        }
+        self.write(db)?;
+        db.post_document(&self.object, &self.number)?;
+        self.posted = true;
+        self.dirty = false;
+        self.snapshot = FormSnapshot::capture(self);
+        Ok(())
+    }
+
+    pub fn post_and_close(&mut self, db: &mut Db) -> Result<(), FormError> {
+        self.post(db)?;
+        self.closed = true;
+        self.close_prompt = false;
+        Ok(())
+    }
+
+    pub fn close(&mut self) {
+        self.closed = true;
+        self.close_prompt = false;
+    }
+
+    /// Returns true if a dirty-close prompt is needed. If clean, closes
+    /// immediately and returns false.
+    pub fn request_close(&mut self) -> bool {
+        if self.dirty {
+            self.close_prompt = true;
+            true
+        } else {
+            self.closed = true;
+            self.close_prompt = false;
+            false
+        }
+    }
+
+    pub fn resolve_close(
+        &mut self,
+        decision: CloseDecision,
+        db: &mut Db,
+    ) -> Result<(), FormError> {
+        match decision {
+            CloseDecision::Save => {
+                self.write(db)?;
+                self.closed = true;
+                self.close_prompt = false;
+            }
+            CloseDecision::Discard => {
+                let snap = self.snapshot.clone();
+                self.number = snap.number;
+                self.date = snap.date;
+                self.posted = snap.posted;
+                self.marked = snap.marked;
+                self.fields = snap.fields;
+                self.tables = snap.tables;
+                self.dirty = false;
+                self.closed = true;
+                self.close_prompt = false;
+            }
+            CloseDecision::Cancel => {
+                self.close_prompt = false;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn apply_command(&mut self, action: &str, db: &mut Db) -> Result<(), FormError> {
+        match action {
+            "post_close" => self.post_and_close(db),
+            "write" => self.write(db),
+            "post" => self.post(db),
+            other => Err(FormError::BadField(other.to_string())),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ListRow {
+    pub key: String,
+    pub date: String,
+    pub posted: bool,
+    pub description: String,
+    pub marked: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ListForm {
+    pub model: FormModel,
+    pub object: String,
+    pub object_kind: ObjectKind,
+    pub rows: Vec<ListRow>,
+    pub selected: Option<usize>,
+    pub filter: String,
+}
+
+impl ListForm {
+    pub fn open(db: &Db, object_name: &str) -> Result<ListForm, FormError> {
+        let obj = db
+            .config
+            .object(object_name)
+            .ok_or_else(|| FormError::Db(DbError::ObjectNotFound(object_name.to_string())))?;
+        if !matches!(obj.kind, ObjectKind::Catalog | ObjectKind::Document) {
+            return Err(FormError::BadField(object_name.to_string()));
+        }
+        let model = FormModel::build_list(&db.config, object_name)
+            .ok_or_else(|| FormError::BadField(object_name.to_string()))?;
+        let mut form = ListForm {
+            object: model.object.clone(),
+            object_kind: model.object_kind.clone(),
+            model,
+            rows: Vec::new(),
+            selected: None,
+            filter: String::new(),
+        };
+        form.refresh(db);
+        Ok(form)
+    }
+
+    pub fn refresh(&mut self, db: &Db) {
+        self.rows.clear();
+        match self.object_kind {
+            ObjectKind::Catalog => {
+                for item in db.catalog_items(&self.object) {
+                    self.rows.push(ListRow {
+                        key: item.code.clone(),
+                        date: String::new(),
+                        posted: false,
+                        description: item.description.clone(),
+                        marked: item.marked,
+                    });
+                }
+            }
+            ObjectKind::Document => {
+                for doc in db.documents(&self.object) {
+                    let description = doc
+                        .attrs
+                        .get("Комментарий")
+                        .map(|v| v.to_1c_string())
+                        .unwrap_or_default();
+                    self.rows.push(ListRow {
+                        key: doc.number.clone(),
+                        date: doc.date.clone(),
+                        posted: doc.posted,
+                        description,
+                        marked: doc.marked,
+                    });
+                }
+            }
+            _ => {}
+        }
+        if let Some(idx) = self.selected {
+            if idx >= self.rows.len() {
+                self.selected = None;
+            }
+        }
+    }
+
+    pub fn filtered_rows(&self) -> Vec<usize> {
+        let f = self.filter.trim().to_lowercase();
+        if f.is_empty() {
+            return (0..self.rows.len()).collect();
+        }
+        self.rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                r.key.to_lowercase().contains(&f)
+                    || r.date.to_lowercase().contains(&f)
+                    || r.description.to_lowercase().contains(&f)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    pub fn select(&mut self, idx: usize) {
+        self.selected = if idx < self.rows.len() {
+            Some(idx)
+        } else {
+            None
+        };
+    }
+
+    pub fn create(&mut self, db: &Db) -> Result<ItemForm, FormError> {
+        match self.object_kind {
+            ObjectKind::Catalog => ItemForm::new_catalog(db, &self.object),
+            ObjectKind::Document => ItemForm::new_document(db, &self.object),
+            _ => Err(FormError::BadField(self.object.clone())),
+        }
+    }
+
+    pub fn open_selected(&mut self, db: &Db) -> Result<ItemForm, FormError> {
+        let idx = self.selected.ok_or(FormError::NoRecord)?;
+        let key = self
+            .rows
+            .get(idx)
+            .ok_or(FormError::NoRecord)?
+            .key
+            .clone();
+        match self.object_kind {
+            ObjectKind::Catalog => ItemForm::open_catalog(db, &self.object, &key),
+            ObjectKind::Document => ItemForm::open_document(db, &self.object, &key),
+            _ => Err(FormError::BadField(self.object.clone())),
+        }
+    }
+
+    pub fn post_selected(&mut self, db: &mut Db) -> Result<(), FormError> {
+        let idx = self.selected.ok_or(FormError::NoRecord)?;
+        if self.object_kind != ObjectKind::Document {
+            return Err(FormError::BadField(self.object.clone()));
+        }
+        let key = self
+            .rows
+            .get(idx)
+            .ok_or(FormError::NoRecord)?
+            .key
+            .clone();
+        db.post_document(&self.object, &key)?;
+        self.refresh(db);
+        Ok(())
+    }
+
+    /// Catalogs: physically delete the item. Documents: modeled as marking the
+    /// document deleted (`marked = true`), as 1C normally marks rather than
+    /// physically removes documents.
+    pub fn delete_selected(&mut self, db: &mut Db) -> Result<(), FormError> {
+        let idx = self.selected.ok_or(FormError::NoRecord)?;
+        let key = self
+            .rows
+            .get(idx)
+            .ok_or(FormError::NoRecord)?
+            .key
+            .clone();
+        match self.object_kind {
+            ObjectKind::Catalog => {
+                db.delete_catalog_item(&self.object, &key)?;
+            }
+            ObjectKind::Document => {
+                let doc = db
+                    .document_mut(&self.object, &key)
+                    .ok_or(FormError::NoRecord)?;
+                doc.marked = true;
+            }
+            _ => return Err(FormError::BadField(self.object.clone())),
+        }
+        self.selected = None;
+        self.refresh(db);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::PostingRule;
+    use crate::meta::demo::demo_configuration;
+
+    fn demo_db() -> Db {
+        let mut db = Db::new(demo_configuration());
+        db.add_posting_rule(PostingRule {
+            document: "Заказы".into(),
+            tabular_section: "Товары".into(),
+            register: "ОстаткиТоваров".into(),
+            dim_map: vec![("Номенклатура".into(), "Номенклатура".into())],
+            resource_map: vec![("Количество".into(), "Количество".into())],
+        });
+        db
+    }
+
+    fn fill_document(form: &mut ItemForm, nom: &crate::core::Ref) {
+        form.set_field("Комментарий", Value::String("Первый".into()))
+            .unwrap();
+        let row = form.add_table_row("Товары").unwrap();
+        form.set_cell("Товары", row, "Номенклатура", Value::Ref(nom.clone()))
+            .unwrap();
+        form.set_cell("Товары", row, "Цена", Value::Number(100.0))
+            .unwrap();
+        form.set_cell("Товары", row, "Количество", Value::Number(2.0))
+            .unwrap();
+        form.set_cell("Товары", row, "Скидка", Value::Number(10.0))
+            .unwrap();
+        form.set_cell("Товары", row, "Сумма", Value::Number(180.0))
+            .unwrap();
+    }
+
+    #[test]
+    fn new_document_initializes_model_and_title() {
+        let db = demo_db();
+        let form = ItemForm::new_document(&db, "Заказы").unwrap();
+        assert!(form.is_new);
+        assert!(!form.dirty);
+        assert!(!form.posted);
+        assert!(!form.closed);
+        assert!(form.number.is_empty());
+        assert!(!form.date.is_empty());
+        assert_eq!(form.model.object, "Заказы");
+        assert_eq!(form.title(), "Заказы (создание)");
+        assert!(form.tables.contains_key("Товары"));
+        assert!(form.table_rows("Товары").is_empty());
+    }
+
+    #[test]
+    fn set_field_marks_dirty_only_on_change() {
+        let mut form = ItemForm::new_document(&demo_db(), "Заказы").unwrap();
+        // Default attribute value is an empty string: setting it changes nothing.
+        form.set_field("Комментарий", Value::String(String::new()))
+            .unwrap();
+        assert!(!form.dirty);
+
+        form.set_field("Комментарий", Value::String("Привет".into()))
+            .unwrap();
+        assert!(form.dirty);
+        assert_eq!(
+            form.fields.get("Комментарий"),
+            Some(&Value::String("Привет".into()))
+        );
+
+        form.dirty = false;
+        form.set_field("Комментарий", Value::String("Привет".into()))
+            .unwrap();
+        assert!(!form.dirty);
+
+        form.set_field("Комментарий", Value::String("Другой".into()))
+            .unwrap();
+        assert!(form.dirty);
+
+        form.dirty = false;
+        form.set_field("Номер", Value::String("77".into())).unwrap();
+        assert_eq!(form.number, "77");
+        assert!(form.dirty);
+
+        form.dirty = false;
+        form.set_field("Дата", Value::Date("16.12.2026 10:00:00".into()))
+            .unwrap();
+        assert_eq!(form.date, "16.12.2026 10:00:00");
+        assert!(form.dirty);
+
+        assert!(matches!(
+            form.set_field("НетТакого", Value::Number(1.0)),
+            Err(FormError::BadField(_))
+        ));
+    }
+
+    #[test]
+    fn table_rows_cells_and_removal() {
+        let mut form = ItemForm::new_document(&demo_db(), "Заказы").unwrap();
+        let r0 = form.add_table_row("Товары").unwrap();
+        assert_eq!(r0, 0);
+        assert!(form.dirty);
+        let rows = form.table_rows("Товары");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get("Номенклатура"), Some(&Value::Undefined));
+        assert_eq!(rows[0].get("Цена"), Some(&Value::Number(0.0)));
+        assert!(!rows[0].contains_key("N"));
+
+        form.set_cell("Товары", 0, "Цена", Value::Number(100.0))
+            .unwrap();
+        form.set_cell("Товары", 0, "Количество", Value::Number(2.0))
+            .unwrap();
+        assert_eq!(
+            form.table_rows("Товары")[0].get("Количество"),
+            Some(&Value::Number(2.0))
+        );
+        assert!(matches!(
+            form.set_cell("Товары", 0, "НетКолонки", Value::Number(1.0)),
+            Err(FormError::BadField(_))
+        ));
+        assert!(matches!(
+            form.set_cell("НетТаблицы", 0, "Цена", Value::Number(1.0)),
+            Err(FormError::BadTable(_))
+        ));
+        assert!(matches!(
+            form.set_cell("Товары", 5, "Цена", Value::Number(1.0)),
+            Err(FormError::BadRow(_))
+        ));
+
+        let r1 = form.add_table_row("Товары").unwrap();
+        assert_eq!(r1, 1);
+        form.remove_table_row("Товары", 0).unwrap();
+        assert_eq!(form.table_rows("Товары").len(), 1);
+        assert!(matches!(
+            form.remove_table_row("Товары", 9),
+            Err(FormError::BadRow(_))
+        ));
+    }
+
+    #[test]
+    fn write_reopen_and_posting() {
+        let mut db = demo_db();
+        let nom = db
+            .create_catalog_item("Номенклатура", "", "Демо-товар")
+            .unwrap();
+        let mut form = ItemForm::new_document(&db, "Заказы").unwrap();
+        form.set_field("Дата", Value::String("15.12.2026 13:19:13".into()))
+            .unwrap();
+        fill_document(&mut form, &nom);
+        assert_eq!(form.title(), "Заказы (создание) *");
+
+        form.write(&mut db).unwrap();
+        assert_eq!(form.number, "00000001");
+        assert!(!form.dirty);
+        assert!(!form.is_new);
+        assert_eq!(form.title(), "Заказы 00000001 от 15.12.2026 13:19:13");
+        assert_eq!(db.documents("Заказы").len(), 1);
+
+        let mut reopened = ItemForm::open_document(&db, "Заказы", "00000001").unwrap();
+        assert!(!reopened.is_new);
+        assert!(!reopened.dirty);
+        assert_eq!(
+            reopened.fields.get("Комментарий"),
+            Some(&Value::String("Первый".into()))
+        );
+        assert_eq!(reopened.table_rows("Товары").len(), 1);
+        let row = &reopened.table_rows("Товары")[0];
+        assert_eq!(row.get("Номенклатура"), Some(&Value::Ref(nom.clone())));
+        assert_eq!(row.get("Цена"), Some(&Value::Number(100.0)));
+        assert_eq!(row.get("Скидка"), Some(&Value::Number(10.0)));
+
+        reopened.post(&mut db).unwrap();
+        assert!(reopened.posted);
+        assert!(!reopened.dirty);
+        assert_eq!(db.register_movements("ОстаткиТоваров").len(), 1);
+        let bal = db.register_balance("ОстаткиТоваров").unwrap();
+        assert_eq!(bal.len(), 1);
+        assert_eq!(bal[0].1, 2.0);
+        assert_eq!(bal[0].0[0].to_string(), "Номенклатура.000000001");
+        assert!(db.document("Заказы", "00000001").unwrap().posted);
+    }
+
+    #[test]
+    fn close_prompt_cancel_discard_save() {
+        let mut db = demo_db();
+        let mut form = ItemForm::new_document(&db, "Заказы").unwrap();
+        form.set_field("Дата", Value::String("15.12.2026 13:19:13".into()))
+            .unwrap();
+        form.set_field("Комментарий", Value::String("Исходный".into()))
+            .unwrap();
+        form.write(&mut db).unwrap();
+
+        let mut existing = ItemForm::open_document(&db, "Заказы", "00000001").unwrap();
+        assert!(!existing.request_close());
+        assert!(existing.closed);
+
+        let mut existing = ItemForm::open_document(&db, "Заказы", "00000001").unwrap();
+        existing
+            .set_field("Комментарий", Value::String("Изменённый".into()))
+            .unwrap();
+        assert!(existing.request_close());
+        assert!(existing.close_prompt);
+        assert!(!existing.closed);
+
+        existing.resolve_close(CloseDecision::Cancel, &mut db).unwrap();
+        assert!(!existing.close_prompt);
+        assert!(!existing.closed);
+        assert!(existing.dirty);
+        assert_eq!(
+            existing.fields.get("Комментарий"),
+            Some(&Value::String("Изменённый".into()))
+        );
+
+        assert!(existing.request_close());
+        existing
+            .resolve_close(CloseDecision::Discard, &mut db)
+            .unwrap();
+        assert!(existing.closed);
+        assert!(!existing.close_prompt);
+        assert!(!existing.dirty);
+        assert_eq!(
+            existing.fields.get("Комментарий"),
+            Some(&Value::String("Исходный".into()))
+        );
+
+        let mut existing = ItemForm::open_document(&db, "Заказы", "00000001").unwrap();
+        existing
+            .set_field("Комментарий", Value::String("Сохранённый".into()))
+            .unwrap();
+        assert!(existing.request_close());
+        existing.resolve_close(CloseDecision::Save, &mut db).unwrap();
+        assert!(existing.closed);
+        assert!(!existing.dirty);
+        assert_eq!(
+            db.document("Заказы", "00000001")
+                .unwrap()
+                .attrs
+                .get("Комментарий"),
+            Some(&Value::String("Сохранённый".into()))
+        );
+
+        // New form discard resets to the initial new state.
+        let mut fresh = ItemForm::new_document(&db, "Заказы").unwrap();
+        fresh.add_table_row("Товары").unwrap();
+        fresh.set_field("Комментарий", Value::String("X".into())).unwrap();
+        assert!(fresh.request_close());
+        fresh.resolve_close(CloseDecision::Discard, &mut db).unwrap();
+        assert!(fresh.closed);
+        assert!(!fresh.dirty);
+        assert_eq!(fresh.number, "");
+        assert!(fresh.table_rows("Товары").is_empty());
+    }
+
+    #[test]
+    fn catalog_new_open_write_auto_code() {
+        let mut db = demo_db();
+        let mut form = ItemForm::new_catalog(&db, "Номенклатура").unwrap();
+        assert_eq!(form.title(), "Номенклатура (создание)");
+        form.set_field("Наименование", Value::String("Товар А".into()))
+            .unwrap();
+        form.set_field("Цена", Value::Number(50.0)).unwrap();
+        assert_eq!(form.title(), "Номенклатура (создание) *");
+        form.write(&mut db).unwrap();
+        assert_eq!(form.number, "000000001");
+        assert!(!form.is_new);
+        assert!(!form.dirty);
+        assert_eq!(form.title(), "Номенклатура 000000001");
+        let item = db.catalog_item("Номенклатура", "000000001").unwrap();
+        assert_eq!(item.description, "Товар А");
+        assert_eq!(item.attrs.get("Цена"), Some(&Value::Number(50.0)));
+
+        let mut opened = ItemForm::open_catalog(&db, "Номенклатура", "000000001").unwrap();
+        assert_eq!(opened.title(), "Номенклатура 000000001");
+        assert_eq!(
+            opened.fields.get("Наименование"),
+            Some(&Value::String("Товар А".into()))
+        );
+        assert_eq!(opened.fields.get("Цена"), Some(&Value::Number(50.0)));
+        opened
+            .set_field("Наименование", Value::String("Товар Б".into()))
+            .unwrap();
+        opened.write(&mut db).unwrap();
+        assert_eq!(
+            db.catalog_item("Номенклатура", "000000001")
+                .unwrap()
+                .description,
+            "Товар Б"
+        );
+
+        let mut second = ItemForm::new_catalog(&db, "Номенклатура").unwrap();
+        second
+            .set_field("Наименование", Value::String("Товар В".into()))
+            .unwrap();
+        second.write(&mut db).unwrap();
+        assert_eq!(second.number, "000000002");
+    }
+
+    #[test]
+    fn list_form_rows_filter_select_and_actions() {
+        let mut db = demo_db();
+        let mut c1 = ItemForm::new_catalog(&db, "Номенклатура").unwrap();
+        c1.set_field("Наименование", Value::String("Демо-товар".into()))
+            .unwrap();
+        c1.write(&mut db).unwrap();
+        let nom = crate::core::Ref::new("Номенклатура", &c1.number);
+
+        let mut c2 = ItemForm::new_catalog(&db, "Номенклатура").unwrap();
+        c2.set_field("Наименование", Value::String("Другой товар".into()))
+            .unwrap();
+        c2.write(&mut db).unwrap();
+
+        let mut doc = ItemForm::new_document(&db, "Заказы").unwrap();
+        doc.set_field("Дата", Value::String("15.12.2026 13:19:13".into()))
+            .unwrap();
+        fill_document(&mut doc, &nom);
+        doc.write(&mut db).unwrap();
+
+        // Catalog list.
+        let mut cats = ListForm::open(&db, "Номенклатура").unwrap();
+        assert_eq!(cats.rows.len(), 2);
+        assert_eq!(cats.rows[0].key, "000000001");
+        assert_eq!(cats.rows[0].description, "Демо-товар");
+        assert_eq!(cats.rows[0].date, "");
+        cats.filter = "демо".into();
+        assert_eq!(cats.filtered_rows(), vec![0]);
+        cats.filter = "ТОВАР".into();
+        assert_eq!(cats.filtered_rows(), vec![0, 1]);
+        cats.filter = String::new();
+        assert_eq!(cats.filtered_rows(), vec![0, 1]);
+        cats.select(1);
+        let opened_cat = cats.open_selected(&db).unwrap();
+        assert_eq!(opened_cat.number, "000000002");
+        let created_cat = cats.create(&db).unwrap();
+        assert!(created_cat.is_new);
+        cats.select(0);
+        cats.delete_selected(&mut db).unwrap();
+        assert_eq!(db.catalog_items("Номенклатура").len(), 1);
+        assert_eq!(cats.rows.len(), 1);
+        assert_eq!(cats.rows[0].key, "000000002");
+
+        // Document list.
+        let mut docs = ListForm::open(&db, "Заказы").unwrap();
+        assert_eq!(docs.rows.len(), 1);
+        assert_eq!(docs.rows[0].key, "00000001");
+        assert_eq!(docs.rows[0].date, "15.12.2026 13:19:13");
+        assert!(!docs.rows[0].posted);
+        assert_eq!(docs.rows[0].description, "Первый");
+        docs.filter = "первый".into();
+        assert_eq!(docs.filtered_rows(), vec![0]);
+        docs.filter = "нет-совпадений".into();
+        assert!(docs.filtered_rows().is_empty());
+        docs.filter = String::new();
+
+        let created_doc = docs.create(&db).unwrap();
+        assert!(created_doc.is_new);
+        docs.select(0);
+        let opened_doc = docs.open_selected(&db).unwrap();
+        assert_eq!(opened_doc.number, "00000001");
+        assert_eq!(opened_doc.table_rows("Товары").len(), 1);
+
+        docs.post_selected(&mut db).unwrap();
+        assert!(docs.rows[0].posted);
+        assert!(db.document("Заказы", "00000001").unwrap().posted);
+        assert_eq!(db.register_movements("ОстаткиТоваров").len(), 1);
+
+        docs.select(0);
+        docs.delete_selected(&mut db).unwrap();
+        assert!(docs.rows[0].marked);
+        assert!(db.document("Заказы", "00000001").unwrap().marked);
+
+        let mut empty = ListForm::open(&db, "Номенклатура").unwrap();
+        assert!(matches!(empty.open_selected(&db), Err(FormError::NoRecord)));
+    }
+
+    #[test]
+    fn apply_command_dispatch_and_post_close() {
+        let mut db = demo_db();
+        let nom = db
+            .create_catalog_item("Номенклатура", "", "Демо-товар")
+            .unwrap();
+        let mut form = ItemForm::new_document(&db, "Заказы").unwrap();
+        fill_document(&mut form, &nom);
+        form.apply_command("post_close", &mut db).unwrap();
+        assert!(form.closed);
+        assert!(form.posted);
+        assert!(!form.close_prompt);
+        assert_eq!(form.number, "00000001");
+        assert!(db.document("Заказы", "00000001").unwrap().posted);
+
+        let mut form2 = ItemForm::new_document(&db, "Заказы").unwrap();
+        form2.set_field("Комментарий", Value::String("X".into())).unwrap();
+        form2.apply_command("write", &mut db).unwrap();
+        assert_eq!(form2.number, "00000002");
+        assert!(!form2.dirty);
+        assert!(matches!(
+            form2.apply_command("unknown", &mut db),
+            Err(FormError::BadField(_))
+        ));
+    }
+}

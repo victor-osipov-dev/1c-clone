@@ -1,0 +1,9 @@
+[package]
+name = "clone1c-rust"
+version = "0.1.0"
+edition = "2021"
+description = "Portable Rust clone of 1C:Enterprise 8.3: storage (1CD), metadata, core, 1C language, forms, UI"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+eframe = "0.38.1"

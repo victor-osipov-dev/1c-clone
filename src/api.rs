@@ -1,0 +1,815 @@
+//! Headless HTTP API session built on `core::Db` + `forms::runtime` forms.
+//!
+//! The JSON contract mirrors the legacy `app::state_json` shape, but state is
+//! held in `Session` (Db + optional `ListForm`/`ItemForm`) instead of `Ent`.
+
+use crate::app::{jesc, num, parse_num};
+use crate::core::{Db, DocumentObject, PostingRule, TabularRow, Value};
+use crate::forms::{ItemForm, ListForm};
+use crate::meta::demo::demo_configuration;
+use crate::meta::ObjectKind;
+use crate::storage::Cd1File;
+use std::collections::BTreeMap;
+use std::path::Path;
+
+const DOC_OBJECT: &str = "Заказы";
+const TABULAR_SECTION: &str = "Товары";
+const DEFAULT_SECTIONS: [&str; 6] = [
+    "Номенклатура",
+    "Заказы",
+    "Журналы документов",
+    "Перечисления",
+    "Отчеты",
+    "РасчетСтоимостиЗаказа",
+];
+
+pub struct Session {
+    pub db: Db,
+    pub list: Option<ListForm>,
+    pub item: Option<ItemForm>,
+    pub sel_tab: i32,
+    pub sections: Vec<String>,
+    kind: String,
+    title: String,
+}
+
+fn posting_rule() -> PostingRule {
+    PostingRule {
+        document: DOC_OBJECT.into(),
+        tabular_section: TABULAR_SECTION.into(),
+        register: "ОстаткиТоваров".into(),
+        dim_map: vec![("Номенклатура".into(), "Номенклатура".into())],
+        resource_map: vec![("Количество".into(), "Количество".into())],
+    }
+}
+
+fn ensure_posting_rule(db: &mut Db) {
+    let exists = db
+        .posting_rules
+        .iter()
+        .any(|r| r.document == DOC_OBJECT && r.register == "ОстаткиТоваров");
+    if !exists {
+        db.add_posting_rule(posting_rule());
+    }
+}
+
+impl Session {
+    /// Fresh session on the modeled demo configuration.
+    pub fn new() -> Session {
+        Session::with_db(Db::new(demo_configuration()))
+    }
+
+    /// Session over an existing `Db` (for example loaded from a real 1CD).
+    pub fn with_db(mut db: Db) -> Session {
+        ensure_posting_rule(&mut db);
+        Session {
+            db,
+            list: None,
+            item: None,
+            sel_tab: 0,
+            sections: DEFAULT_SECTIONS.iter().map(|s| s.to_string()).collect(),
+            kind: String::new(),
+            title: String::new(),
+        }
+    }
+
+    /// Load a real infobase with the data-driven persistence loader.
+    pub fn open_base(path: &Path) -> Result<Session, String> {
+        let file = Cd1File::open(path).map_err(|e| e.to_string())?;
+        let (_config, db) =
+            crate::core::persist::load_from_cd1(&file).map_err(|e| e.to_string())?;
+        Ok(Session::with_db(db))
+    }
+
+    /// Effective UI kind for the session (`""`, `docList`, `docItem`,
+    /// `catalogList`, `catalogItem`), derived from item/list state.
+    pub fn kind(&self) -> &str {
+        if let Some(item) = &self.item {
+            return match item.model.object_kind {
+                ObjectKind::Catalog => "catalogItem",
+                ObjectKind::Document => "docItem",
+                _ => self.kind.as_str(),
+            };
+        }
+        self.kind.as_str()
+    }
+
+    /// Current form title; document item forms include the dirty ` *` marker.
+    pub fn title(&self) -> String {
+        if let Some(item) = &self.item {
+            if item.model.object_kind == ObjectKind::Document {
+                return item.title();
+            }
+            return self.title.clone();
+        }
+        self.title.clone()
+    }
+
+    pub fn go_home(&mut self) {
+        self.sel_tab = 0;
+        self.item = None;
+        self.list = None;
+        self.kind.clear();
+        self.title.clear();
+    }
+
+    /// Open an existing document by its business number/key (not fragile
+    /// filtered row index).
+    pub fn open_doc_by_key(&mut self, key: &str) -> Result<(), String> {
+        let item = ItemForm::open_document(&self.db, DOC_OBJECT, key)
+            .map_err(|e| e.to_string())?;
+        self.item = Some(item);
+        self.kind = "docItem".into();
+        self.title = DOC_OBJECT.into();
+        Ok(())
+    }
+
+    /// Begin editing a catalog item (new if `code` is None).
+    pub fn begin_catalog_item(&mut self, catalog: &str, code: Option<&str>) -> Result<(), String> {
+        let item = match code {
+            Some(code) => ItemForm::open_catalog(&self.db, catalog, code),
+            None => ItemForm::new_catalog(&self.db, catalog),
+        }
+        .map_err(|e| e.to_string())?;
+        self.item = Some(item);
+        self.kind = "catalogItem".into();
+        self.title = catalog.to_string();
+        Ok(())
+    }
+
+    pub fn item_number(&self) -> String {
+        self.item
+            .as_ref()
+            .map(|i| i.number.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn item_date(&self) -> String {
+        self.item
+            .as_ref()
+            .map(|i| i.date.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn item_set_field(&mut self, name: &str, value: Value) -> Result<(), String> {
+        match self.item.as_mut() {
+            Some(item) => item.set_field(name, value).map_err(|e| e.to_string()),
+            None => Err("no open item".into()),
+        }
+    }
+
+    pub fn item_add_row(&mut self, section: &str) -> Result<usize, String> {
+        match self.item.as_mut() {
+            Some(item) => item.add_table_row(section).map_err(|e| e.to_string()),
+            None => Err("no open item".into()),
+        }
+    }
+
+    pub fn item_set_cell(
+        &mut self,
+        section: &str,
+        row: usize,
+        col: &str,
+        value: Value,
+    ) -> Result<(), String> {
+        match self.item.as_mut() {
+            Some(item) => item
+                .set_cell(section, row, col, value)
+                .map_err(|e| e.to_string()),
+            None => Err("no open item".into()),
+        }
+    }
+
+    pub fn write_item(&mut self) -> Result<(), String> {
+        let item = self.item.as_mut().ok_or_else(|| "no open item".to_string())?;
+        item.write(&mut self.db).map_err(|e| e.to_string())
+    }
+
+    pub fn post_item(&mut self) -> Result<(), String> {
+        let item = self.item.as_mut().ok_or_else(|| "no open item".to_string())?;
+        item.post(&mut self.db).map_err(|e| e.to_string())
+    }
+
+    fn close_item_refresh_list(&mut self) {
+        let saved = self
+            .item
+            .as_ref()
+            .map(|i| (i.object.clone(), i.model.object_kind.clone()));
+        self.item = None;
+        if let Some((object, object_kind)) = saved {
+            self.list = ListForm::open(&self.db, &object).ok();
+            self.kind = match object_kind {
+                ObjectKind::Document => "docList",
+                ObjectKind::Catalog => "catalogList",
+                _ => self.kind.as_str(),
+            }
+            .to_string();
+            self.title = object;
+        }
+    }
+
+    pub fn write_item_and_close(&mut self) -> Result<String, String> {
+        let key = {
+            let item = self.item.as_mut().ok_or_else(|| "no open item".to_string())?;
+            item.write(&mut self.db).map_err(|e| e.to_string())?;
+            let key = item.number.clone();
+            item.close();
+            key
+        };
+        self.close_item_refresh_list();
+        Ok(key)
+    }
+
+    pub fn post_item_and_close(&mut self) -> Result<String, String> {
+        let key = {
+            let item = self.item.as_mut().ok_or_else(|| "no open item".to_string())?;
+            item.post_and_close(&mut self.db).map_err(|e| e.to_string())?;
+            item.number.clone()
+        };
+        self.close_item_refresh_list();
+        Ok(key)
+    }
+
+    /// Discard current item edits and return to the refreshed list.
+    pub fn close_item_without_save(&mut self) {
+        self.close_item_refresh_list();
+    }
+
+    /// Seed the modeled GUI demo data (same rows as the legacy CLONE1C_SEED=1
+    /// block) and open the Заказы document list.
+    pub fn seed_gui_demo(&mut self) {
+        let _ = self
+            .db
+            .create_catalog_item("Номенклатура", "000000001", "Демо-товар");
+        let _ = self
+            .db
+            .create_catalog_item("Номенклатура", "000000002", "ДТест-товар");
+        self.db.set_next_catalog_code("Номенклатура", 3);
+        let mkrow = || -> TabularRow {
+            let mut row = TabularRow::new();
+            row.insert("Номенклатура".into(), Value::String("Демо-товар".into()));
+            row.insert("Цена".into(), Value::Number(100.0));
+            row.insert("Количество".into(), Value::Number(2.0));
+            row.insert("Скидка".into(), Value::Number(10.0));
+            row.insert("Сумма".into(), Value::Number(180.0));
+            row
+        };
+        let docs = [
+            ("00000001", "15.12.2026 13:19:13", true),
+            ("00000002", "15.12.2026 13:28:38", false),
+        ];
+        for (number, date, posted) in docs {
+            let mut tabular = BTreeMap::new();
+            tabular.insert("Товары".to_string(), vec![mkrow()]);
+            let doc = DocumentObject {
+                number: number.to_string(),
+                date: date.to_string(),
+                posted,
+                written: true,
+                marked: false,
+                attrs: BTreeMap::new(),
+                tabular,
+            };
+            let _ = self.db.save_document(DOC_OBJECT, doc);
+        }
+        self.db.set_next_document_number(DOC_OBJECT, 3);
+        let _ = self.apply_op("enterprise.openSection", "", DOC_OBJECT);
+    }
+
+    /// Apply one enterprise action; returns `(ok, detail)`.
+    pub fn apply_op(&mut self, op: &str, text: &str, path: &str) -> (bool, String) {
+        match op {
+            "enterprise.open" => {
+                *self = Session::new();
+                (true, "enterprise-opened".into())
+            }
+            "enterprise.openSection" => {
+                self.item = None;
+                self.sel_tab = 1;
+                if path == DOC_OBJECT {
+                    match ListForm::open(&self.db, DOC_OBJECT) {
+                        Ok(list) => {
+                            self.list = Some(list);
+                            self.kind = "docList".into();
+                            self.title = DOC_OBJECT.into();
+                            (true, format!("form docList {}", path))
+                        }
+                        Err(e) => {
+                            self.list = None;
+                            (false, e.to_string())
+                        }
+                    }
+                } else {
+                    self.list = ListForm::open(&self.db, path).ok();
+                    self.kind = "catalogList".into();
+                    self.title = path.into();
+                    (true, format!("form catalogList {}", path))
+                }
+            }
+            "enterprise.createDoc" => match ItemForm::new_document(&self.db, DOC_OBJECT) {
+                Ok(form) => {
+                    self.item = Some(form);
+                    self.kind = "docItem".into();
+                    self.title = DOC_OBJECT.into();
+                    (true, "doc-create".into())
+                }
+                Err(e) => (false, e.to_string()),
+            },
+            "enterprise.docAddLine" => match self.item.as_mut() {
+                Some(item) => match item.add_table_row(TABULAR_SECTION) {
+                    Ok(_) => (true, "doc-line-added".into()),
+                    Err(e) => (false, e.to_string()),
+                },
+                None => (false, "no open document".into()),
+            },
+            "enterprise.docSetLine" => {
+                let Some(item) = self.item.as_mut() else {
+                    return (false, "no open document".into());
+                };
+                let parsed = text.split_once('=').and_then(|(left, value)| {
+                    let (idx_s, field) = left.split_once(':')?;
+                    let idx = idx_s.trim().parse::<usize>().ok()?;
+                    Some((idx, field.to_string(), value))
+                });
+                let Some((idx, field, value)) = parsed else {
+                    return (false, format!("bad docSetLine text {}", text));
+                };
+                // Legacy pushes a row when idx is beyond the end; extend until idx exists.
+                while item.table_rows(TABULAR_SECTION).len() <= idx {
+                    if let Err(e) = item.add_table_row(TABULAR_SECTION) {
+                        return (false, e.to_string());
+                    }
+                }
+                let (col, cell_value) = match field.as_str() {
+                    "nom" => ("Номенклатура", Value::String(value.to_string())),
+                    "price" => ("Цена", Value::Number(parse_num(value))),
+                    "qty" => ("Количество", Value::Number(parse_num(value))),
+                    "discount" => ("Скидка", Value::Number(parse_num(value))),
+                    "sum" => ("Сумма", Value::Number(parse_num(value))),
+                    _ => return (true, "doc-line-set".into()),
+                };
+                if let Err(e) = item.set_cell(TABULAR_SECTION, idx, col, cell_value) {
+                    return (false, e.to_string());
+                }
+                item.dirty = true;
+                (true, "doc-line-set".into())
+            }
+            "enterprise.docPostClose" => {
+                let number = match self.item.as_mut() {
+                    Some(item) => {
+                        if let Err(e) = item.post_and_close(&mut self.db) {
+                            return (false, e.to_string());
+                        }
+                        item.number.clone()
+                    }
+                    None => return (false, "no open document".into()),
+                };
+                self.item = None;
+                self.refresh_doc_list();
+                self.kind = "docList".into();
+                self.title = DOC_OBJECT.into();
+                (true, format!("posted {}", number))
+            }
+            "enterprise.docWriteClose" => {
+                let number = match self.item.as_mut() {
+                    Some(item) => {
+                        if let Err(e) = item.write(&mut self.db) {
+                            return (false, e.to_string());
+                        }
+                        item.close();
+                        item.number.clone()
+                    }
+                    None => return (false, "no open document".into()),
+                };
+                self.item = None;
+                self.refresh_doc_list();
+                self.kind = "docList".into();
+                self.title = DOC_OBJECT.into();
+                (true, format!("written {}", number))
+            }
+            "enterprise.docPost" => match self.item.as_mut() {
+                Some(item) => match item.post(&mut self.db) {
+                    Ok(()) => (true, "posted".into()),
+                    Err(e) => (false, e.to_string()),
+                },
+                None => (false, "no open document".into()),
+            },
+            "enterprise.docWrite" => match self.item.as_mut() {
+                Some(item) => match item.write(&mut self.db) {
+                    Ok(()) => (true, "written".into()),
+                    Err(e) => (false, e.to_string()),
+                },
+                None => (false, "no open document".into()),
+            },
+            "enterprise.docPostList" => {
+                let Some(list) = self.list.as_mut() else {
+                    return (false, "no document list".into());
+                };
+                if list.object_kind != ObjectKind::Document {
+                    return (false, "no document list".into());
+                }
+                if list.rows.is_empty() {
+                    return (true, "posted-from-list".into());
+                }
+                let last = list.rows.len() - 1;
+                list.select(last);
+                match list.post_selected(&mut self.db) {
+                    Ok(()) => (true, "posted-from-list".into()),
+                    Err(e) => (false, e.to_string()),
+                }
+            }
+            "enterprise.openDoc" => {
+                let idx: usize = text.trim().parse().unwrap_or(0);
+                let Some(list) = self.list.as_ref() else {
+                    return (false, "no such doc row".into());
+                };
+                if list.object_kind != ObjectKind::Document || idx >= list.rows.len() {
+                    return (false, "no such doc row".into());
+                }
+                let key = list.rows[idx].key.clone();
+                match ItemForm::open_document(&self.db, DOC_OBJECT, &key) {
+                    Ok(item) => {
+                        let number = item.number.clone();
+                        self.item = Some(item);
+                        self.kind = "docItem".into();
+                        self.title = DOC_OBJECT.into();
+                        (true, format!("opened {}", number))
+                    }
+                    Err(e) => (false, e.to_string()),
+                }
+            }
+            _ => (false, format!("unknown op {}", op)),
+        }
+    }
+
+    fn refresh_doc_list(&mut self) {
+        self.list = ListForm::open(&self.db, DOC_OBJECT).ok();
+    }
+
+    /// Full `/state` JSON for this session.
+    pub fn state_json(&self) -> String {
+        let mut s = String::from(
+            "{\"ok\":true,\"app\":\"1c-clone-rust\",\"mode\":\"headless-skeleton\",\"enterprise\":{\"form\":{",
+        );
+        let form_kind = if self.item.is_some() {
+            "docItem"
+        } else {
+            self.kind.as_str()
+        };
+        let title = if let Some(item) = &self.item {
+            item.title()
+        } else {
+            self.title.clone()
+        };
+        s.push_str(&format!(
+            "\"kind\":{},\"title\":{},",
+            jesc(form_kind),
+            jesc(&title)
+        ));
+        if form_kind == "docItem" {
+            if let Some(item) = &self.item {
+                let written = !item.is_new;
+                s.push_str(&format!(
+                    "\"number\":{},\"date\":{},\"posted\":{},\"written\":{},\"tabular\":\"Товары\",\"columns\":[\"N\",\"Номенклатура\",\"Цена\",\"Количество\",\"Скидка\",\"Сумма\"],\"lines\":[",
+                    jesc(&item.number),
+                    jesc(&item.date),
+                    item.posted,
+                    written
+                ));
+                for (i, row) in item.table_rows(TABULAR_SECTION).iter().enumerate() {
+                    if i > 0 {
+                        s.push(',');
+                    }
+                    let nom = match row.get("Номенклатура") {
+                        Some(Value::Ref(r)) => r.key.clone(),
+                        Some(Value::String(v)) => v.clone(),
+                        Some(Value::Undefined) | Some(Value::Null) | None => String::new(),
+                        Some(other) => other.to_1c_string(),
+                    };
+                    let price = row
+                        .get("Цена")
+                        .and_then(|v| v.as_number())
+                        .unwrap_or(0.0);
+                    let qty = row
+                        .get("Количество")
+                        .and_then(|v| v.as_number())
+                        .unwrap_or(0.0);
+                    let discount = row
+                        .get("Скидка")
+                        .and_then(|v| v.as_number())
+                        .unwrap_or(0.0);
+                    let sum = row
+                        .get("Сумма")
+                        .and_then(|v| v.as_number())
+                        .unwrap_or(0.0);
+                    s.push_str(&format!(
+                        "{{\"nom\":{},\"price\":{},\"qty\":{},\"discount\":{},\"sum\":{}}}",
+                        jesc(&nom),
+                        num(price),
+                        num(qty),
+                        num(discount),
+                        num(sum)
+                    ));
+                }
+                s.push_str("],\"modeled\":true");
+            } else {
+                s.push_str("\"rows\":[],\"modeled\":true");
+            }
+        } else if form_kind == "docList" {
+            s.push_str("\"rows\":[");
+            if let Some(list) = &self.list {
+                for (i, row) in list.rows.iter().enumerate() {
+                    if i > 0 {
+                        s.push(',');
+                    }
+                    // Legacy contract marks the last row as selected.
+                    let selected = !list.rows.is_empty() && i == list.rows.len() - 1;
+                    s.push_str(&format!(
+                        "{{\"date\":{},\"number\":{},\"posted\":{},\"selected\":{}}}",
+                        jesc(&row.date),
+                        jesc(&row.key),
+                        row.posted,
+                        selected
+                    ));
+                }
+            }
+            s.push_str("],\"modeled\":true");
+        } else {
+            s.push_str("\"rows\":[],\"modeled\":true");
+        }
+        s.push_str(&format!("}},\"selTab\":{},\"sections\":[", self.sel_tab));
+        for (i, sec) in self.sections.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push_str(&jesc(sec));
+        }
+        s.push_str("],\"modeled\":true}}");
+        s
+    }
+}
+
+/// `/state` JSON; `None` mirrors legacy `enterprise:null`.
+pub fn state_json(session: Option<&Session>) -> String {
+    match session {
+        Some(session) => session.state_json(),
+        None => String::from(
+            "{\"ok\":true,\"app\":\"1c-clone-rust\",\"mode\":\"headless-skeleton\",\"enterprise\":null}",
+        ),
+    }
+}
+
+/// Apply an op against optional session state (creates a fresh demo session on
+/// `enterprise.open` if none exists). Main handles `CLONE1C_BASE` reset itself.
+pub fn apply_op(
+    session: &mut Option<Session>,
+    op: &str,
+    text: &str,
+    path: &str,
+) -> (bool, String) {
+    if op == "enterprise.open" && session.is_none() {
+        *session = Some(Session::new());
+        return (true, "enterprise-opened".into());
+    }
+    match session {
+        Some(s) => s.apply_op(op, text, path),
+        None => (false, "no enterprise window".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set_cells(session: &mut Session, idx: usize) {
+        for (field, value) in [
+            ("nom", "Демо-товар"),
+            ("price", "100"),
+            ("qty", "2"),
+            ("discount", "10"),
+            ("sum", "180"),
+        ] {
+            let text = format!("{}:{}={}", idx, field, value);
+            let (ok, detail) = session.apply_op("enterprise.docSetLine", &text, "");
+            assert!(ok, "{}", detail);
+        }
+    }
+
+    #[test]
+    fn open_section_create_doc_and_lines_state_json() {
+        let mut s = Session::new();
+        let (ok, _) = s.apply_op("enterprise.open", "", "");
+        assert!(ok);
+        let (ok, detail) = s.apply_op("enterprise.openSection", "", "Заказы");
+        assert!(ok, "{}", detail);
+        let (ok, _) = s.apply_op("enterprise.createDoc", "", "");
+        assert!(ok);
+        let (ok, _) = s.apply_op("enterprise.docAddLine", "", "");
+        assert!(ok);
+        set_cells(&mut s, 0);
+
+        let json = s.state_json();
+        assert!(json.contains("\"ok\":true,\"app\":\"1c-clone-rust\""));
+        assert!(json.contains("\"kind\":\"docItem\""));
+        assert!(json.contains("\"title\":\"Заказы (создание) *\""));
+        assert!(json.contains("\"tabular\":\"Товары\""));
+        assert!(json.contains(
+            "\"columns\":[\"N\",\"Номенклатура\",\"Цена\",\"Количество\",\"Скидка\",\"Сумма\"]"
+        ));
+        assert!(json.contains(
+            "\"lines\":[{\"nom\":\"Демо-товар\",\"price\":100,\"qty\":2,\"discount\":10,\"sum\":180}]"
+        ));
+        assert!(json.contains("\"modeled\":true"));
+        assert!(s.item.is_some());
+
+        // Setting a line at an index past the end adds rows until it exists.
+        let (ok, _) = s.apply_op("enterprise.docSetLine", "2:qty=3,5", "");
+        assert!(ok);
+        assert_eq!(s.item.as_ref().unwrap().table_rows("Товары").len(), 3);
+        let json = s.state_json();
+        assert!(json.contains("\"qty\":3.5"));
+    }
+
+    #[test]
+    fn post_close_refreshes_list_and_open_doc_reopens_item() {
+        let mut s = Session::new();
+        s.apply_op("enterprise.openSection", "", "Заказы");
+        s.apply_op("enterprise.createDoc", "", "");
+        s.apply_op("enterprise.docAddLine", "", "");
+        set_cells(&mut s, 0);
+        let (ok, detail) = s.apply_op("enterprise.docPostClose", "", "");
+        assert!(ok, "{}", detail);
+        assert!(detail.contains("00000001"));
+        assert!(s.item.is_none());
+        let list = s.list.as_ref().unwrap();
+        assert_eq!(list.rows.len(), 1);
+        assert_eq!(list.rows[0].key, "00000001");
+        assert!(list.rows[0].posted);
+
+        let json = s.state_json();
+        assert!(json.contains("\"kind\":\"docList\""));
+        assert!(json.contains("\"title\":\"Заказы\""));
+        assert!(json.contains(
+            "\"rows\":[{\"date\":\"")); // date prefix; full fields checked below
+        assert!(json.contains("\"number\":\"00000001\",\"posted\":true,\"selected\":true"));
+        assert!(json.contains("\"selTab\":1"));
+
+        let (ok, detail) = s.apply_op("enterprise.openDoc", "0", "");
+        assert!(ok, "{}", detail);
+        let json = s.state_json();
+        assert!(json.contains("\"kind\":\"docItem\""));
+        assert!(json.contains("\"number\":\"00000001\""));
+        assert!(json.contains("\"posted\":true"));
+        assert!(json.contains("\"written\":true"));
+        assert!(json.contains(
+            "\"lines\":[{\"nom\":\"Демо-товар\",\"price\":100,\"qty\":2,\"discount\":10,\"sum\":180}]"
+        ));
+    }
+
+    #[test]
+    fn write_close_new_doc_is_unposted_and_post_list_posts_last_row() {
+        let mut s = Session::new();
+        s.apply_op("enterprise.openSection", "", "Заказы");
+        s.apply_op("enterprise.createDoc", "", "");
+        s.apply_op("enterprise.docAddLine", "", "");
+        set_cells(&mut s, 0);
+        let (ok, detail) = s.apply_op("enterprise.docWriteClose", "", "");
+        assert!(ok, "{}", detail);
+        assert!(detail.contains("00000001"));
+        assert_eq!(s.list.as_ref().unwrap().rows.len(), 1);
+        assert!(!s.list.as_ref().unwrap().rows[0].posted);
+        let json = s.state_json();
+        assert!(json.contains("\"kind\":\"docList\""));
+        assert!(json.contains("\"posted\":false,\"selected\":true"));
+
+        // Second document written without posting.
+        s.apply_op("enterprise.createDoc", "", "");
+        s.apply_op("enterprise.docAddLine", "", "");
+        set_cells(&mut s, 0);
+        let (ok, _) = s.apply_op("enterprise.docWriteClose", "", "");
+        assert!(ok);
+        let list = s.list.as_ref().unwrap();
+        assert_eq!(list.rows.len(), 2);
+        assert_eq!(list.rows[1].key, "00000002");
+        assert!(!list.rows[1].posted);
+
+        let (ok, detail) = s.apply_op("enterprise.docPostList", "", "");
+        assert!(ok, "{}", detail);
+        let list = s.list.as_ref().unwrap();
+        assert!(list.rows[1].posted);
+        assert!(s.db.document("Заказы", "00000002").unwrap().posted);
+        let json = s.state_json();
+        assert!(json.contains("\"number\":\"00000002\",\"posted\":true,\"selected\":true"));
+    }
+
+    #[test]
+    fn doc_post_and_write_keep_item_open_and_catalog_section_fallback() {
+        let mut s = Session::new();
+        // Fresh enterprise state before opening a section.
+        s.apply_op("enterprise.open", "", "");
+        let json = s.state_json();
+        assert!(json.contains("\"kind\":\"\",\"title\":\"\""));
+        assert!(json.contains("\"selTab\":0"));
+
+        let (ok, detail) = s.apply_op("enterprise.openSection", "", "Номенклатура");
+        assert!(ok, "{}", detail);
+        let json = s.state_json();
+        assert!(json.contains("\"kind\":\"catalogList\",\"title\":\"Номенклатура\""));
+        assert!(json.contains("\"rows\":[]"));
+
+        // Generic unknown section is still accepted as catalogList.
+        let (ok, _) = s.apply_op("enterprise.openSection", "", "Отчеты");
+        assert!(ok);
+        assert!(s.state_json().contains("\"kind\":\"catalogList\",\"title\":\"Отчеты\""));
+
+        s.apply_op("enterprise.openSection", "", "Заказы");
+        s.apply_op("enterprise.createDoc", "", "");
+        s.apply_op("enterprise.docAddLine", "", "");
+        set_cells(&mut s, 0);
+        let (ok, _) = s.apply_op("enterprise.docWrite", "", "");
+        assert!(ok);
+        assert!(s.item.is_some());
+        assert!(s.state_json().contains("\"number\":\"00000001\""));
+        let (ok, _) = s.apply_op("enterprise.docPost", "", "");
+        assert!(ok);
+        assert!(s.item.as_ref().unwrap().posted);
+        assert!(s.state_json().contains("\"posted\":true"));
+        assert_eq!(s.db.register_movements("ОстаткиТоваров").len(), 1);
+
+        let (ok, detail) = s.apply_op("enterprise.unknownOp", "", "");
+        assert!(!ok);
+        assert_eq!(detail, "unknown op enterprise.unknownOp");
+    }
+
+    #[test]
+    fn with_db_adds_posting_rule_and_keeps_data() {
+        let mut db = Db::new(demo_configuration());
+        let nom = db
+            .create_catalog_item("Номенклатура", "", "Товар")
+            .unwrap();
+        let mut doc = db.new_document("Заказы").unwrap();
+        let mut row = crate::core::TabularRow::new();
+        row.insert("Номенклатура".into(), Value::Ref(nom));
+        row.insert("Цена".into(), Value::Number(10.0));
+        row.insert("Количество".into(), Value::Number(3.0));
+        doc.tabular_rows_mut("Товары").push(row);
+        db.save_document("Заказы", doc).unwrap();
+
+        let mut s = Session::with_db(db);
+        assert!(s
+            .db
+            .posting_rules
+            .iter()
+            .any(|r| r.document == "Заказы" && r.register == "ОстаткиТоваров"));
+        s.db.post_document("Заказы", "00000001").unwrap();
+        assert_eq!(s.db.register_movements("ОстаткиТоваров").len(), 1);
+        s.apply_op("enterprise.openSection", "", "Заказы");
+        assert_eq!(s.list.as_ref().unwrap().rows.len(), 1);
+    }
+
+    #[test]
+    fn state_json_none_is_null_enterprise() {
+        let json = state_json(None);
+        assert_eq!(
+            json,
+            "{\"ok\":true,\"app\":\"1c-clone-rust\",\"mode\":\"headless-skeleton\",\"enterprise\":null}"
+        );
+    }
+
+    #[test]
+    fn gui_demo_seed_matches_legacy_rows() {
+        let mut s = Session::new();
+        s.seed_gui_demo();
+        assert_eq!(s.kind(), "docList");
+        assert_eq!(s.title(), "Заказы");
+        assert_eq!(s.sel_tab, 1);
+        assert_eq!(s.db.catalog_items("Номенклатура").len(), 2);
+        assert_eq!(s.db.catalog_items("Номенклатура")[0].code, "000000001");
+        assert_eq!(s.db.catalog_items("Номенклатура")[1].code, "000000002");
+        assert_eq!(s.db.documents("Заказы").len(), 2);
+        assert_eq!(s.db.documents("Заказы")[0].number, "00000001");
+        assert!(s.db.documents("Заказы")[0].posted);
+        assert_eq!(s.db.documents("Заказы")[1].number, "00000002");
+        assert!(!s.db.documents("Заказы")[1].posted);
+        let json = s.state_json();
+        assert!(json.contains("\"number\":\"00000001\",\"posted\":true"));
+        assert!(json.contains("\"number\":\"00000002\",\"posted\":false"));
+    }
+
+    #[test]
+    fn catalog_item_begin_write_close_flow() {
+        let mut s = Session::new();
+        s.apply_op("enterprise.openSection", "", "Номенклатура");
+        assert_eq!(s.kind(), "catalogList");
+        s.begin_catalog_item("Номенклатура", None).unwrap();
+        assert_eq!(s.kind(), "catalogItem");
+        s.item_set_field("Наименование", Value::String("Товар А".into()))
+            .unwrap();
+        let code = s.write_item_and_close().unwrap();
+        assert_eq!(code, "000000001");
+        assert_eq!(s.kind(), "catalogList");
+        assert_eq!(s.db.catalog_items("Номенклатура").len(), 1);
+        assert_eq!(s.db.catalog_item("Номенклатура", "000000001").unwrap().description, "Товар А");
+        assert_eq!(s.list.as_ref().unwrap().rows.len(), 1);
+    }
+}

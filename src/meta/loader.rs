@@ -1,0 +1,2745 @@
+//! First slice of the `1Cv8.1CD` metadata loader.
+//!
+//! Findings verified on `InfoBaseClone/1Cv8.1CD` (8.3.8.0, 8192-byte pages):
+//!
+//! * `DBSCHEMA` (`SERIALIZEDDATA`, binary blob) is plain UTF-8 with a BOM and
+//!   uses 1C's internal JSON-like serialization (lists in `{}`, quoted strings,
+//!   decimal integers, unquoted GUID atoms, `#base64:` atoms). It describes the
+//!   *database table schema* rather than the human-readable configuration tree:
+//!   table `Reference53` -> physical `_Reference53`, `Document56` -> `_Document56`,
+//!   subtables `VT57` -> `_Document56_VT57`, fields with types (`S`,`N`,`B`,`L`,
+//!   `T`,`V`,`R`,`E`), indexes and table category (`S` system / `R` reference).
+//! * `PARAMS` is a file store (FILENAME, dates, size, BINARYDATA blob, PARTNO).
+//!   Plain values (`locale.inf`, `ibparams.inf`, `siVersions`, ...) are UTF-8 BOM
+//!   + the same V8 serialization. Other values (`DBNames`, `*.si`, `*.ui`) are
+//!   raw DEFLATE (RFC 1951, no zlib/gzip header) or base64 text.
+//! * `CONFIG` rows are files named by GUID / `GUID.0` / `root` / `version` /
+//!   `versions`; their blobs are raw DEFLATE too. Inflating them yields the
+//!   configuration metadata (`root` -> `{2,<config GUID>,}` and object records
+//!   with names such as `Номенклатура`, `Заказы`, their attributes and forms).
+//!
+//! Slice 2: [`crate::storage::deflate::inflate_raw`] decodes the raw DEFLATE
+//! payloads. `PARAMS` DBNames and `*.si` name maps are parsed into
+//! [`DatabaseInfo`], and `CONFIG` metadata files are decoded into a real
+//! [`Configuration`] via [`load_configuration`].
+//!
+//! Confirmed on the real infobase:
+//! * `PARAMS/DBNames` inflates to `{63,{62,{guid,name,id},...}}` mapping table
+//!   ids (`Reference`+53 -> `Reference53`, `Document`+56 -> `Document56`,
+//!   `VT`+57 -> `VT57`, `LineNo`+58, `Fld`+59..63).
+//! * The `.si` mapping blob (discovered by content, not hardcoded) maps
+//!   `Catalog.Номенклатура` -> `Reference53`/53 and `Document.Заказы` ->
+//!   `Document56`/56 with object and reference-type GUIDs.
+//! * `CONFIG` metadata files are UTF-8 BOM + V8 serialization after raw
+//!   DEFLATE. Object metadata files contain a name descriptor
+//!   `{3,{1,0,<object guid>},"Name",{1,"ru","Synonym"},"",...}`, nested
+//!   attribute descriptors `{2,<name desc>,{"Pattern",<type>}}` and tabular
+//!   section headers `{11,guids...,<name desc>,...}`. Form metadata files are
+//!   `{1,{0,{13,<name desc>,...}}}`.
+//!
+//! Modeled/unresolved decisions: module text, posting, `number_auto` and
+//! subsystems are not parsed yet and stay empty/default; form kind is inferred
+//! from the form name (`ФормаСписка` -> List, `Выбора` -> Choice, else Item);
+//! configuration version uses the numeric value from the CONFIG `version` file;
+//! document number length is taken from DBSCHEMA's `Number` field when present.
+
+use std::collections::HashMap;
+
+use crate::meta::{
+    Attribute, Configuration, FormKind, FormMeta, MetadataObject, ObjectKind, TabularSection,
+    TypeDef,
+};
+use crate::storage::deflate::inflate_raw;
+use crate::storage::{Cd1File, Cd1Table, Cd1Value, DateTime};
+
+const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+
+/// A value in 1C's internal JSON-like serialization.
+#[derive(Debug, Clone, PartialEq)]
+pub enum V8Value {
+    Str(String),
+    Num(f64),
+    Bool(bool),
+    /// Bare token: unquoted GUIDs and `#base64:` payloads observed in real data.
+    Atom(String),
+    List(Vec<V8Value>),
+}
+
+impl V8Value {
+    pub fn as_list(&self) -> Option<&[V8Value]> {
+        match self {
+            V8Value::List(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            V8Value::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn as_atom(&self) -> Option<&str> {
+        match self {
+            V8Value::Atom(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            V8Value::Num(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            V8Value::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+}
+
+fn strip_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
+/// Parse 1C's internal JSON-like text (BOM optional).
+pub fn parse_v8_json(text: &str) -> Result<V8Value, String> {
+    let text = strip_bom(text);
+    let mut parser = V8Parser {
+        text,
+        pos: 0,
+        depth: 0,
+    };
+    let value = parser.parse_value()?;
+    parser.skip_ws();
+    if parser.pos != parser.text.len() {
+        return Err(format!(
+            "trailing data after V8 value at byte {}",
+            parser.pos
+        ));
+    }
+    Ok(value)
+}
+
+struct V8Parser<'a> {
+    text: &'a str,
+    pos: usize,
+    depth: usize,
+}
+
+const MAX_DEPTH: usize = 256;
+
+impl<'a> V8Parser<'a> {
+    fn bytes(&self) -> &'a [u8] {
+        self.text.as_bytes()
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.text.len() {
+            match self.bytes()[self.pos] {
+                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
+                _ => break,
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes().get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self) -> Result<V8Value, String> {
+        self.skip_ws();
+        match self.peek() {
+            None => Err("unexpected end of V8 text".to_string()),
+            Some(b'{') => self.parse_list(),
+            Some(b'"') => self.parse_string(),
+            Some(b'#') if self.text[self.pos..].starts_with("#base64:") => {
+                self.parse_base64_atom()
+            }
+            Some(_) => self.parse_atom(),
+        }
+    }
+
+    fn parse_list(&mut self) -> Result<V8Value, String> {
+        self.pos += 1; // '{'
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return Err(format!("V8 list nesting too deep at byte {}", self.pos));
+        }
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(V8Value::List(items));
+        }
+        loop {
+            let value = self.parse_value()?;
+            items.push(value);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                    self.skip_ws();
+                    if self.peek() == Some(b'}') {
+                        self.pos += 1;
+                        self.depth -= 1;
+                        return Ok(V8Value::List(items));
+                    }
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    return Ok(V8Value::List(items));
+                }
+                Some(c) => {
+                    return Err(format!(
+                        "expected ',' or '}}' in V8 list at byte {} (got {:?})",
+                        self.pos, c as char
+                    ))
+                }
+                None => return Err("unterminated V8 list".to_string()),
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<V8Value, String> {
+        self.pos += 1; // opening '"'
+        let mut out = String::new();
+        let mut chunk_start = self.pos;
+        loop {
+            if self.pos >= self.text.len() {
+                return Err("unterminated V8 string".to_string());
+            }
+            if self.bytes()[self.pos] == b'"' {
+                if self.pos + 1 < self.text.len() && self.bytes()[self.pos + 1] == b'"' {
+                    out.push_str(&self.text[chunk_start..self.pos]);
+                    out.push('"');
+                    self.pos += 2;
+                    chunk_start = self.pos;
+                    continue;
+                }
+                out.push_str(&self.text[chunk_start..self.pos]);
+                self.pos += 1;
+                return Ok(V8Value::Str(out));
+            }
+            self.pos += 1;
+        }
+    }
+
+    fn parse_base64_atom(&mut self) -> Result<V8Value, String> {
+        self.pos += "#base64:".len();
+        let mut payload = String::new();
+        while self.pos < self.text.len() {
+            let b = self.bytes()[self.pos];
+            if b == b',' || b == b'}' {
+                break;
+            }
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+                continue;
+            }
+            // Base64 payloads are ASCII; copy byte by byte.
+            payload.push(b as char);
+            self.pos += 1;
+        }
+        Ok(V8Value::Atom(format!("#base64:{}", payload)))
+    }
+
+    fn parse_atom(&mut self) -> Result<V8Value, String> {
+        let start = self.pos;
+        while self.pos < self.text.len() {
+            match self.bytes()[self.pos] {
+                b' ' | b'\t' | b'\r' | b'\n' | b'{' | b'}' | b',' => break,
+                _ => self.pos += 1,
+            }
+        }
+        if self.pos == start {
+            return Err(format!(
+                "unexpected character {:?} at byte {}",
+                self.bytes()[self.pos] as char, self.pos
+            ));
+        }
+        let token = &self.text[start..self.pos];
+        match token {
+            "true" => Ok(V8Value::Bool(true)),
+            "false" => Ok(V8Value::Bool(false)),
+            _ if is_number_literal(token) => token
+                .parse::<f64>()
+                .map(V8Value::Num)
+                .map_err(|_| format!("bad V8 number {:?}", token)),
+            _ => Ok(V8Value::Atom(token.to_string())),
+        }
+    }
+}
+
+fn is_number_literal(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0;
+    if i < b.len() && b[i] == b'-' {
+        i += 1;
+    }
+    let int_start = i;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == int_start {
+        return false;
+    }
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        let frac_start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == frac_start {
+            return false;
+        }
+    }
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        i += 1;
+        if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            return false;
+        }
+    }
+    i == b.len()
+}
+
+/// Parsed `DBSCHEMA` table schema (the database layout, not the configuration tree).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DbSchema {
+    pub version: i64,
+    pub tables: Vec<SchemaTable>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SchemaTable {
+    /// Schema name without the leading underscore (`Reference53`).
+    pub name: String,
+    /// `"N"` for a top-level table, `"I"` for an inline/sub-table (tabular section).
+    pub kind: String,
+    /// Numeric table id encoded in the name, e.g. `53` -> `_Reference53`; `0` for sub-tables.
+    pub id: u32,
+    /// Empty for top-level tables; owning table name for sub-tables (`Document56`).
+    pub owner: String,
+    pub fields: Vec<SchemaField>,
+    pub sub_tables: Vec<SchemaTable>,
+    pub indexes: Vec<SchemaIndex>,
+    /// Table category observed in DBSCHEMA: `"S"` (system) or `"R"` (reference/data).
+    pub category: String,
+    /// Leading flag in the table tail (observed `1` for all real tables).
+    pub flags: i64,
+}
+
+impl SchemaTable {
+    /// Name of the physical 1CD table (`_Reference53`, `_Document56_VT57`).
+    pub fn physical_name(&self) -> String {
+        if self.kind == "I" && !self.owner.is_empty() {
+            format!("_{}_{}", self.owner, self.name)
+        } else {
+            format!("_{}", self.name)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SchemaField {
+    pub name: String,
+    /// Raw field flag; in real data `1` matches the physical table's NULL flag.
+    pub nullable: bool,
+    pub types: Vec<SchemaType>,
+    pub default_value: String,
+    pub extra: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SchemaType {
+    /// 1C type code: `S` string, `N` number, `B` bytes, `L` bool, `T` date/time,
+    /// `V` version, `R` reference, `E` generic/entity reference.
+    pub code: String,
+    /// Second type element as stored (strings often have bit `0x8000_0000` set).
+    pub size_raw: u32,
+    /// `size_raw & 0x7fff_ffff` (matches physical column length: Code 9, Description 25).
+    pub length: u32,
+    /// Third element (decimal places for numeric fields).
+    pub precision: u32,
+    /// Target schema table for reference types (`Reference53`), else empty.
+    pub ref_table: String,
+    /// Fifth element of a reference type (observed 2 for table IDs, 3 for VT fields, 4 for generic).
+    pub ref_kind: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SchemaIndex {
+    pub name: String,
+    pub unique: bool,
+    pub fields: Vec<String>,
+}
+
+impl DbSchema {
+    pub fn from_value(value: &V8Value) -> Result<DbSchema, String> {
+        let top = expect_list(value, "DBSCHEMA root")?;
+        if top.len() < 2 {
+            return Err(format!(
+                "DBSCHEMA root must have 2 elements, got {}",
+                top.len()
+            ));
+        }
+        let version = expect_i64(&top[0], "DBSCHEMA version")?;
+        let body = expect_list(&top[1], "DBSCHEMA table list")?;
+        if body.is_empty() {
+            return Err("DBSCHEMA table list is empty".to_string());
+        }
+        let declared = expect_i64(&body[0], "DBSCHEMA table count")?;
+        if declared < 0 {
+            return Err(format!("negative DBSCHEMA table count {}", declared));
+        }
+        let mut tables = Vec::with_capacity(body.len().saturating_sub(1));
+        for item in &body[1..] {
+            tables.push(parse_schema_table(item)?);
+        }
+        if declared as usize != tables.len() {
+            return Err(format!(
+                "DBSCHEMA declares {} tables but contains {}",
+                declared,
+                tables.len()
+            ));
+        }
+        Ok(DbSchema { version, tables })
+    }
+
+    pub fn table(&self, name: &str) -> Option<&SchemaTable> {
+        self.tables.iter().find(|t| t.name == name)
+    }
+
+    pub fn all_tables<'a>(&'a self, out: &mut Vec<&'a SchemaTable>) {
+        fn walk<'a>(table: &'a SchemaTable, out: &mut Vec<&'a SchemaTable>) {
+            out.push(table);
+            for sub in &table.sub_tables {
+                walk(sub, out);
+            }
+        }
+        for table in &self.tables {
+            walk(table, out);
+        }
+    }
+}
+
+fn expect_list<'a>(v: &'a V8Value, ctx: &str) -> Result<&'a [V8Value], String> {
+    v.as_list()
+        .ok_or_else(|| format!("{}: expected list, got {:?}", ctx, v))
+}
+
+fn expect_str<'a>(v: &'a V8Value, ctx: &str) -> Result<&'a str, String> {
+    v.as_str()
+        .ok_or_else(|| format!("{}: expected string, got {:?}", ctx, v))
+}
+
+fn expect_i64(v: &V8Value, ctx: &str) -> Result<i64, String> {
+    let n = v
+        .as_f64()
+        .ok_or_else(|| format!("{}: expected number, got {:?}", ctx, v))?;
+    if !n.is_finite() || n.fract() != 0.0 || n < i64::MIN as f64 || n > i64::MAX as f64 {
+        return Err(format!("{}: expected integer, got {}", ctx, n));
+    }
+    Ok(n as i64)
+}
+
+fn expect_u32(v: &V8Value, ctx: &str) -> Result<u32, String> {
+    let n = expect_i64(v, ctx)?;
+    if n < 0 || n > u32::MAX as i64 {
+        return Err(format!("{}: out of u32 range: {}", ctx, n));
+    }
+    Ok(n as u32)
+}
+
+fn parse_counted_list<'a>(v: &'a V8Value, ctx: &str) -> Result<&'a [V8Value], String> {
+    let list = expect_list(v, ctx)?;
+    if list.is_empty() {
+        return Err(format!("{}: empty counted list", ctx));
+    }
+    let declared = expect_i64(&list[0], ctx)?;
+    if declared < 0 || declared as usize != list.len() - 1 {
+        return Err(format!(
+            "{}: declared count {} does not match {} items",
+            ctx,
+            declared,
+            list.len() - 1
+        ));
+    }
+    Ok(&list[1..])
+}
+
+fn parse_schema_table(value: &V8Value) -> Result<SchemaTable, String> {
+    let list = expect_list(value, "schema table")?;
+    if list.len() < 9 {
+        return Err(format!(
+            "schema table: expected at least 9 elements, got {}",
+            list.len()
+        ));
+    }
+    let name = expect_str(&list[0], "table name")?.to_string();
+    let kind = expect_str(&list[1], "table kind")?.to_string();
+    let id = expect_u32(&list[2], "table id")?;
+    let owner = expect_str(&list[3], "table owner")?.to_string();
+
+    let field_items = parse_counted_list(&list[4], "table fields")?;
+    let mut fields = Vec::with_capacity(field_items.len());
+    for f in field_items {
+        fields.push(parse_schema_field(f)?);
+    }
+
+    let sub_items = parse_counted_list(&list[5], "table sub_tables")?;
+    let mut sub_tables = Vec::with_capacity(sub_items.len());
+    for st in sub_items {
+        sub_tables.push(parse_schema_table(st)?);
+    }
+
+    let index_items = parse_counted_list(&list[6], "table indexes")?;
+    let mut indexes = Vec::with_capacity(index_items.len());
+    for ix in index_items {
+        indexes.push(parse_schema_index(ix)?);
+    }
+
+    let flags = expect_i64(&list[7], "table flags")?;
+    let category = expect_str(&list[8], "table category")?.to_string();
+
+    Ok(SchemaTable {
+        name,
+        kind,
+        id,
+        owner,
+        fields,
+        sub_tables,
+        indexes,
+        category,
+        flags,
+    })
+}
+
+fn parse_schema_field(value: &V8Value) -> Result<SchemaField, String> {
+    let list = expect_list(value, "schema field")?;
+    if list.len() < 5 {
+        return Err(format!(
+            "schema field: expected at least 5 elements, got {}",
+            list.len()
+        ));
+    }
+    let name = expect_str(&list[0], "field name")?.to_string();
+    let nullable = expect_i64(&list[1], "field flag")? != 0;
+    let type_items = parse_counted_list(&list[2], "field types")?;
+    let mut types = Vec::with_capacity(type_items.len());
+    for ty in type_items {
+        types.push(parse_schema_type(ty)?);
+    }
+    let default_value = expect_str(&list[3], "field default")?.to_string();
+    let extra = expect_i64(&list[4], "field extra")?;
+    Ok(SchemaField {
+        name,
+        nullable,
+        types,
+        default_value,
+        extra,
+    })
+}
+
+fn parse_schema_type(value: &V8Value) -> Result<SchemaType, String> {
+    let list = expect_list(value, "schema type")?;
+    if list.len() < 5 {
+        return Err(format!(
+            "schema type: expected at least 5 elements, got {}",
+            list.len()
+        ));
+    }
+    let code = expect_str(&list[0], "type code")?.to_string();
+    let size_raw = expect_u32(&list[1], "type size")?;
+    let precision = expect_u32(&list[2], "type precision")?;
+    let ref_table = expect_str(&list[3], "type ref table")?.to_string();
+    let ref_kind = expect_i64(&list[4], "type ref kind")?;
+    Ok(SchemaType {
+        code,
+        size_raw,
+        length: size_raw & 0x7fff_ffff,
+        precision,
+        ref_table,
+        ref_kind,
+    })
+}
+
+fn parse_schema_index(value: &V8Value) -> Result<SchemaIndex, String> {
+    let list = expect_list(value, "schema index")?;
+    if list.len() < 3 {
+        return Err(format!(
+            "schema index: expected at least 3 elements, got {}",
+            list.len()
+        ));
+    }
+    let name = expect_str(&list[0], "index name")?.to_string();
+    let unique = expect_i64(&list[1], "index unique")? != 0;
+    let field_items = parse_counted_list(&list[2], "index fields")?;
+    let mut fields = Vec::with_capacity(field_items.len());
+    for f in field_items {
+        fields.push(expect_str(f, "index field")?.to_string());
+    }
+    Ok(SchemaIndex {
+        name,
+        unique,
+        fields,
+    })
+}
+
+/// Read and decode the `DBSCHEMA` row blob into text (UTF-8 BOM stripped).
+pub fn load_dbschema(file: &Cd1File) -> Result<String, String> {
+    let table = file
+        .table("DBSCHEMA")
+        .ok_or_else(|| "DBSCHEMA table not found".to_string())?;
+    let rows = file
+        .table_rows(table)
+        .map_err(|e| format!("DBSCHEMA rows: {}", e))?;
+    let row = rows
+        .iter()
+        .find(|r| !r.is_empty())
+        .ok_or_else(|| "DBSCHEMA has no non-empty rows".to_string())?;
+    let value = file
+        .value(table, row, "SERIALIZEDDATA")
+        .map_err(|e| format!("DBSCHEMA.SERIALIZEDDATA: {}", e))?;
+    let bytes = match file.resolve_blob(table, &value) {
+        Some(Ok(b)) => b,
+        Some(Err(e)) => return Err(format!("DBSCHEMA blob: {}", e)),
+        None => {
+            return Err(format!(
+                "DBSCHEMA.SERIALIZEDDATA is not a blob: {:?}",
+                value
+            ))
+        }
+    };
+    let text = String::from_utf8(bytes).map_err(|e| format!("DBSCHEMA is not UTF-8: {}", e))?;
+    Ok(strip_bom(&text).to_string())
+}
+
+/// Parse `DBSCHEMA` text into the structured table schema.
+pub fn parse_db_schema(text: &str) -> Result<DbSchema, String> {
+    let value = parse_v8_json(text)?;
+    DbSchema::from_value(&value)
+}
+
+/// Stored representation of a `PARAMS` (or `CONFIG`) payload.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ParamPayload {
+    /// Payload was UTF-8 V8 text (optionally BOM-prefixed) and parsed successfully.
+    V8(V8Value),
+    /// Payload was UTF-8 text but not V8 serialization (e.g. base64 `.ui` content).
+    Text(String),
+    /// Payload was not plain UTF-8 text. In real `PARAMS`/`CONFIG` blobs this is
+    /// raw DEFLATE (RFC 1951) without zlib/gzip wrapper; inflate is TODO.
+    Binary { bytes: usize },
+}
+
+fn classify_explicit_text_payload(bytes: &[u8]) -> Option<ParamPayload> {
+    if bytes.starts_with(UTF8_BOM) {
+        let s = String::from_utf8_lossy(&bytes[UTF8_BOM.len()..]);
+        if s.trim_start().starts_with('{') {
+            if let Ok(v) = parse_v8_json(&s) {
+                return Some(ParamPayload::V8(v));
+            }
+        }
+        return Some(ParamPayload::Text(s.into_owned()));
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        if s.trim_start().starts_with('{') {
+            if let Ok(v) = parse_v8_json(s) {
+                return Some(ParamPayload::V8(v));
+            }
+        }
+    }
+    None
+}
+
+fn classify_param_payload(bytes: &[u8]) -> ParamPayload {
+    if let Some(payload) = classify_explicit_text_payload(bytes) {
+        return payload;
+    }
+    if let Ok(inflated) = inflate_raw(bytes) {
+        if let Some(payload) = classify_explicit_text_payload(&inflated) {
+            return payload;
+        }
+        if let Ok(s) = String::from_utf8(inflated) {
+            return ParamPayload::Text(s);
+        }
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return ParamPayload::Text(s.to_string());
+    }
+    ParamPayload::Binary { bytes: bytes.len() }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DbParamInfo {
+    pub filename: String,
+    pub creation: Option<DateTime>,
+    pub modified: Option<DateTime>,
+    pub attributes: i64,
+    pub data_size: u64,
+    pub partno: i64,
+    pub payload: ParamPayload,
+}
+
+/// One entry from `PARAMS/DBNames`: internal table/field name and numeric id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbNameEntry {
+    pub guid: String,
+    pub name: String,
+    pub id: u32,
+}
+
+fn value_token(value: &V8Value) -> Option<&str> {
+    match value {
+        V8Value::Atom(s) | V8Value::Str(s) => Some(s),
+        _ => None,
+    }
+}
+
+/// Parse the inflated `DBNames` payload: `{<outer>,{<count>,{guid,name,id},...}}`.
+pub fn parse_db_names(value: &V8Value) -> Result<Vec<DbNameEntry>, String> {
+    let top = expect_list(value, "DBNames root")?;
+    if top.len() < 2 {
+        return Err(format!(
+            "DBNames root: expected at least 2 elements, got {}",
+            top.len()
+        ));
+    }
+    let body = expect_list(&top[1], "DBNames entries")?;
+    if body.is_empty() {
+        return Err("DBNames entries list is empty".to_string());
+    }
+    let declared = expect_i64(&body[0], "DBNames count")?;
+    if declared < 0 || declared as usize != body.len() - 1 {
+        return Err(format!(
+            "DBNames: declared count {} does not match {} entries",
+            declared,
+            body.len() - 1
+        ));
+    }
+    let mut out = Vec::with_capacity(body.len() - 1);
+    for item in &body[1..] {
+        let list = expect_list(item, "DBNames entry")?;
+        if list.len() < 3 {
+            return Err(format!(
+                "DBNames entry: expected at least 3 elements, got {}",
+                list.len()
+            ));
+        }
+        let guid = value_token(&list[0])
+            .ok_or_else(|| format!("DBNames entry guid: unexpected {:?}", list[0]))?
+            .to_string();
+        let name = expect_str(&list[1], "DBNames entry name")?.to_string();
+        let id = expect_u32(&list[2], "DBNames entry id")?;
+        out.push(DbNameEntry { guid, name, id });
+    }
+    Ok(out)
+}
+
+/// Human-readable object -> table mapping found in a PARAMS `*.si` payload:
+/// `"Catalog.Номенклатура"` -> `Reference53` (id 53) and object/type GUIDs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetaObjectMapping {
+    pub source_file: String,
+    /// English metadata prefix, e.g. `Catalog` or `Document`.
+    pub kind: String,
+    /// Object name part after the dot, e.g. `Номенклатура`.
+    pub name: String,
+    /// Full canonical name, e.g. `Catalog.Номенклатура`.
+    pub canonical_name: String,
+    /// Localized display string from the mapping, e.g. `Справочник.Номенклатура`.
+    pub display_name: String,
+    pub object_guid: String,
+    /// `DBSCHEMA` table name without underscore, e.g. `Reference53`.
+    pub table_name: String,
+    pub table_id: u32,
+    /// Reference type GUID used by attribute `{"Pattern",{"#",<type_guid>}}`.
+    pub type_guid: String,
+}
+
+impl MetaObjectMapping {
+    pub fn object_kind(&self) -> Option<ObjectKind> {
+        object_kind_from_prefix(&self.kind)
+    }
+}
+
+fn object_kind_from_prefix(prefix: &str) -> Option<ObjectKind> {
+    match prefix {
+        "Catalog" => Some(ObjectKind::Catalog),
+        "Document" => Some(ObjectKind::Document),
+        "Enum" => Some(ObjectKind::Enumeration),
+        "AccumulationRegister" => Some(ObjectKind::AccumulationRegister),
+        "InformationRegister" => Some(ObjectKind::InformationRegister),
+        "Report" => Some(ObjectKind::Report),
+        "DataProcessor" => Some(ObjectKind::DataProcessor),
+        "Constant" => Some(ObjectKind::Constant),
+        _ => None,
+    }
+}
+
+fn parse_mapping_record(record: &[V8Value], source: &str) -> Option<MetaObjectMapping> {
+    if record.len() != 8 {
+        return None;
+    }
+    let canonical_name = record[0].as_str()?.to_string();
+    let display_name = record[1].as_str()?.to_string();
+    let object_guid = value_token(&record[2])?.to_string();
+    record[3].as_f64()?;
+    record[4].as_f64()?;
+    let table_name = record[5].as_str()?.to_string();
+    let table_id_num = record[6].as_f64()?;
+    let type_guid = value_token(&record[7])?.to_string();
+    if !canonical_name.contains('.') || table_name.is_empty() {
+        return None;
+    }
+    if !table_id_num.is_finite()
+        || table_id_num.fract() != 0.0
+        || table_id_num < 0.0
+        || table_id_num > u32::MAX as f64
+    {
+        return None;
+    }
+    let (kind, name) = canonical_name.split_once('.')?;
+    Some(MetaObjectMapping {
+        source_file: source.to_string(),
+        kind: kind.to_string(),
+        name: name.to_string(),
+        canonical_name,
+        display_name,
+        object_guid,
+        table_name,
+        table_id: table_id_num as u32,
+        type_guid,
+    })
+}
+
+fn find_mapping_lists(value: &V8Value, source: &str, out: &mut Vec<MetaObjectMapping>) {
+    let V8Value::List(items) = value else {
+        return;
+    };
+    if items.len() >= 9 && (items.len() - 1) % 8 == 0 {
+        if let Some(count) = items[0].as_f64() {
+            if count >= 0.0 && count == ((items.len() - 1) / 8) as f64 {
+                let mut parsed = Vec::with_capacity(items.len() / 8);
+                let mut ok = true;
+                for chunk in items[1..].chunks_exact(8) {
+                    match parse_mapping_record(chunk, source) {
+                        Some(mapping) => parsed.push(mapping),
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok && !parsed.is_empty() {
+                    out.extend(parsed);
+                    return;
+                }
+            }
+        }
+    }
+    for item in items {
+        find_mapping_lists(item, source, out);
+    }
+}
+
+/// Parse any mapping lists contained in one V8 value.
+pub fn parse_name_mapping(source_file: &str, value: &V8Value) -> Vec<MetaObjectMapping> {
+    let mut out = Vec::new();
+    find_mapping_lists(value, source_file, &mut out);
+    out
+}
+
+fn extract_name_mappings(params: &[DbParamInfo]) -> Vec<MetaObjectMapping> {
+    let mut out = Vec::new();
+    for param in params {
+        if !param.filename.to_ascii_lowercase().ends_with(".si") {
+            continue;
+        }
+        if let ParamPayload::V8(value) = &param.payload {
+            find_mapping_lists(value, &param.filename, &mut out);
+        }
+    }
+    out
+}
+
+fn extract_db_names(params: &[DbParamInfo]) -> Result<Vec<DbNameEntry>, String> {
+    let Some(param) = params
+        .iter()
+        .find(|p| p.filename.eq_ignore_ascii_case("DBNames"))
+    else {
+        return Ok(Vec::new());
+    };
+    match &param.payload {
+        ParamPayload::V8(value) => parse_db_names(value),
+        ParamPayload::Text(_) => Err("DBNames payload is text, expected V8".to_string()),
+        ParamPayload::Binary { bytes } => {
+            Err(format!("DBNames payload was not decoded ({} bytes)", bytes))
+        }
+    }
+}
+
+/// Summary of a physical table stored in the 1CD file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbTableSummary {
+    pub name: String,
+    pub field_count: usize,
+    pub row_length: usize,
+    pub data_page: u32,
+    pub blob_page: u32,
+    pub index_page: u32,
+    pub total_rows: usize,
+    pub used_rows: usize,
+}
+
+/// An object/table from `DBSCHEMA` resolved to an existing physical table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmedObject {
+    pub schema_table: String,
+    pub physical_table: String,
+    pub table_kind: String,
+    pub table_id: u32,
+    pub owner: String,
+    pub fields: Vec<String>,
+    pub indexes: Vec<String>,
+    pub total_rows: usize,
+    pub used_rows: usize,
+}
+
+/// Result of inspecting a real `1Cv8.1CD` file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DatabaseInfo {
+    pub version: String,
+    pub page_size: u32,
+    pub total_pages: u32,
+    pub locale: String,
+    pub tables: Vec<DbTableSummary>,
+    pub schema: DbSchema,
+    pub params: Vec<DbParamInfo>,
+    pub objects: Vec<ConfirmedObject>,
+    /// `PARAMS/DBNames` (inflated raw DEFLATE) table-id name entries.
+    pub db_names: Vec<DbNameEntry>,
+    /// Human-readable object -> table/type mappings discovered in PARAMS `.si` files.
+    pub name_mappings: Vec<MetaObjectMapping>,
+}
+
+fn value_datetime(value: Cd1Value) -> Option<DateTime> {
+    match value {
+        Cd1Value::DateTime(d) => Some(d),
+        _ => None,
+    }
+}
+
+/// Read all non-empty rows of `PARAMS`, resolving blobs and parsing plain V8 text.
+pub fn load_params(file: &Cd1File) -> Result<Vec<DbParamInfo>, String> {
+    let table = match file.table("PARAMS") {
+        Some(t) => t,
+        None => return Ok(Vec::new()),
+    };
+    let rows = file
+        .table_rows(table)
+        .map_err(|e| format!("PARAMS rows: {}", e))?;
+    let mut out = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        if row.is_empty() {
+            continue;
+        }
+        let filename = match file
+            .value(table, row, "FILENAME")
+            .map_err(|e| format!("PARAMS row {} FILENAME: {}", i, e))?
+        {
+            Cd1Value::Text(s) => s,
+            other => {
+                return Err(format!(
+                    "PARAMS row {} FILENAME: expected text, got {:?}",
+                    i, other
+                ))
+            }
+        };
+        let creation = value_datetime(
+            file.value(table, row, "CREATION")
+                .map_err(|e| format!("PARAMS row {} CREATION: {}", i, e))?,
+        );
+        let modified = value_datetime(
+            file.value(table, row, "MODIFIED")
+                .map_err(|e| format!("PARAMS row {} MODIFIED: {}", i, e))?,
+        );
+        let attributes = file
+            .value(table, row, "ATTRIBUTES")
+            .ok()
+            .and_then(|v| v.as_number())
+            .unwrap_or(0.0) as i64;
+        let data_size = file
+            .value(table, row, "DATASIZE")
+            .ok()
+            .and_then(|v| v.as_number())
+            .unwrap_or(0.0) as u64;
+        let partno = file
+            .value(table, row, "PARTNO")
+            .ok()
+            .and_then(|v| v.as_number())
+            .unwrap_or(0.0) as i64;
+        let blob_value = file
+            .value(table, row, "BINARYDATA")
+            .map_err(|e| format!("PARAMS row {} BINARYDATA: {}", i, e))?;
+        let bytes = match file.resolve_blob(table, &blob_value) {
+            Some(Ok(b)) => b,
+            Some(Err(e)) => return Err(format!("PARAMS row {} BINARYDATA: {}", i, e)),
+            None => Vec::new(),
+        };
+        let payload = classify_param_payload(&bytes);
+        out.push(DbParamInfo {
+            filename,
+            creation,
+            modified,
+            attributes,
+            data_size,
+            partno,
+            payload,
+        });
+    }
+    Ok(out)
+}
+
+fn collect_objects(
+    table: &SchemaTable,
+    summaries: &[DbTableSummary],
+    out: &mut Vec<ConfirmedObject>,
+) {
+    let physical = table.physical_name();
+    if let Some(summary) = summaries
+        .iter()
+        .find(|s| s.name.eq_ignore_ascii_case(&physical))
+    {
+        out.push(ConfirmedObject {
+            schema_table: table.name.clone(),
+            physical_table: summary.name.clone(),
+            table_kind: table.kind.clone(),
+            table_id: table.id,
+            owner: table.owner.clone(),
+            fields: table.fields.iter().map(|f| f.name.clone()).collect(),
+            indexes: table.indexes.iter().map(|ix| ix.name.clone()).collect(),
+            total_rows: summary.total_rows,
+            used_rows: summary.used_rows,
+        });
+    }
+    for sub in &table.sub_tables {
+        collect_objects(sub, summaries, out);
+    }
+}
+
+/// Inspect the file: header, physical table stats, `DBSCHEMA` schema and
+/// `PARAMS` entries, resolving schema tables to physical tables.
+pub fn inspect_database(file: &Cd1File) -> Result<DatabaseInfo, String> {
+    let schema_text = load_dbschema(file)?;
+    let schema = parse_db_schema(&schema_text)?;
+
+    let mut tables = Vec::with_capacity(file.tables.len());
+    for t in &file.tables {
+        let rows = file
+            .table_rows(t)
+            .map_err(|e| format!("table {} rows: {}", t.name, e))?;
+        let total_rows = rows.len();
+        let used_rows = rows.iter().filter(|r| !r.is_empty()).count();
+        tables.push(DbTableSummary {
+            name: t.name.clone(),
+            field_count: t.fields.len(),
+            row_length: t.row_length,
+            data_page: t.data_page,
+            blob_page: t.blob_page,
+            index_page: t.index_page,
+            total_rows,
+            used_rows,
+        });
+    }
+
+    let mut objects = Vec::new();
+    for table in &schema.tables {
+        collect_objects(table, &tables, &mut objects);
+    }
+
+    let params = load_params(file)?;
+    let db_names = extract_db_names(&params)?;
+    let name_mappings = extract_name_mappings(&params);
+
+    Ok(DatabaseInfo {
+        version: file.version_string(),
+        page_size: file.page_size,
+        total_pages: file.total_pages,
+        locale: file.locale.clone(),
+        tables,
+        schema,
+        params,
+        objects,
+        db_names,
+        name_mappings,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// CONFIG metadata decoding (slice 2)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct ConfigFile {
+    filename: String,
+    value: V8Value,
+}
+
+#[derive(Debug, Clone)]
+struct NamedDesc {
+    guid: String,
+    name: String,
+    synonym: String,
+}
+
+fn load_config_files(file: &Cd1File) -> Result<Vec<ConfigFile>, String> {
+    let table = match file.table("CONFIG") {
+        Some(t) => t,
+        None => return Ok(Vec::new()),
+    };
+    let rows = file
+        .table_rows(table)
+        .map_err(|e| format!("CONFIG rows: {}", e))?;
+    let mut out = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        if row.is_empty() {
+            continue;
+        }
+        let filename = match file
+            .value(table, row, "FILENAME")
+            .map_err(|e| format!("CONFIG row {} FILENAME: {}", i, e))?
+        {
+            Cd1Value::Text(s) => s,
+            other => {
+                return Err(format!(
+                    "CONFIG row {} FILENAME: expected text, got {:?}",
+                    i, other
+                ))
+            }
+        };
+        let blob_value = file
+            .value(table, row, "BINARYDATA")
+            .map_err(|e| format!("CONFIG row {} BINARYDATA: {}", i, e))?;
+        let raw = match file.resolve_blob(table, &blob_value) {
+            Some(Ok(b)) => b,
+            Some(Err(e)) => return Err(format!("CONFIG row {} BINARYDATA: {}", i, e)),
+            None => Vec::new(),
+        };
+        if raw.is_empty() {
+            continue;
+        }
+        let decoded = match inflate_raw(&raw) {
+            Ok(inflated) => inflated,
+            Err(_) if raw.starts_with(UTF8_BOM) => raw,
+            Err(e) => {
+                return Err(format!(
+                    "CONFIG row {} ({}): raw DEFLATE: {}",
+                    i, filename, e
+                ))
+            }
+        };
+        let text = String::from_utf8(decoded).map_err(|e| {
+            format!(
+                "CONFIG row {} ({}): inflated payload is not UTF-8: {}",
+                i, filename, e
+            )
+        })?;
+        let value = parse_v8_json(&text)
+            .map_err(|e| format!("CONFIG row {} ({}): V8 parse: {}", i, filename, e))?;
+        out.push(ConfigFile { filename, value });
+    }
+    Ok(out)
+}
+
+fn parse_synonym(value: &V8Value) -> Option<String> {
+    let list = value.as_list()?;
+    if list.len() >= 3 {
+        let count = list[0].as_f64()?;
+        if count > 0.0 {
+            return list[2].as_str().map(str::to_string);
+        }
+    }
+    None
+}
+
+fn named_desc(value: &V8Value) -> Option<NamedDesc> {
+    let list = value.as_list()?;
+    if list.len() < 4 || list[0].as_f64() != Some(3.0) {
+        return None;
+    }
+    let id_list = list[1].as_list()?;
+    if id_list.len() < 3 || id_list[0].as_f64() != Some(1.0) || id_list[1].as_f64() != Some(0.0) {
+        return None;
+    }
+    let guid = value_token(&id_list[2])?.to_string();
+    let name = list[2].as_str()?.to_string();
+    let synonym = parse_synonym(&list[3]).unwrap_or_else(|| name.clone());
+    Some(NamedDesc {
+        guid,
+        name,
+        synonym,
+    })
+}
+
+/// `{0,{3,{1,0,<guid>},"Name",{1,"ru","Synonym"},...}}`
+fn name_container_desc(value: &V8Value) -> Option<NamedDesc> {
+    let list = value.as_list()?;
+    if list.len() >= 2 && list[0].as_f64() == Some(0.0) {
+        named_desc(&list[1])
+    } else {
+        None
+    }
+}
+
+fn form_metadata_desc(value: &V8Value) -> Option<NamedDesc> {
+    let top = value.as_list()?;
+    if top.len() < 2 || top[0].as_f64() != Some(1.0) {
+        return None;
+    }
+    let header = top[1].as_list()?;
+    if header.len() < 2 || header[0].as_f64() != Some(0.0) {
+        return None;
+    }
+    let inner = header[1].as_list()?;
+    if inner.len() < 2 || inner[0].as_f64() != Some(13.0) {
+        return None;
+    }
+    named_desc(&inner[1])
+}
+
+fn object_metadata_info(value: &V8Value) -> Option<(NamedDesc, Option<String>, Option<i64>)> {
+    let top = value.as_list()?;
+    if top.len() < 3 || top[0].as_f64() != Some(1.0) {
+        return None;
+    }
+    let header = top[1].as_list()?;
+    if header.len() < 10 {
+        return None;
+    }
+    let desc = header.iter().find_map(name_container_desc)?;
+    let type_guid = header.get(3).and_then(value_token).map(str::to_string);
+    let header_code = header[0].as_f64().map(|n| n as i64);
+    Some((desc, type_guid, header_code))
+}
+
+fn collect_named_descs(value: &V8Value, out: &mut Vec<NamedDesc>) {
+    if let Some(desc) = named_desc(value) {
+        out.push(desc);
+        return;
+    }
+    if let V8Value::List(items) = value {
+        for item in items {
+            collect_named_descs(item, out);
+        }
+    }
+}
+
+fn collect_form_refs(
+    value: &V8Value,
+    forms_by_guid: &HashMap<String, FormMeta>,
+    out: &mut Vec<FormMeta>,
+    seen: &mut Vec<String>,
+) {
+    match value {
+        V8Value::Atom(token) | V8Value::Str(token) => {
+            let key = token.to_ascii_lowercase();
+            if let Some(form) = forms_by_guid.get(&key) {
+                if !seen.contains(&key) {
+                    seen.push(key);
+                    out.push(form.clone());
+                }
+            }
+        }
+        V8Value::List(items) => {
+            for item in items {
+                collect_form_refs(item, forms_by_guid, out, seen);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn find_ts_desc(value: &V8Value) -> Option<NamedDesc> {
+    if let V8Value::List(items) = value {
+        if items.len() > 5 && items[0].as_f64() == Some(11.0) {
+            if let Some(desc) = name_container_desc(&items[5]) {
+                return Some(desc);
+            }
+        }
+        for item in items {
+            if let Some(desc) = find_ts_desc(item) {
+                return Some(desc);
+            }
+        }
+    }
+    None
+}
+
+fn num_u32(value: Option<&V8Value>) -> u32 {
+    value
+        .and_then(|v| v.as_f64())
+        .filter(|n| n.is_finite() && *n >= 0.0 && *n <= u32::MAX as f64)
+        .map(|n| n as u32)
+        .unwrap_or(0)
+}
+
+fn parse_type_spec(value: &V8Value, type_map: &HashMap<String, String>) -> TypeDef {
+    let Some(list) = value.as_list() else {
+        return TypeDef::Any;
+    };
+    let Some(code) = list.first().and_then(|v| v.as_str()) else {
+        return TypeDef::Any;
+    };
+    match code {
+        "N" => TypeDef::Number {
+            length: num_u32(list.get(1)),
+            precision: num_u32(list.get(2)),
+        },
+        "S" => TypeDef::String {
+            length: num_u32(list.get(1)),
+        },
+        "D" | "T" => TypeDef::Date,
+        "B" | "L" => TypeDef::Boolean,
+        "#" => {
+            let guid = list
+                .get(1)
+                .and_then(value_token)
+                .map(str::to_ascii_lowercase);
+            match guid.and_then(|g| type_map.get(&g)) {
+                Some(object) => TypeDef::Ref {
+                    object: object.clone(),
+                },
+                None => TypeDef::Any,
+            }
+        }
+        _ => TypeDef::Any,
+    }
+}
+
+fn parse_pattern_type(value: &V8Value, type_map: &HashMap<String, String>) -> Option<TypeDef> {
+    let list = value.as_list()?;
+    if list.len() < 2 || list[0].as_str() != Some("Pattern") {
+        return None;
+    }
+    Some(parse_type_spec(&list[1], type_map))
+}
+
+fn parse_attr_descriptor(
+    value: &V8Value,
+    type_map: &HashMap<String, String>,
+) -> Option<Attribute> {
+    let list = value.as_list()?;
+    if list.len() < 3 || list[0].as_f64() != Some(2.0) {
+        return None;
+    }
+    let desc = named_desc(&list[1])?;
+    let ty = parse_pattern_type(&list[2], type_map)?;
+    Some(Attribute {
+        name: desc.name,
+        synonym: desc.synonym,
+        ty,
+        required: false,
+    })
+}
+
+fn collect_attr_descriptors(
+    value: &V8Value,
+    type_map: &HashMap<String, String>,
+    out: &mut Vec<Attribute>,
+) {
+    if let Some(attr) = parse_attr_descriptor(value, type_map) {
+        out.push(attr);
+        return;
+    }
+    if let V8Value::List(items) = value {
+        for item in items {
+            collect_attr_descriptors(item, type_map, out);
+        }
+    }
+}
+
+fn extract_object_contents(
+    value: &V8Value,
+    type_map: &HashMap<String, String>,
+    forms_by_guid: &HashMap<String, FormMeta>,
+) -> (Vec<Attribute>, Vec<TabularSection>, Vec<FormMeta>) {
+    let mut attributes = Vec::new();
+    let mut tabular_sections = Vec::new();
+    if let Some(top) = value.as_list() {
+        // Top-level metadata object layout: [1, header, collection_count, collection...].
+        if top.len() > 3 {
+            for collection in &top[3..] {
+                let Some(coll) = collection.as_list() else {
+                    continue;
+                };
+                if coll.len() < 2 {
+                    continue;
+                }
+                let mut has_ts = false;
+                for item in &coll[2..] {
+                    if let Some(desc) = find_ts_desc(item) {
+                        has_ts = true;
+                        let mut ts_attrs = Vec::new();
+                        collect_attr_descriptors(item, type_map, &mut ts_attrs);
+                        tabular_sections.push(TabularSection {
+                            name: desc.name,
+                            synonym: desc.synonym,
+                            attributes: ts_attrs,
+                        });
+                    }
+                }
+                if !has_ts {
+                    for item in &coll[2..] {
+                        if item.as_list().is_none() {
+                            continue;
+                        }
+                        collect_attr_descriptors(item, type_map, &mut attributes);
+                    }
+                }
+            }
+        }
+    }
+    let mut forms = Vec::new();
+    let mut seen = Vec::new();
+    collect_form_refs(value, forms_by_guid, &mut forms, &mut seen);
+    (attributes, tabular_sections, forms)
+}
+
+fn infer_form_kind(name: &str) -> FormKind {
+    let lower = name.to_lowercase();
+    if lower.contains("списк") || lower.contains("list") {
+        FormKind::List
+    } else if lower.contains("выбор") || lower.contains("choice") {
+        FormKind::Choice
+    } else {
+        FormKind::Item
+    }
+}
+
+fn kind_from_header_code(code: Option<i64>) -> Option<ObjectKind> {
+    // Modeled fallback for metadata files not present in the PARAMS .si mapping:
+    // observed object header codes 57 (Catalog) and 40 (Document).
+    match code {
+        Some(57) => Some(ObjectKind::Catalog),
+        Some(40) => Some(ObjectKind::Document),
+        _ => None,
+    }
+}
+
+fn extract_version_from_files(files: &[ConfigFile]) -> Option<String> {
+    fn max_int(value: &V8Value) -> Option<i64> {
+        match value {
+            V8Value::Num(n)
+                if n.is_finite()
+                    && n.fract() == 0.0
+                    && *n >= i64::MIN as f64
+                    && *n <= i64::MAX as f64 =>
+            {
+                Some(*n as i64)
+            }
+            V8Value::List(items) => items
+                .iter()
+                .filter_map(max_int)
+                .max(),
+            _ => None,
+        }
+    }
+    let file = files
+        .iter()
+        .find(|f| f.filename.eq_ignore_ascii_case("version"))?;
+    max_int(&file.value)
+        .filter(|n| *n > 0)
+        .map(|n| n.to_string())
+}
+
+fn build_configuration_from_files(
+    files: &[ConfigFile],
+    mappings: &[MetaObjectMapping],
+    schema: Option<&DbSchema>,
+) -> Result<Configuration, String> {
+    let mut forms_by_guid: HashMap<String, FormMeta> = HashMap::new();
+    for cf in files {
+        if let Some(desc) = form_metadata_desc(&cf.value) {
+            // Modeled/inferred: FormMeta has no explicit kind in the decoded
+            // 1C form metadata header, so derive it from the form name.
+            let kind = infer_form_kind(&desc.name);
+            forms_by_guid.insert(
+                desc.guid.to_ascii_lowercase(),
+                FormMeta {
+                    name: desc.name,
+                    kind,
+                },
+            );
+        }
+    }
+
+    let mut config_name = "Конфигурация".to_string();
+    let mut config_synonym = None;
+    for cf in files {
+        let mut descs = Vec::new();
+        collect_named_descs(&cf.value, &mut descs);
+        for desc in descs {
+            if desc.name == "Конфигурация" {
+                config_name = desc.name;
+                config_synonym = Some(desc.synonym);
+            }
+        }
+    }
+    let config_synonym = config_synonym
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| config_name.clone());
+    // Modeled: version file is `{{216,0,{80327,0}}}`; use its largest integer.
+    let version = extract_version_from_files(files).unwrap_or_else(|| "1.0".to_string());
+
+    struct ObjectDraft {
+        desc: NamedDesc,
+        type_guid: Option<String>,
+        header_code: Option<i64>,
+        value: V8Value,
+    }
+    let mut drafts = Vec::new();
+    for cf in files {
+        if let Some((desc, type_guid, header_code)) = object_metadata_info(&cf.value) {
+            drafts.push(ObjectDraft {
+                desc,
+                type_guid,
+                header_code,
+                value: cf.value.clone(),
+            });
+        }
+    }
+
+    let mut type_map: HashMap<String, String> = HashMap::new();
+    for mapping in mappings {
+        if !mapping.type_guid.is_empty() {
+            type_map.insert(
+                mapping.type_guid.to_ascii_lowercase(),
+                mapping.name.clone(),
+            );
+        }
+    }
+    for draft in &drafts {
+        if let Some(type_guid) = &draft.type_guid {
+            type_map
+                .entry(type_guid.to_ascii_lowercase())
+                .or_insert_with(|| draft.desc.name.clone());
+        }
+    }
+
+    let mut objects_by_guid: HashMap<String, MetadataObject> = HashMap::new();
+    for draft in &drafts {
+        let mapping = mappings
+            .iter()
+            .find(|m| m.object_guid.eq_ignore_ascii_case(&draft.desc.guid));
+        let kind = mapping
+            .and_then(|m| m.object_kind())
+            .or_else(|| kind_from_header_code(draft.header_code));
+        let Some(kind) = kind else {
+            continue;
+        };
+        let (attributes, tabular_sections, forms) =
+            extract_object_contents(&draft.value, &type_map, &forms_by_guid);
+        let number_length = if kind == ObjectKind::Document {
+            mapping
+                .and_then(|m| schema.and_then(|s| s.table(&m.table_name)))
+                .and_then(|t| {
+                    t.fields
+                        .iter()
+                        .find(|f| f.name.eq_ignore_ascii_case("Number"))
+                })
+                .and_then(|f| f.types.first())
+                .map(|ty| ty.length)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let object = MetadataObject {
+            name: draft.desc.name.clone(),
+            synonym: draft.desc.synonym.clone(),
+            kind,
+            attributes,
+            tabular_sections,
+            forms,
+            module: String::new(),  // modeled: module text not decoded yet
+            posting: false,         // modeled: posting property not decoded yet
+            number_length,          // from DBSCHEMA Number field when available
+            number_auto: false,     // modeled: numbering mode not decoded yet
+        };
+        objects_by_guid.insert(draft.desc.guid.to_ascii_lowercase(), object);
+    }
+
+    let mut objects = Vec::new();
+    let mut used = Vec::new();
+    for mapping in mappings {
+        let key = mapping.object_guid.to_ascii_lowercase();
+        if let Some(obj) = objects_by_guid.get(&key) {
+            if !used.contains(&key) {
+                objects.push(obj.clone());
+                used.push(key);
+            }
+        }
+    }
+    for draft in &drafts {
+        let key = draft.desc.guid.to_ascii_lowercase();
+        if let Some(obj) = objects_by_guid.get(&key) {
+            if !used.contains(&key) {
+                objects.push(obj.clone());
+                used.push(key);
+            }
+        }
+    }
+
+    Ok(Configuration {
+        name: config_name,
+        synonym: config_synonym,
+        version,
+        objects,
+        subsystems: Vec::new(), // modeled: no subsystem metadata parsed yet
+    })
+}
+
+/// Load the real configuration from `CONFIG` metadata files, using raw DEFLATE
+/// inflation and the PARAMS `.si` object-name mapping discovered by content.
+pub fn load_configuration(file: &Cd1File) -> Result<Configuration, String> {
+    let files = load_config_files(file)?;
+    if files.is_empty() {
+        return Err("CONFIG table has no metadata files".to_string());
+    }
+    let params = load_params(file)?;
+    let mappings = extract_name_mappings(&params);
+    let schema = load_dbschema(file)
+        .ok()
+        .and_then(|text| parse_db_schema(&text).ok());
+    build_configuration_from_files(&files, &mappings, schema.as_ref())
+}
+
+// ---------------------------------------------------------------------------
+// Data-driven physical mapping (CONFIG GUIDs + DBNames + DBSCHEMA)
+// ---------------------------------------------------------------------------
+
+/// Named metadata element with its GUID from a CONFIG metadata file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigNamedGuid {
+    pub name: String,
+    pub guid: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigTabularGuid {
+    pub name: String,
+    pub guid: String,
+    pub attributes: Vec<ConfigNamedGuid>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigObjectGuid {
+    pub object_name: String,
+    pub object_guid: String,
+    pub attributes: Vec<ConfigNamedGuid>,
+    pub tabular_sections: Vec<ConfigTabularGuid>,
+}
+
+fn attr_descriptor_guid(value: &V8Value) -> Option<NamedDesc> {
+    let list = value.as_list()?;
+    if list.len() < 3 || list[0].as_f64() != Some(2.0) {
+        return None;
+    }
+    let desc = named_desc(&list[1])?;
+    let pattern = list[2].as_list()?;
+    if pattern.len() < 2 || pattern[0].as_str() != Some("Pattern") {
+        return None;
+    }
+    Some(desc)
+}
+
+fn collect_attr_guids(value: &V8Value, out: &mut Vec<ConfigNamedGuid>) {
+    if let Some(desc) = attr_descriptor_guid(value) {
+        out.push(ConfigNamedGuid {
+            name: desc.name,
+            guid: desc.guid,
+        });
+        return;
+    }
+    if let V8Value::List(items) = value {
+        for item in items {
+            collect_attr_guids(item, out);
+        }
+    }
+}
+
+/// Extract object/tabular-section/attribute GUIDs from CONFIG metadata files.
+/// These GUIDs match `DBNames` entries (`VT`/`LineNo`/`Fld`), which gives a
+/// confirmed metadata <-> physical column mapping.
+pub fn load_config_object_guids(file: &Cd1File) -> Result<Vec<ConfigObjectGuid>, String> {
+    let files = load_config_files(file)?;
+    let mut out = Vec::new();
+    for cf in &files {
+        let Some((desc, _type_guid, _code)) = object_metadata_info(&cf.value) else {
+            continue;
+        };
+        let mut attributes = Vec::new();
+        let mut tabular_sections = Vec::new();
+        if let Some(top) = cf.value.as_list() {
+            if top.len() > 3 {
+                for collection in &top[3..] {
+                    let Some(coll) = collection.as_list() else {
+                        continue;
+                    };
+                    if coll.len() < 2 {
+                        continue;
+                    }
+                    let has_ts = coll[2..].iter().any(|item| find_ts_desc(item).is_some());
+                    if has_ts {
+                        for item in &coll[2..] {
+                            if let Some(ts) = find_ts_desc(item) {
+                                let mut ts_attrs = Vec::new();
+                                collect_attr_guids(item, &mut ts_attrs);
+                                tabular_sections.push(ConfigTabularGuid {
+                                    name: ts.name,
+                                    guid: ts.guid,
+                                    attributes: ts_attrs,
+                                });
+                            }
+                        }
+                    } else {
+                        for item in &coll[2..] {
+                            if item.as_list().is_some() {
+                                collect_attr_guids(item, &mut attributes);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push(ConfigObjectGuid {
+            object_name: desc.name,
+            object_guid: desc.guid,
+            attributes,
+            tabular_sections,
+        });
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AttributeColumnMapping {
+    pub attribute_name: String,
+    pub attribute_guid: Option<String>,
+    /// Numeric id from `DBNames` (Fld59 -> 59), if known.
+    pub db_name_id: Option<u32>,
+    /// Field name from `DBSCHEMA` (`Fld59`, `LineNo58`, ...).
+    pub schema_field: String,
+    /// Actual column name in the physical `1CD` table (`_FLD59RREF`, `_LINE...`).
+    pub physical_column: String,
+    /// True when the mapping came from matching CONFIG attribute GUID to DBNames.
+    pub confirmed_by_guid: bool,
+    pub ty: TypeDef,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TabularSectionMapping {
+    pub name: String,
+    pub guid: Option<String>,
+    pub schema_table: String,
+    pub physical_table: String,
+    pub document_id_column: String,
+    pub line_no_schema_field: String,
+    pub line_no_column: String,
+    pub columns: Vec<AttributeColumnMapping>,
+    /// True when the document subtable (`VT<id>`) was selected via the TS GUID
+    /// in `DBNames`; false for positional fallback.
+    pub confirmed_by_guid: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatalogMapping {
+    pub object_name: String,
+    pub object_guid: String,
+    pub schema_table: String,
+    pub physical_table: String,
+    pub id_column: String,
+    pub code_column: String,
+    pub description_column: String,
+    pub marked_column: String,
+    /// Custom catalog attributes mapped to extra physical `Fld*` columns.
+    pub columns: Vec<AttributeColumnMapping>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DocumentMapping {
+    pub object_name: String,
+    pub object_guid: String,
+    pub schema_table: String,
+    pub physical_table: String,
+    pub id_column: String,
+    pub number_column: String,
+    pub date_column: String,
+    pub posted_column: String,
+    pub marked_column: String,
+    /// Custom document header attributes mapped to extra physical columns.
+    pub columns: Vec<AttributeColumnMapping>,
+    pub tabular_sections: Vec<TabularSectionMapping>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PhysicalMapping {
+    pub catalogs: Vec<CatalogMapping>,
+    pub documents: Vec<DocumentMapping>,
+}
+
+impl PhysicalMapping {
+    pub fn catalog(&self, name: &str) -> Option<&CatalogMapping> {
+        self.catalogs.iter().find(|m| m.object_name == name)
+    }
+
+    pub fn document(&self, name: &str) -> Option<&DocumentMapping> {
+        self.documents.iter().find(|m| m.object_name == name)
+    }
+}
+
+fn resolve_physical_column(
+    file_table: &Cd1Table,
+    schema_field: &SchemaField,
+) -> Option<String> {
+    let upper = schema_field.name.to_ascii_uppercase();
+    let mut candidates = Vec::new();
+    if upper == "ID" {
+        candidates.push("_IDRREF".to_string());
+        candidates.push("_ID".to_string());
+    }
+    if schema_field
+        .types
+        .iter()
+        .any(|t| t.code.eq_ignore_ascii_case("R"))
+    {
+        candidates.push(format!("_{}RREF", upper));
+    }
+    candidates.push(format!("_{}", upper));
+    for candidate in candidates {
+        if let Some(field) = file_table.field(&candidate) {
+            return Some(field.name.clone());
+        }
+    }
+    None
+}
+
+fn column_for_schema_field(
+    file_table: &Cd1Table,
+    schema_table: &SchemaTable,
+    logical: &str,
+) -> Result<(String, String), String> {
+    let schema_field = schema_table
+        .fields
+        .iter()
+        .find(|f| f.name.eq_ignore_ascii_case(logical))
+        .ok_or_else(|| {
+            format!(
+                "DBSCHEMA table {} has no field {}",
+                schema_table.name, logical
+            )
+        })?;
+    let column = resolve_physical_column(file_table, schema_field).ok_or_else(|| {
+        format!(
+            "physical table {} has no column for {}.{}",
+            file_table.name, schema_table.name, schema_field.name
+        )
+    })?;
+    Ok((schema_field.name.clone(), column))
+}
+
+fn map_custom_columns(
+    config_attrs: &[Attribute],
+    config_guids: &[ConfigNamedGuid],
+    schema_table: &SchemaTable,
+    file_table: &Cd1Table,
+    db_names: &[DbNameEntry],
+    exclude_fields: &[&str],
+) -> Result<Vec<AttributeColumnMapping>, String> {
+    let mut used: Vec<String> = exclude_fields.iter().map(|s| s.to_string()).collect();
+    let available: Vec<&SchemaField> = schema_table
+        .fields
+        .iter()
+        .filter(|f| {
+            !used.iter().any(|u| u.eq_ignore_ascii_case(&f.name))
+                && !f.name.to_ascii_lowercase().starts_with("lineno")
+        })
+        .collect();
+    let mut out = Vec::new();
+    for (i, attr) in config_attrs.iter().enumerate() {
+        let guid = config_guids
+            .iter()
+            .find(|g| g.name == attr.name)
+            .or_else(|| config_guids.get(i))
+            .map(|g| g.guid.clone());
+        let mut chosen: Option<(&SchemaField, Option<u32>, bool)> = None;
+        if let Some(guid) = &guid {
+            if let Some(entry) = db_names.iter().find(|e| {
+                e.name.eq_ignore_ascii_case("Fld") && e.guid.eq_ignore_ascii_case(guid)
+            }) {
+                let field_name = format!("Fld{}", entry.id);
+                if let Some(field) = schema_table.fields.iter().find(|f| {
+                    f.name.eq_ignore_ascii_case(&field_name)
+                        && !used.iter().any(|u| u.eq_ignore_ascii_case(&f.name))
+                }) {
+                    chosen = Some((field, Some(entry.id), true));
+                }
+            }
+        }
+        if chosen.is_none() {
+            if let Some(field) = available.get(i) {
+                let id = field
+                    .name
+                    .strip_prefix("Fld")
+                    .or_else(|| field.name.strip_prefix("FLD"))
+                    .and_then(|s| s.parse::<u32>().ok());
+                chosen = Some((*field, id, false));
+            }
+        }
+        let Some((schema_field, db_name_id, confirmed)) = chosen else {
+            // Modeled metadata (e.g. demo_configuration()) may declare attributes
+            // that have no physical column in DBSCHEMA; skip those conservatively.
+            continue;
+        };
+        let physical_column =
+            resolve_physical_column(file_table, schema_field).ok_or_else(|| {
+                format!(
+                    "physical table {} has no column for {}.{}",
+                    file_table.name, schema_table.name, schema_field.name
+                )
+            })?;
+        used.push(schema_field.name.clone());
+        out.push(AttributeColumnMapping {
+            attribute_name: attr.name.clone(),
+            attribute_guid: guid,
+            db_name_id,
+            schema_field: schema_field.name.clone(),
+            physical_column,
+            confirmed_by_guid: confirmed,
+            ty: attr.ty.clone(),
+        });
+    }
+    Ok(out)
+}
+
+fn require_column(
+    file_table: &Cd1Table,
+    schema_table: &SchemaTable,
+    logical: &str,
+) -> Result<String, String> {
+    Ok(column_for_schema_field(file_table, schema_table, logical)?.1)
+}
+
+fn schema_table<'a>(schema: &'a DbSchema, name: &str) -> Option<&'a SchemaTable> {
+    schema
+        .tables
+        .iter()
+        .find(|t| t.name.eq_ignore_ascii_case(name))
+}
+
+/// Derive the physical table/column mapping for all catalog and document
+/// metadata objects from CONFIG metadata + `PARAMS` name mappings/`DBNames` +
+/// `DBSCHEMA`. Tabular section and attribute columns are matched by GUIDs
+/// (CONFIG descriptor GUID <-> DBNames entry GUID); positions are only used
+/// as a documented fallback.
+pub fn derive_physical_mapping(
+    file: &Cd1File,
+    config: &Configuration,
+) -> Result<PhysicalMapping, String> {
+    let schema_text = load_dbschema(file)?;
+    let schema = parse_db_schema(&schema_text)?;
+    if schema.tables.is_empty() {
+        return Err("DBSCHEMA contains no tables".to_string());
+    }
+    let params = load_params(file)?;
+    let db_names = extract_db_names(&params)?;
+    let name_mappings = extract_name_mappings(&params);
+    let config_guids = load_config_object_guids(file)?;
+
+    let mut result = PhysicalMapping::default();
+    for object in &config.objects {
+        let prefix = match object.kind {
+            ObjectKind::Catalog => "Catalog",
+            ObjectKind::Document => "Document",
+            _ => continue,
+        };
+        let object_guid = config_guids
+            .iter()
+            .find(|g| g.object_name == object.name)
+            .map(|g| g.object_guid.clone());
+        let mapping = name_mappings
+            .iter()
+            .find(|m| {
+                m.kind == prefix
+                    && m.name == object.name
+                    && object_guid
+                        .as_deref()
+                        .map(|g| m.object_guid.eq_ignore_ascii_case(g))
+                        .unwrap_or(true)
+            })
+            .or_else(|| {
+                name_mappings
+                    .iter()
+                    .find(|m| m.kind == prefix && m.name == object.name)
+            })
+            .ok_or_else(|| {
+                format!(
+                    "no PARAMS .si name mapping found for {} object {}",
+                    prefix, object.name
+                )
+            })?;
+        let st = schema_table(&schema, &mapping.table_name).ok_or_else(|| {
+            format!(
+                "DBSCHEMA has no table {} for {} {}",
+                mapping.table_name, prefix, object.name
+            )
+        })?;
+        if st.id != mapping.table_id && st.id != 0 {
+            return Err(format!(
+                "table id mismatch for {} {}: .si mapping id {}, DBSCHEMA id {}",
+                prefix, object.name, mapping.table_id, st.id
+            ));
+        }
+        let physical_expected = st.physical_name();
+        let file_table = file.table(&physical_expected).ok_or_else(|| {
+            format!(
+                "physical table {} not found in 1CD for {} {}",
+                physical_expected, prefix, object.name
+            )
+        })?;
+        let guid_info = config_guids.iter().find(|g| g.object_name == object.name);
+
+        match object.kind {
+            ObjectKind::Catalog => {
+                let id_column = require_column(file_table, st, "ID")?;
+                let code_column = require_column(file_table, st, "Code")?;
+                let description_column = require_column(file_table, st, "Description")?;
+                let marked_column = require_column(file_table, st, "Marked")?;
+                let attr_guids = guid_info
+                    .map(|g| g.attributes.as_slice())
+                    .unwrap_or(&[]);
+                let columns = map_custom_columns(
+                    &object.attributes,
+                    attr_guids,
+                    st,
+                    file_table,
+                    &db_names,
+                    &["ID", "Version", "Marked", "PredefinedID", "Code", "Description"],
+                )?;
+                result.catalogs.push(CatalogMapping {
+                    object_name: object.name.clone(),
+                    object_guid: mapping.object_guid.clone(),
+                    schema_table: st.name.clone(),
+                    physical_table: file_table.name.clone(),
+                    id_column,
+                    code_column,
+                    description_column,
+                    marked_column,
+                    columns,
+                });
+            }
+            ObjectKind::Document => {
+                let id_column = require_column(file_table, st, "ID")?;
+                let number_column = require_column(file_table, st, "Number")?;
+                let date_column = require_column(file_table, st, "Date_Time")?;
+                let posted_column = require_column(file_table, st, "Posted")?;
+                let marked_column = require_column(file_table, st, "Marked")?;
+                let attr_guids = guid_info
+                    .map(|g| g.attributes.as_slice())
+                    .unwrap_or(&[]);
+                let columns = map_custom_columns(
+                    &object.attributes,
+                    attr_guids,
+                    st,
+                    file_table,
+                    &db_names,
+                    &["ID", "Version", "Marked", "Date_Time", "Number", "Posted"],
+                )?;
+
+                let mut tabular_sections = Vec::new();
+                let ts_guids = guid_info.map(|g| g.tabular_sections.as_slice()).unwrap_or(&[]);
+                for (ts_index, ts) in object.tabular_sections.iter().enumerate() {
+                    let ts_info = ts_guids
+                        .iter()
+                        .find(|g| g.name == ts.name)
+                        .or_else(|| ts_guids.get(ts_index));
+                    let ts_guid = ts_info.map(|g| g.guid.clone());
+                    let mut sub: Option<(&SchemaTable, bool)> = None;
+                    if let Some(guid) = &ts_guid {
+                        if let Some(vt) = db_names.iter().find(|e| {
+                            e.name.eq_ignore_ascii_case("VT")
+                                && e.guid.eq_ignore_ascii_case(guid)
+                        }) {
+                            let sub_name = format!("VT{}", vt.id);
+                            if let Some(found) = st
+                                .sub_tables
+                                .iter()
+                                .find(|s| s.name.eq_ignore_ascii_case(&sub_name))
+                            {
+                                sub = Some((found, true));
+                            }
+                        }
+                    }
+                    if sub.is_none() {
+                        if let Some(found) = st.sub_tables.get(ts_index) {
+                            sub = Some((found, false));
+                        }
+                    }
+                    let Some((sub_table, ts_confirmed)) = sub else {
+                        return Err(format!(
+                            "no DBSCHEMA subtable found for document {} tabular section {}",
+                            object.name, ts.name
+                        ));
+                    };
+                    let sub_physical = sub_table.physical_name();
+                    let sub_file_table = file.table(&sub_physical).ok_or_else(|| {
+                        format!(
+                            "physical table {} not found for document {} tabular section {}",
+                            sub_physical, object.name, ts.name
+                        )
+                    })?;
+                    let owner_name = if sub_table.owner.is_empty() {
+                        st.name.as_str()
+                    } else {
+                        sub_table.owner.as_str()
+                    };
+                    let owner_candidate = format!("_{}_IDRREF", owner_name.to_ascii_uppercase());
+                    let document_id_column = sub_file_table
+                        .field(&owner_candidate)
+                        .map(|f| f.name.clone())
+                        .ok_or_else(|| {
+                            format!(
+                                "physical table {} has no owner column {}",
+                                sub_file_table.name, owner_candidate
+                            )
+                        })?;
+                    let line_field_name = if let Some(guid) = &ts_guid {
+                        db_names
+                            .iter()
+                            .find(|e| {
+                                e.name.eq_ignore_ascii_case("LineNo")
+                                    && e.guid.eq_ignore_ascii_case(guid)
+                            })
+                            .map(|e| format!("LineNo{}", e.id))
+                            .filter(|name| {
+                                sub_table
+                                    .fields
+                                    .iter()
+                                    .any(|f| f.name.eq_ignore_ascii_case(name))
+                            })
+                    } else {
+                        None
+                    };
+                    let line_field = match line_field_name {
+                        Some(name) => name,
+                        None => sub_table
+                            .fields
+                            .iter()
+                            .find(|f| f.name.to_ascii_lowercase().starts_with("lineno"))
+                            .map(|f| f.name.clone())
+                            .ok_or_else(|| {
+                                format!(
+                                    "DBSCHEMA subtable {} has no LineNo field",
+                                    sub_table.name
+                                )
+                            })?,
+                    };
+                    let (line_no_schema_field, line_no_column) =
+                        column_for_schema_field(sub_file_table, sub_table, &line_field)?;
+                    let ts_attr_guids = ts_info.map(|g| g.attributes.as_slice()).unwrap_or(&[]);
+                    let ts_columns = map_custom_columns(
+                        &ts.attributes,
+                        ts_attr_guids,
+                        sub_table,
+                        sub_file_table,
+                        &db_names,
+                        &[line_field.as_str()],
+                    )?;
+                    tabular_sections.push(TabularSectionMapping {
+                        name: ts.name.clone(),
+                        guid: ts_guid,
+                        schema_table: sub_table.name.clone(),
+                        physical_table: sub_file_table.name.clone(),
+                        document_id_column,
+                        line_no_schema_field,
+                        line_no_column,
+                        columns: ts_columns,
+                        confirmed_by_guid: ts_confirmed,
+                    });
+                }
+
+                result.documents.push(DocumentMapping {
+                    object_name: object.name.clone(),
+                    object_guid: mapping.object_guid.clone(),
+                    schema_table: st.name.clone(),
+                    physical_table: file_table.name.clone(),
+                    id_column,
+                    number_column,
+                    date_column,
+                    posted_column,
+                    marked_column,
+                    columns,
+                    tabular_sections,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    if result.catalogs.is_empty() && result.documents.is_empty() {
+        return Err(
+            "no recognized Catalog/Document metadata mapping in this infobase".to_string(),
+        );
+    }
+    Ok(result)
+}
+
+/// Convenience entry point: load real configuration and data from a 1CD file.
+/// The implementation lives in `core::persist`; this re-export keeps the
+/// metadata layer entry point available too.
+pub fn load_database(file: &Cd1File) -> Result<(Configuration, crate::core::Db), String> {
+    crate::core::persist::load_database(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_SCHEMA: &str = "{0,\r\n{2,\r\n{\"Reference53\",\"N\",53,\"\",\r\n{2,\r\n{\"ID\",0,\r\n{1,\r\n{\"R\",0,0,\"Reference53\",2}\r\n},\"\",0},\r\n{\"Code\",0,\r\n{1,\r\n{\"S\",2147483657,0,\"\",0}\r\n},\"\",0}\r\n},\r\n{0},\r\n{1,\r\n{\"Code\",1,\r\n{1,\"Code\"},0,0,0,\r\n{0},0,0}\r\n},1,\"R\",\r\n{0},\r\n{0},\"\",0,0},\r\n{\"Document56\",\"N\",56,\"\",\r\n{1,\r\n{\"Fld59\",1,\r\n{1,\r\n{\"R\",0,0,\"Reference53\",3}\r\n},\"\",0}\r\n},\r\n{1,\r\n{\"VT57\",\"I\",0,\"Document56\",\r\n{1,\r\n{\"Qty\",0,\r\n{1,\r\n{\"N\",10,1,\"\",0}\r\n},\"\",0}\r\n},\r\n{0},\r\n{0},1,\"S\",\r\n{0},\r\n{0},\"\",0,0}\r\n},\r\n{1,\r\n{\"ByDocNum\",1,\r\n{2,\"Fld59\",\"ID\"},0,0,0,\r\n{0},0,0}\r\n},1,\"R\",\r\n{0},\r\n{0},\"\",0,0}\r\n}\r\n}";
+
+    #[test]
+    fn parses_v8_values_and_atoms() {
+        let text = "\u{feff}{0,\r\n{2,\"a,b\",-12.5,true,081b7b44-5efd-6a47-ad42-ac022400c550,}\r\n}";
+        let value = parse_v8_json(text).unwrap();
+        let top = value.as_list().unwrap();
+        assert_eq!(top.len(), 2);
+        assert_eq!(top[0], V8Value::Num(0.0));
+        let items = top[1].as_list().unwrap();
+        assert_eq!(items[0], V8Value::Num(2.0));
+        assert_eq!(items[1], V8Value::Str("a,b".to_string()));
+        assert_eq!(items[2], V8Value::Num(-12.5));
+        assert_eq!(items[3], V8Value::Bool(true));
+        assert_eq!(
+            items[4],
+            V8Value::Atom("081b7b44-5efd-6a47-ad42-ac022400c550".to_string())
+        );
+    }
+
+    #[test]
+    fn parses_doubled_quote_and_base64_atom() {
+        let value =
+            parse_v8_json("{\"say \"\"hi\"\"\",\r\n{#base64:QUJD\r\nREVG=}\r\n}").unwrap();
+        let items = value.as_list().unwrap();
+        assert_eq!(items[0], V8Value::Str("say \"hi\"".to_string()));
+        let inner = items[1].as_list().unwrap();
+        assert_eq!(inner[0], V8Value::Atom("#base64:QUJDREVG=".to_string()));
+    }
+
+    #[test]
+    fn rejects_malformed_v8_text() {
+        assert!(parse_v8_json("{1,2").is_err());
+        assert!(parse_v8_json("{\"abc}").is_err());
+        assert!(parse_v8_json("{1} extra").is_err());
+        assert!(parse_v8_json("").is_err());
+    }
+
+    #[test]
+    fn parses_synthetic_db_schema() {
+        let schema = parse_db_schema(SAMPLE_SCHEMA).unwrap();
+        assert_eq!(schema.version, 0);
+        assert_eq!(schema.tables.len(), 2);
+
+        let reference = &schema.tables[0];
+        assert_eq!(reference.name, "Reference53");
+        assert_eq!(reference.physical_name(), "_Reference53");
+        assert_eq!(reference.id, 53);
+        assert_eq!(reference.fields.len(), 2);
+        assert_eq!(reference.fields[1].name, "Code");
+        let ty = &reference.fields[1].types[0];
+        assert_eq!(ty.code, "S");
+        assert_eq!(ty.size_raw, 2147483657);
+        assert_eq!(ty.length, 9);
+        assert_eq!(reference.indexes[0].fields, vec!["Code".to_string()]);
+
+        let doc = &schema.tables[1];
+        assert_eq!(doc.fields[0].name, "Fld59");
+        assert!(doc.fields[0].nullable);
+        assert_eq!(doc.fields[0].types[0].ref_table, "Reference53");
+        assert_eq!(doc.fields[0].types[0].ref_kind, 3);
+        assert_eq!(doc.sub_tables.len(), 1);
+        let vt = &doc.sub_tables[0];
+        assert_eq!(vt.physical_name(), "_Document56_VT57");
+        assert_eq!(vt.fields[0].types[0].precision, 1);
+        assert_eq!(doc.indexes[0].fields, vec!["Fld59", "ID"]);
+    }
+
+    #[test]
+    fn classifies_plain_v8_text_and_binary_payloads() {
+        let mut plain = UTF8_BOM.to_vec();
+        plain.extend_from_slice(b"{1}");
+        match classify_param_payload(&plain) {
+            ParamPayload::V8(V8Value::List(v)) => assert_eq!(v, vec![V8Value::Num(1.0)]),
+            other => panic!("unexpected {:?}", other),
+        }
+
+        let mut ui = UTF8_BOM.to_vec();
+        ui.extend_from_slice(b"MaK0Evr1rDnMyt0LjPKq4");
+        match classify_param_payload(&ui) {
+            ParamPayload::Text(s) => assert_eq!(s, "MaK0Evr1rDnMyt0LjPKq4"),
+            other => panic!("unexpected {:?}", other),
+        }
+
+        // Truncated raw DEFLATE bytes are neither UTF-8 nor inflatable -> Binary.
+        match classify_param_payload(&[0x7b, 0xbf, 0x7b, 0x7f, 0xb5, 0x81]) {
+            ParamPayload::Binary { bytes } => assert_eq!(bytes, 6),
+            other => panic!("unexpected {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parses_synthetic_db_names() {
+        let text = "{63,{3,{00000000-0000-0000-0000-000000000000,\"STTSettings\",1},{fae10f3e-6e4f-448e-86ae-d499d7566553,\"Reference\",53},{6bad75fb-0878-4413-99e4-1bf5ccbac765,\"Document\",56}}}";
+        let entries = parse_db_names(&parse_v8_json(text).unwrap()).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[1].name, "Reference");
+        assert_eq!(entries[1].id, 53);
+        assert_eq!(entries[1].guid, "fae10f3e-6e4f-448e-86ae-d499d7566553");
+        assert_eq!(entries[2].name, "Document");
+        assert_eq!(entries[2].id, 56);
+    }
+
+    #[test]
+    fn parses_synthetic_name_mapping() {
+        let text = "{0,{2,\"Catalog.Номенклатура\",\"Справочник.Номенклатура\",fae10f3e-6e4f-448e-86ae-d499d7566553,1,0,\"Reference53\",53,f95681ce-698c-4d6d-8d9b-2b229d3b1375,\"Document.Заказы\",\"Документ.Заказы\",6bad75fb-0878-4413-99e4-1bf5ccbac765,1,0,\"Document56\",56,033099f3-8716-48cb-a70d-bc1cbffe963f}}";
+        let mappings = parse_name_mapping("test.si", &parse_v8_json(text).unwrap());
+        assert_eq!(mappings.len(), 2);
+        assert_eq!(mappings[0].kind, "Catalog");
+        assert_eq!(mappings[0].name, "Номенклатура");
+        assert_eq!(mappings[0].display_name, "Справочник.Номенклатура");
+        assert_eq!(mappings[0].table_name, "Reference53");
+        assert_eq!(mappings[0].table_id, 53);
+        assert_eq!(mappings[0].object_kind(), Some(ObjectKind::Catalog));
+        assert_eq!(mappings[1].kind, "Document");
+        assert_eq!(mappings[1].table_name, "Document56");
+        assert_eq!(mappings[1].object_kind(), Some(ObjectKind::Document));
+    }
+
+    fn sample_config_files() -> Vec<ConfigFile> {
+        let mapping_text = r#"{0,{2,"Catalog.ТоварыТест","Справочник.ТоварыТест",11111111-1111-1111-1111-111111111111,1,0,"Reference53",53,aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa,"Document.ДокументТест","Документ.ДокументТест",22222222-2222-2222-2222-222222222222,1,0,"Document56",56,bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb}}"#;
+        let catalog_text = r#"{1,
+            {57,6d01f5a2-074f-4c04-87c2-8289206c3bb6,aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa,aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa,
+             {0,{3,{1,0,11111111-1111-1111-1111-111111111111},"ТоварыТест",{1,"ru","Товары тест"},"",0,0,00000000-0000-0000-0000-000000000000,0}},
+             0,0,0,0,0},
+            5,
+            {3daea016-69b7-4ed4-9453-127911372fe6,0},
+            {4fe87c89-9ad4-43f6-9fdb-9dc83b3879c6,0},
+            {932159f9-95b2-4e76-a8dd-8849fe5c5ded,0},
+            {cf4abea7-37b2-11d4-940f-008048da11f9,0},
+            {fdf816d2-1ead-11d5-b975-0050bae0a95d,1,cccccccc-cccc-cccc-cccc-cccccccccccc}}"#;
+        let document_text = r##"{1,
+            {40,bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb,bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb,bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb,
+             {0,{3,{1,0,22222222-2222-2222-2222-222222222222},"ДокументТест",{1,"ru","Документ тест"},"",0,0,00000000-0000-0000-0000-000000000000,0}},
+             0,0,0,0,0},
+            5,
+            {21c53e09-8950-4b5e-a6a0-1054f1bbc274,1,
+             {
+               {2,
+                {11,a,b,c,d,
+                 {0,{3,{1,0,33333333-3333-3333-3333-333333333333},"Строки",{1,"ru","Строки"},"",0,0,00000000-0000-0000-0000-000000000000,0}},
+                 0,{0},{0}},
+                9},
+               1,
+               {888744e1-b616-11d4-9436-004095e12fc7,2,
+                {
+                 {2,
+                  {3,{1,0,44444444-4444-4444-4444-444444444444},"Ссылка",{1,"ru","Ссылка"},"",0,0,00000000-0000-0000-0000-000000000000,0},
+                  {"Pattern",{"#",aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa}}
+                 },0
+                },
+                {
+                 {2,
+                  {3,{1,0,55555555-5555-5555-5555-555555555555},"Сумма",{1,"ru","Сумма"},"",0,0,00000000-0000-0000-0000-000000000000,0},
+                  {"Pattern",{"N",10,1,0}}
+                 },0
+                }
+               }
+             }
+            },
+            {3daea016-69b7-4ed4-9453-127911372fe6,0},
+            {4fe87c89-9ad4-43f6-9fdb-9dc83b3879c6,0},
+            {fb880e93-47d7-4127-9357-a20e69c17545,1,cccccccc-cccc-cccc-cccc-cccccccccccc}}"##;
+        let form_text = r#"{1,{0,{13,{3,{1,0,cccccccc-cccc-cccc-cccc-cccccccccccc},"ФормаСписка",{1,"ru","Форма списка"},"",0,0,00000000-0000-0000-0000-000000000000,0},0,1,{0}}},0}"#;
+        let version_text = "{{216,0,{80327,0}}}";
+        vec![
+            ConfigFile {
+                filename: "catalog".into(),
+                value: parse_v8_json(catalog_text).unwrap(),
+            },
+            ConfigFile {
+                filename: "document".into(),
+                value: parse_v8_json(document_text).unwrap(),
+            },
+            ConfigFile {
+                filename: "form".into(),
+                value: parse_v8_json(form_text).unwrap(),
+            },
+            ConfigFile {
+                filename: "version".into(),
+                value: parse_v8_json(version_text).unwrap(),
+            },
+            ConfigFile {
+                filename: "mapping.si".into(),
+                value: parse_v8_json(mapping_text).unwrap(),
+            },
+        ]
+    }
+
+    #[test]
+    fn builds_synthetic_configuration_from_metadata_files() {
+        let files = sample_config_files();
+        let mappings = parse_name_mapping("mapping.si", &files[4].value);
+        let config = build_configuration_from_files(&files, &mappings, None).unwrap();
+        // Catalog name comes from the metadata file; kind from the .si mapping.
+        assert_eq!(config.name, "Конфигурация");
+        assert_eq!(config.version, "80327");
+        assert_eq!(config.objects.len(), 2);
+
+        let catalog = config.object("ТоварыТест").unwrap();
+        assert_eq!(catalog.kind, ObjectKind::Catalog);
+        assert_eq!(catalog.synonym, "Товары тест");
+        assert!(catalog.attributes.is_empty());
+        assert_eq!(catalog.forms.len(), 1);
+        assert_eq!(catalog.forms[0].name, "ФормаСписка");
+        assert_eq!(catalog.forms[0].kind, FormKind::List);
+
+        let document = config.object("ДокументТест").unwrap();
+        assert_eq!(document.kind, ObjectKind::Document);
+        assert_eq!(document.synonym, "Документ тест");
+        assert_eq!(document.tabular_sections.len(), 1);
+        let ts = &document.tabular_sections[0];
+        assert_eq!(ts.name, "Строки");
+        assert_eq!(ts.attributes.len(), 2);
+        assert_eq!(
+            ts.attribute("Ссылка").unwrap().ty,
+            TypeDef::Ref {
+                object: "ТоварыТест".into()
+            }
+        );
+        assert_eq!(
+            ts.attribute("Сумма").unwrap().ty,
+            TypeDef::Number {
+                length: 10,
+                precision: 1
+            }
+        );
+        assert_eq!(document.forms.len(), 1);
+        assert_eq!(document.forms[0].name, "ФормаСписка");
+    }
+
+    #[test]
+    fn inflates_real_infobase_payloads_when_available() {
+        let path = std::path::Path::new(r"C:\Users\victor\Documents\InfoBaseClone\1Cv8.1CD");
+        if !path.exists() {
+            return;
+        }
+        let file = Cd1File::open(path).unwrap();
+
+        let params_table = file.table("PARAMS").unwrap();
+        let mut compressed_params = 0usize;
+        for row in file
+            .table_rows(params_table)
+            .unwrap()
+            .iter()
+            .filter(|r| !r.is_empty())
+        {
+            let blob = file.value(params_table, row, "BINARYDATA").unwrap();
+            let bytes = file.resolve_blob(params_table, &blob).unwrap().unwrap();
+            if !bytes.starts_with(UTF8_BOM) {
+                inflate_raw(&bytes).unwrap_or_else(|e| {
+                    panic!("PARAMS blob did not inflate: {}", e);
+                });
+                compressed_params += 1;
+            }
+        }
+        assert_eq!(compressed_params, 17, "expected 17 compressed PARAMS blobs");
+
+        let config_table = file.table("CONFIG").unwrap();
+        let mut config_blobs = 0usize;
+        for row in file
+            .table_rows(config_table)
+            .unwrap()
+            .iter()
+            .filter(|r| !r.is_empty())
+        {
+            let blob = file.value(config_table, row, "BINARYDATA").unwrap();
+            let bytes = file.resolve_blob(config_table, &blob).unwrap().unwrap();
+            let inflated = inflate_raw(&bytes).unwrap_or_else(|e| {
+                panic!("CONFIG blob did not inflate: {}", e);
+            });
+            let text = String::from_utf8(inflated).unwrap();
+            parse_v8_json(&text).unwrap();
+            config_blobs += 1;
+        }
+        assert_eq!(config_blobs, 16, "expected 16 CONFIG blobs");
+
+        let info = inspect_database(&file).unwrap();
+        assert!(info
+            .db_names
+            .iter()
+            .any(|e| e.name == "Reference" && e.id == 53));
+        assert!(info.name_mappings.iter().any(|m| {
+            m.canonical_name == "Catalog.Номенклатура"
+                && m.table_name == "Reference53"
+                && m.table_id == 53
+        }));
+        assert!(info.name_mappings.iter().any(|m| {
+            m.canonical_name == "Document.Заказы"
+                && m.table_name == "Document56"
+                && m.table_id == 56
+        }));
+
+        let config = load_configuration(&file).unwrap();
+        let catalog = config.object("Номенклатура").unwrap();
+        assert_eq!(catalog.kind, ObjectKind::Catalog);
+        assert_eq!(catalog.forms.len(), 2);
+        let document = config.object("Заказы").unwrap();
+        assert_eq!(document.kind, ObjectKind::Document);
+        let ts = document.tabular_section("Товары").unwrap();
+        assert_eq!(ts.attributes.len(), 5);
+        assert_eq!(
+            ts.attribute("Номенклатура").unwrap().ty,
+            TypeDef::Ref {
+                object: "Номенклатура".into()
+            }
+        );
+        assert_eq!(
+            ts.attribute("Цена").unwrap().ty,
+            TypeDef::Number {
+                length: 10,
+                precision: 1
+            }
+        );
+    }
+
+    fn sample_schema_field(name: &str, code: &str) -> SchemaField {
+        SchemaField {
+            name: name.into(),
+            nullable: false,
+            types: vec![SchemaType {
+                code: code.into(),
+                size_raw: 0,
+                length: 0,
+                precision: 0,
+                ref_table: String::new(),
+                ref_kind: 0,
+            }],
+            default_value: String::new(),
+            extra: 0,
+        }
+    }
+
+    fn sample_physical_table(name: &str, fields: &[&str]) -> Cd1Table {
+        use crate::storage::cd1::{Cd1Field, FieldType};
+        Cd1Table {
+            name: name.into(),
+            fields: fields
+                .iter()
+                .enumerate()
+                .map(|(i, field)| Cd1Field {
+                    name: (*field).into(),
+                    ftype: FieldType::Binary,
+                    null_exists: false,
+                    length: 16,
+                    precision: 0,
+                    case_sensitive: true,
+                    data_offset: i * 16,
+                    data_length: 16,
+                })
+                .collect(),
+            data_page: 0,
+            blob_page: 0,
+            index_page: 0,
+            row_length: 0,
+        }
+    }
+
+    #[test]
+    fn resolves_synthetic_physical_columns_and_fld_mapping() {
+        let table = sample_physical_table(
+            "_Document56_VT57",
+            &["_DOCUMENT56_IDRREF", "_LINENO58", "_FLD59RREF", "_FLD60"],
+        );
+        assert_eq!(
+            resolve_physical_column(&table, &sample_schema_field("ID", "R")),
+            None
+        );
+        assert_eq!(
+            resolve_physical_column(&table, &sample_schema_field("Fld59", "R")),
+            Some("_FLD59RREF".to_string())
+        );
+        assert_eq!(
+            resolve_physical_column(&table, &sample_schema_field("Fld60", "N")),
+            Some("_FLD60".to_string())
+        );
+        let schema_tbl = SchemaTable {
+            name: "VT57".into(),
+            kind: "I".into(),
+            id: 0,
+            owner: "Document56".into(),
+            fields: vec![
+                sample_schema_field("LineNo58", "N"),
+                sample_schema_field("Fld59", "R"),
+                sample_schema_field("Fld60", "N"),
+            ],
+            sub_tables: vec![],
+            indexes: vec![],
+            category: "S".into(),
+            flags: 1,
+        };
+        let attrs = vec![
+            Attribute {
+                name: "Ссылка".into(),
+                synonym: "Ссылка".into(),
+                ty: TypeDef::Ref {
+                    object: "Номенклатура".into(),
+                },
+                required: false,
+            },
+            Attribute {
+                name: "Число".into(),
+                synonym: "Число".into(),
+                ty: TypeDef::Number {
+                    length: 10,
+                    precision: 1,
+                },
+                required: false,
+            },
+        ];
+        let guids = vec![
+            ConfigNamedGuid {
+                name: "Ссылка".into(),
+                guid: "guid-59".into(),
+            },
+            ConfigNamedGuid {
+                name: "Число".into(),
+                guid: "guid-60".into(),
+            },
+        ];
+        let db_names = vec![
+            DbNameEntry {
+                guid: "guid-59".into(),
+                name: "Fld".into(),
+                id: 59,
+            },
+            DbNameEntry {
+                guid: "guid-60".into(),
+                name: "Fld".into(),
+                id: 60,
+            },
+        ];
+        let columns = map_custom_columns(
+            &attrs,
+            &guids,
+            &schema_tbl,
+            &table,
+            &db_names,
+            &["LineNo58"],
+        )
+        .unwrap();
+        assert_eq!(columns.len(), 2);
+        assert_eq!(columns[0].schema_field, "Fld59");
+        assert_eq!(columns[0].physical_column, "_FLD59RREF");
+        assert_eq!(columns[0].db_name_id, Some(59));
+        assert!(columns[0].confirmed_by_guid);
+        assert_eq!(columns[1].schema_field, "Fld60");
+        assert_eq!(columns[1].physical_column, "_FLD60");
+        assert!(columns[1].confirmed_by_guid);
+
+        // Without GUID/DBNames matches, the documented positional fallback still
+        // aligns attributes with Fld fields in schema order.
+        let fallback = map_custom_columns(
+            &attrs,
+            &[],
+            &schema_tbl,
+            &table,
+            &[],
+            &["LineNo58"],
+        )
+        .unwrap();
+        assert_eq!(fallback[0].schema_field, "Fld59");
+        assert_eq!(fallback[1].schema_field, "Fld60");
+        assert!(!fallback[0].confirmed_by_guid);
+        assert!(!fallback[1].confirmed_by_guid);
+    }
+
+    #[test]
+    fn derives_real_physical_mapping_when_available() {
+        let path = std::path::Path::new(r"C:\Users\victor\Documents\InfoBaseClone\1Cv8.1CD");
+        if !path.exists() {
+            return;
+        }
+        let file = Cd1File::open(path).unwrap();
+        let config = load_configuration(&file).unwrap();
+        let mapping = derive_physical_mapping(&file, &config).unwrap();
+
+        let catalog = mapping.catalog("Номенклатура").unwrap();
+        assert_eq!(catalog.schema_table, "Reference53");
+        assert_eq!(catalog.physical_table, "_Reference53");
+        assert_eq!(catalog.id_column, "_IDRREF");
+        assert_eq!(catalog.code_column, "_CODE");
+        assert_eq!(catalog.description_column, "_DESCRIPTION");
+        assert_eq!(catalog.marked_column, "_MARKED");
+        assert!(catalog.columns.is_empty());
+
+        let document = mapping.document("Заказы").unwrap();
+        assert_eq!(document.schema_table, "Document56");
+        assert_eq!(document.physical_table, "_Document56");
+        assert_eq!(document.id_column, "_IDRREF");
+        assert_eq!(document.number_column, "_NUMBER");
+        assert_eq!(document.date_column, "_DATE_TIME");
+        assert_eq!(document.posted_column, "_POSTED");
+        assert_eq!(document.marked_column, "_MARKED");
+        assert!(document.columns.is_empty());
+
+        assert_eq!(document.tabular_sections.len(), 1);
+        let ts = &document.tabular_sections[0];
+        assert_eq!(ts.name, "Товары");
+        assert_eq!(ts.schema_table, "VT57");
+        assert_eq!(ts.physical_table, "_Document56_VT57");
+        assert_eq!(ts.document_id_column, "_DOCUMENT56_IDRREF");
+        assert_eq!(ts.line_no_schema_field, "LineNo58");
+        assert_eq!(ts.line_no_column, "_LINENO58");
+        assert!(ts.confirmed_by_guid);
+        let expected = [
+            ("Номенклатура", "Fld59", "_FLD59RREF", 59),
+            ("Цена", "Fld60", "_FLD60", 60),
+            ("Количество", "Fld61", "_FLD61", 61),
+            ("Скидка", "Fld62", "_FLD62", 62),
+            ("Сумма", "Fld63", "_FLD63", 63),
+        ];
+        assert_eq!(ts.columns.len(), expected.len());
+        for (i, (name, schema_field, physical, id)) in expected.iter().enumerate() {
+            let col = &ts.columns[i];
+            assert_eq!(col.attribute_name, *name);
+            assert_eq!(col.schema_field, *schema_field);
+            assert_eq!(col.physical_column, *physical);
+            assert_eq!(col.db_name_id, Some(*id));
+            assert!(col.confirmed_by_guid);
+            assert!(col.attribute_guid.is_some());
+        }
+    }
+}

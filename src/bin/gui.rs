@@ -1,0 +1,3263 @@
+// GUI (Rust/egui) of the 1C clone: Enterprise shell + Заказы list/form.
+// Geometry/colours measured live from the original (see rea-1c/REPORT.md):
+// title h=30 #FBED9E; sections h=68; light band #FFFFD9 h=54; tabs 142/137;
+// docList Создать white w=77 border 178 at x=12, post icon x=98 w=30;
+// docItem buttons h=24 (Провести и закрыть yellow w=160), Номер/Дата separate
+// lines (pitch 33), table header h=28 no vertical dividers, row pitch 28,
+// column proportions 5.2/67.5/7.4/6.4/6.4/rest.
+use clone1c_rust::api::Session;
+use clone1c_rust::core::Value;
+use clone1c_rust::meta::ObjectKind;
+use clone1c_rust::ui::kit::*;
+use clone1c_rust::ui::skin::*;
+use clone1c_rust::{fmt_money, fmt_num};
+use eframe::egui;
+use std::path::Path;
+
+#[derive(Clone, Default)]
+struct GuiLine {
+    nom: String,
+    price: f64,
+    qty: f64,
+    discount: f64,
+    sum: f64,
+}
+
+#[derive(Clone, Default)]
+struct DocRowView {
+    date: String,
+    number: String,
+    posted: bool,
+}
+
+// Designer (Configurator) tree: (text, level, icon_kind, has_expander)
+// icon_kind: 0=yellow (Конфигурация), 1=blue (catalogs/docs), 2=gray (others)
+const DESIGNER_TREE: &[(&str, u8, u8, bool)] = &[
+    ("Конфигурация", 0, 0, false),
+    ("Общие", 0, 2, false),
+    ("Константы", 0, 2, false),
+    ("Справочники", 0, 1, true),
+    ("Номенклатура", 1, 1, true),
+    ("Реквизиты", 2, 2, false),
+    ("Табличные части", 2, 2, false),
+    ("Формы", 2, 2, false),
+    ("Команды", 2, 2, false),
+    ("Макеты", 2, 2, false),
+    ("Документы", 0, 1, true),
+    ("Нумераторы", 1, 2, false),
+    ("Последовательности", 1, 2, false),
+    ("Заказы", 1, 1, true),
+    ("Реквизиты", 2, 2, false),
+    ("Табличные части", 2, 2, false),
+    ("Товары", 3, 2, false),
+    ("Формы", 2, 2, false),
+    ("Команды", 2, 2, false),
+    ("Макеты", 2, 2, false),
+    ("Журналы документов", 0, 2, false),
+    ("Перечисления", 0, 2, false),
+    ("Отчеты", 0, 2, false),
+    ("Обработки", 0, 2, false),
+    ("Планы видов характеристик", 0, 2, false),
+    ("Планы счетов", 0, 2, false),
+    ("Планы видов расчета", 0, 2, false),
+    ("Регистры сведений", 0, 2, false),
+    ("Регистры накопления", 0, 2, false),
+    ("Регистры бухгалтерии", 0, 2, false),
+    ("Регистры расчета", 0, 2, false),
+    ("Бизнес-процессы", 0, 2, false),
+    ("Задачи", 0, 2, false),
+    ("Внешние источники данных", 0, 2, false),
+];
+
+// Configurator object-editor pages (measured live, agent-a VM fnd_16)
+const CATALOG_PAGES: &[&str] = &[
+    "Основные", "Подсистемы", "Функциональные опции", "Иерархия", "Владельцы",
+    "Данные", "Нумерация", "Формы", "Поле ввода", "Команды", "Макеты",
+    "Ввод на основании", "Права", "Обмен данными", "Прочее",
+];
+const DOC_PAGES: &[&str] = &[
+    "Основные", "Подсистемы", "Функциональные опции", "Данные", "Нумерация",
+    "Движения", "Последовательности", "Журналы", "Формы", "Поле ввода",
+    "Команды", "Макеты", "Ввод на основании", "Права", "Обмен данными", "Прочее",
+];
+// Основные single-line fields: (label, rel y offset from editor top)
+const EDITOR_FIELDS: &[(&str, f32)] = &[
+    ("Имя", 38.0),
+    ("Синоним", 60.0),
+    ("Комментарий", 82.0),
+    ("Представление объекта", 126.0),
+    ("Расширенное представление объекта", 168.0),
+    ("Представление списка", 210.0),
+    ("Расширенное представление списка", 252.0),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Icon {
+    None,
+    Plus,
+    Copy,
+    Edit,
+    Flag,
+    Delete,
+    Refresh,
+    Period,
+    Post,
+    Unpost,
+    Search,
+    SearchAdv,
+    Cancel,
+    Link,
+    Settings,
+    List,
+    Form,
+    Help,
+    MoveUp,
+    MoveDown,
+    SortUp,
+    SortDown,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MAct {
+    None,
+    Create,
+    Add,
+    PostClose,
+    Write,
+    Post,
+}
+
+#[derive(Clone, Copy)]
+struct MEntry {
+    label: &'static str,
+    hint: &'static str,
+    icon: Icon,
+    disabled: bool,
+    submenu: bool,
+    action: MAct,
+    sep: bool,
+}
+
+const fn mi(label: &'static str, hint: &'static str, icon: Icon, action: MAct) -> MEntry {
+    MEntry { label, hint, icon, disabled: false, submenu: false, action, sep: false }
+}
+const fn mid(label: &'static str, hint: &'static str, icon: Icon) -> MEntry {
+    MEntry { label, hint, icon, disabled: true, submenu: false, action: MAct::None, sep: false }
+}
+const fn msub(label: &'static str, icon: Icon) -> MEntry {
+    MEntry { label, hint: "", icon, disabled: false, submenu: true, action: MAct::None, sep: false }
+}
+const fn msep() -> MEntry {
+    MEntry { label: "", hint: "", icon: Icon::None, disabled: false, submenu: false, action: MAct::None, sep: true }
+}
+
+static DOCLIST_MENU: &[MEntry] = &[
+    mi("Создать", "Ins", Icon::Plus, MAct::Create),
+    mi("Скопировать", "F9", Icon::Copy, MAct::None),
+    mi("Изменить", "F2", Icon::Edit, MAct::None),
+    mi("Пометить на удаление / Снять пометку", "Del", Icon::Flag, MAct::None),
+    mi("Удалить", "Shift+Del", Icon::Delete, MAct::None),
+    mi("Обновить", "F5", Icon::Refresh, MAct::None),
+    msep(),
+    mi("Установить период…", "", Icon::Period, MAct::None),
+    msep(),
+    mi("Провести", "", Icon::Post, MAct::None),
+    mi("Отменить проведение", "", Icon::Unpost, MAct::None),
+    msep(),
+    mi("Найти: Дата - 15.12.2026", "Ctrl+Alt+F", Icon::None, MAct::None),
+    mi("Расширенный поиск", "Alt+F", Icon::SearchAdv, MAct::None),
+    mid("Отменить поиск", "Ctrl+Q", Icon::Cancel),
+    mi("Получить ссылку…", "", Icon::Link, MAct::None),
+    msep(),
+    mi("Настроить список…", "", Icon::Settings, MAct::None),
+    mi("Выбрать настройки…", "", Icon::Settings, MAct::None),
+    mi("Сохранить настройки…", "", Icon::Settings, MAct::None),
+    mi("Установить стандартные настройки", "", Icon::None, MAct::None),
+    msep(),
+    mi("Вывести список…", "", Icon::List, MAct::None),
+    msub("Управление поиском", Icon::Search),
+    mi("Изменить форму…", "", Icon::Form, MAct::None),
+    mi("Справка", "F1", Icon::Help, MAct::None),
+];
+
+static DOCITEM_MENU: &[MEntry] = &[
+    mi("Провести и закрыть", "", Icon::Post, MAct::PostClose),
+    mi("Записать", "Ctrl+S", Icon::Edit, MAct::Write),
+    mi("Перечитать", "", Icon::Refresh, MAct::None),
+    mi("Скопировать", "", Icon::Copy, MAct::None),
+    mi("Пометить на удаление / Снять пометку", "", Icon::Flag, MAct::None),
+    mi("Удалить", "", Icon::Delete, MAct::None),
+    msep(),
+    mi("Провести", "", Icon::Post, MAct::Post),
+    mi("Отменить проведение", "", Icon::Unpost, MAct::None),
+    msep(),
+    mi("Показать в списке", "", Icon::List, MAct::None),
+    mi("Изменить форму…", "", Icon::Form, MAct::None),
+    mi("Справка", "F1", Icon::Help, MAct::None),
+];
+
+static TABULAR_MENU: &[MEntry] = &[
+    mi("Добавить", "Ins", Icon::Plus, MAct::Add),
+    mi("Скопировать", "F9", Icon::Copy, MAct::None),
+    mid("Изменить", "F2", Icon::Edit),
+    mi("Удалить", "Del", Icon::Delete, MAct::None),
+    mid("Закончить редактирование", "Shift+F2", Icon::Edit),
+    mi("Найти: N - 1", "Ctrl+Alt+F", Icon::None, MAct::None),
+    mi("Расширенный поиск", "Alt+F", Icon::SearchAdv, MAct::None),
+    mid("Отменить поиск", "Ctrl+Q", Icon::Cancel),
+    msep(),
+    mi("Переместить вверх", "Ctrl+Shift+Up", Icon::MoveUp, MAct::None),
+    mi("Переместить вниз", "Ctrl+Shift+Down", Icon::MoveDown, MAct::None),
+    msep(),
+    mid("Сортировать по возрастанию", "", Icon::SortUp),
+    mid("Сортировать по убыванию", "", Icon::SortDown),
+    mi("Вывести список…", "", Icon::List, MAct::None),
+];
+
+fn menu_entries(kind: u8) -> &'static [MEntry] {
+    match kind {
+        0 => DOCLIST_MENU,
+        1 => DOCITEM_MENU,
+        _ => TABULAR_MENU,
+    }
+}
+
+fn menu_width(kind: u8) -> f32 {
+    match kind {
+        0 => 390.0,
+        1 => 340.0,
+        _ => 347.0,
+    }
+}
+
+fn menu_content_h(entries: &[MEntry]) -> f32 {
+    entries
+        .iter()
+        .map(|e| if e.sep { MENU_SEP_H } else { MENU_ROW_H })
+        .sum()
+}
+
+// Anchor of the "Еще" button that owns the menu (same geometry as the button
+// drawn in the command bars): right edge at window right - 20, h26.
+fn more_button_rect(kind: u8, base: egui::Pos2, w: f32) -> egui::Rect {
+    let top = base.y + CONTENT_Y;
+    let by = match kind {
+        0 => top + 52.0,
+        1 => top + 44.0,
+        _ => top + 148.0,
+    };
+    egui::Rect::from_min_size(egui::pos2(base.x + w - 80.0, by), egui::vec2(60.0, 26.0))
+}
+
+fn menu_rect(kind: u8, base: egui::Pos2, w: f32, h: f32, content_h: f32) -> egui::Rect {
+    let b = more_button_rect(kind, base, w);
+    let top = b.bottom() + 1.0;
+    // Right-aligned to the command bar's right edge (= window right, as live).
+    let right = base.x + w;
+    let width = menu_width(kind);
+    let bottom = if kind == 1 {
+        // docItem: height fits content (fully visible)
+        top + content_h + 4.0
+    } else {
+        // docList / tabular: fixed window height, content scrolls inside
+        (base.y + h).max(top + 4.0)
+    };
+    egui::Rect::from_min_max(egui::pos2(right - width, top), egui::pos2(right, bottom))
+}
+
+// ---- Calendar helpers for the Дата popup (no chrono dependency) -------------
+const MONTH_FULL: [&str; 12] = [
+    "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
+    "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь",
+];
+const MONTH_SHORT: [&str; 12] = [
+    "Янв", "Фев", "Мар", "Апр", "Май", "Июн",
+    "Июл", "Авг", "Сен", "Окт", "Ноя", "Дек",
+];
+
+fn days_in_month(y: i32, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 { 29 } else { 28 }
+        }
+        _ => 30,
+    }
+}
+
+// Days since 1970-01-01 (Howard Hinnant's civil-calendar arithmetic).
+fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y = y as i64 - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + d as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe as i64 - 719468
+}
+
+fn civil_from_days(z: i64) -> (i32, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    ((y + if m <= 2 { 1 } else { 0 }) as i32, m, d)
+}
+
+// Monday-first weekday index (0=Пн … 6=Вс).
+fn weekday_mon0(y: i32, m: u32, d: u32) -> u32 {
+    ((days_from_civil(y, m, d) + 3).rem_euclid(7)) as u32
+}
+
+fn today_ymd() -> (i32, u32, u32) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    civil_from_days((secs / 86400) as i64)
+}
+
+// Leading DD.MM.YYYY of a 1C date value like "15.12.2026 13:19:13".
+fn date_parts(s: &str) -> Option<(i32, u32, u32)> {
+    let head = s.split_whitespace().next()?;
+    let mut it = head.split('.');
+    let d: u32 = it.next()?.parse().ok()?;
+    let m: u32 = it.next()?.parse().ok()?;
+    let y: i32 = it.next()?.parse().ok()?;
+    if (1..=31).contains(&d) && (1..=12).contains(&m) {
+        Some((y, m, d))
+    } else {
+        None
+    }
+}
+
+fn fmt_date_1c(y: i32, m: u32, d: u32) -> String {
+    format!("{:02}.{:02}.{} 0:00:00", d, m, y)
+}
+
+// Popup rect: 361x249 at (x+76, content top+154).
+fn calendar_rect(base: egui::Pos2) -> egui::Rect {
+    egui::Rect::from_min_size(
+        egui::pos2(base.x + 76.0, base.y + CONTENT_Y + 154.0),
+        egui::vec2(361.0, 249.0),
+    )
+}
+
+// Year dropdown (measured live by VM agent-a): 109x238 border box, vertically
+// centered on the 31px year header cell, so it extends 103px above the popup.
+fn year_list_rect(cal: egui::Rect) -> egui::Rect {
+    egui::Rect::from_min_size(
+        egui::pos2(cal.left(), cal.top() + 15.5 - 119.0),
+        egui::vec2(109.0, 238.0),
+    )
+}
+
+// 16x16 placeholder icons drawn with painter primitives (no bitmaps available).
+fn menu_icon(p: &egui::Painter, r: egui::Rect, icon: Icon, col: egui::Color32) {
+    let st = egui::Stroke::new(1.4, col);
+    let c = r.center();
+    let l = r.left();
+    let t = r.top();
+    match icon {
+        Icon::None => {}
+        Icon::Plus => {
+            p.line_segment([egui::pos2(c.x - 5.0, c.y), egui::pos2(c.x + 5.0, c.y)], st);
+            p.line_segment([egui::pos2(c.x, c.y - 5.0), egui::pos2(c.x, c.y + 5.0)], st);
+        }
+        Icon::Copy => {
+            let a = egui::Rect::from_min_size(egui::pos2(l + 2.0, t + 2.0), egui::vec2(8.0, 9.0));
+            let b = egui::Rect::from_min_size(egui::pos2(l + 5.0, t + 5.0), egui::vec2(8.0, 9.0));
+            p.rect_stroke(a, 0.0, st, egui::StrokeKind::Inside);
+            p.rect_stroke(b, 0.0, st, egui::StrokeKind::Inside);
+        }
+        Icon::Edit => {
+            p.line_segment([egui::pos2(l + 3.0, r.bottom() - 3.0), egui::pos2(r.right() - 4.0, t + 4.0)], st);
+            p.line_segment([egui::pos2(l + 3.0, r.bottom() - 3.0), egui::pos2(l + 7.0, r.bottom() - 4.0)], st);
+            p.line_segment([egui::pos2(l + 3.0, r.bottom() - 3.0), egui::pos2(l + 4.0, r.bottom() - 7.0)], st);
+        }
+        Icon::Flag => {
+            p.line_segment([egui::pos2(l + 4.0, t + 2.0), egui::pos2(l + 4.0, r.bottom() - 2.0)], st);
+            p.line_segment([egui::pos2(l + 4.0, t + 3.0), egui::pos2(r.right() - 3.0, t + 5.0)], st);
+            p.line_segment([egui::pos2(r.right() - 3.0, t + 5.0), egui::pos2(l + 4.0, t + 8.0)], st);
+        }
+        Icon::Delete => {
+            p.line_segment([egui::pos2(l + 4.0, t + 4.0), egui::pos2(r.right() - 4.0, r.bottom() - 4.0)], st);
+            p.line_segment([egui::pos2(r.right() - 4.0, t + 4.0), egui::pos2(l + 4.0, r.bottom() - 4.0)], st);
+        }
+        Icon::Refresh => {
+            p.circle_stroke(c, 5.0, st);
+            p.line_segment([egui::pos2(c.x + 2.0, c.y - 6.0), egui::pos2(c.x + 6.0, c.y - 4.0)], st);
+            p.line_segment([egui::pos2(c.x + 6.0, c.y - 4.0), egui::pos2(c.x + 3.0, c.y - 1.5)], st);
+        }
+        Icon::Period => {
+            let cal = egui::Rect::from_min_size(egui::pos2(l + 3.0, t + 3.0), egui::vec2(10.0, 10.0));
+            p.rect_stroke(cal, 0.0, st, egui::StrokeKind::Inside);
+            p.line_segment([egui::pos2(cal.left(), cal.top() + 3.0), egui::pos2(cal.right(), cal.top() + 3.0)], st);
+            p.circle_filled(egui::pos2(cal.center().x, cal.center().y + 2.0), 1.6, col);
+        }
+        Icon::Post => {
+            p.line_segment([egui::pos2(l + 3.0, c.y), egui::pos2(c.x - 1.0, r.bottom() - 4.0)], st);
+            p.line_segment([egui::pos2(c.x - 1.0, r.bottom() - 4.0), egui::pos2(r.right() - 3.0, t + 4.0)], st);
+        }
+        Icon::Unpost => {
+            p.line_segment([egui::pos2(l + 3.0, c.y), egui::pos2(c.x - 1.0, r.bottom() - 4.0)], st);
+            p.line_segment([egui::pos2(c.x - 1.0, r.bottom() - 4.0), egui::pos2(r.right() - 3.0, t + 4.0)], st);
+            p.line_segment([egui::pos2(r.right() - 3.0, r.bottom() - 3.0), egui::pos2(l + 3.0, t + 3.0)], st);
+        }
+        Icon::Search | Icon::SearchAdv => {
+            let cc = egui::pos2(c.x - 2.0, c.y - 2.0);
+            p.circle_stroke(cc, 4.0, st);
+            p.line_segment([egui::pos2(cc.x + 3.0, cc.y + 3.0), egui::pos2(cc.x + 7.0, cc.y + 7.0)], st);
+            if icon == Icon::SearchAdv {
+                p.line_segment([egui::pos2(l + 2.0, r.bottom() - 3.0), egui::pos2(l + 7.0, r.bottom() - 3.0)], st);
+            }
+        }
+        Icon::Cancel => {
+            p.circle_stroke(c, 5.0, st);
+            p.line_segment([egui::pos2(c.x - 3.0, c.y - 3.0), egui::pos2(c.x + 3.0, c.y + 3.0)], st);
+        }
+        Icon::Link => {
+            p.circle_stroke(egui::pos2(c.x - 3.0, c.y - 3.0), 3.0, st);
+            p.circle_stroke(egui::pos2(c.x + 3.0, c.y + 3.0), 3.0, st);
+            p.line_segment([egui::pos2(c.x - 1.0, c.y - 1.0), egui::pos2(c.x + 1.0, c.y + 1.0)], st);
+        }
+        Icon::Settings => {
+            p.circle_stroke(c, 3.0, st);
+            for (dx, dy) in [(0.0, -1.0), (0.0, 1.0), (-1.0, 0.0), (1.0, 0.0)] {
+                p.line_segment(
+                    [egui::pos2(c.x + dx * 4.0, c.y + dy * 4.0), egui::pos2(c.x + dx * 6.5, c.y + dy * 6.5)],
+                    st,
+                );
+            }
+        }
+        Icon::List => {
+            for i in 0..3 {
+                let yy = t + 4.0 + i as f32 * 4.0;
+                p.rect_filled(egui::Rect::from_min_size(egui::pos2(l + 3.0, yy), egui::vec2(2.0, 2.0)), 0.0, col);
+                p.line_segment([egui::pos2(l + 7.0, yy + 1.0), egui::pos2(r.right() - 3.0, yy + 1.0)], st);
+            }
+        }
+        Icon::Form => {
+            let fr = egui::Rect::from_min_size(egui::pos2(l + 3.0, t + 2.0), egui::vec2(10.0, 12.0));
+            p.rect_stroke(fr, 0.0, st, egui::StrokeKind::Inside);
+            p.line_segment([egui::pos2(fr.left() + 2.0, fr.top() + 4.0), egui::pos2(fr.right() - 2.0, fr.top() + 4.0)], st);
+            p.line_segment([egui::pos2(fr.left() + 2.0, fr.top() + 7.0), egui::pos2(fr.right() - 4.0, fr.top() + 7.0)], st);
+        }
+        Icon::Help => {
+            p.circle_stroke(c, 6.0, st);
+            p.text(c, egui::Align2::CENTER_CENTER, "?", egui::FontId::proportional(10.0), col);
+        }
+        Icon::MoveUp | Icon::SortUp => {
+            p.line_segment([egui::pos2(c.x, r.bottom() - 3.0), egui::pos2(c.x, t + 3.0)], st);
+            p.line_segment([egui::pos2(c.x, t + 3.0), egui::pos2(c.x - 3.0, t + 6.0)], st);
+            p.line_segment([egui::pos2(c.x, t + 3.0), egui::pos2(c.x + 3.0, t + 6.0)], st);
+            if icon == Icon::SortUp {
+                p.line_segment([egui::pos2(l + 2.0, r.bottom() - 3.0), egui::pos2(l + 5.0, r.bottom() - 3.0)], st);
+            }
+        }
+        Icon::MoveDown | Icon::SortDown => {
+            p.line_segment([egui::pos2(c.x, t + 3.0), egui::pos2(c.x, r.bottom() - 3.0)], st);
+            p.line_segment([egui::pos2(c.x, r.bottom() - 3.0), egui::pos2(c.x - 3.0, r.bottom() - 6.0)], st);
+            p.line_segment([egui::pos2(c.x, r.bottom() - 3.0), egui::pos2(c.x + 3.0, r.bottom() - 6.0)], st);
+            if icon == Icon::SortDown {
+                p.line_segment([egui::pos2(l + 2.0, t + 3.0), egui::pos2(l + 5.0, t + 3.0)], st);
+            }
+        }
+    }
+}
+
+struct App {
+    session: Session,
+    doc_sel: usize,
+    line_sel: i32,
+    last_click: f64,
+    last_row: i32,
+    // cell editing (docItem)
+    focus_col: usize, // 1=Номенклатура 2=Цена 3=Количество 4=Скидка 5=Сумма
+    editing: bool,
+    edit_buf: String,
+    picker_open: bool,
+    picker_sel: usize,
+    nom_highlight: bool,
+    maximized: bool,
+    field_focus: u8, // 0=none 1=Номер 2=Дата 3=Наименование (catalog item form)
+    field_buf: String,
+    cat_sel: usize,
+    pickall_open: bool,
+    pickall_sel: usize,
+    del_confirm: bool,
+    doc_dirty: bool,
+    close_confirm: bool,
+    toast_lines: Option<(String, String, f64)>,
+    mode_designer: bool,
+    designer_sel: usize,
+    editor_open: bool,
+    editor_is_catalog: bool,
+    editor_page: usize,
+    // "Еще" dropdown menus: 0=docList command bar, 1=docItem command bar,
+    // 2=tabular-part toolbar. Only one can be open at a time (modal overlay).
+    menu: Option<u8>,
+    menu_scroll: f32,
+    menu_hover: Option<usize>,
+    // date-picker calendar popup (docItem Дата field)
+    calendar_open: bool,
+    cal_year: i32,
+    cal_month: u32,
+    cal_year_list: bool,
+    cal_month_focus: bool,
+    // search/filter fields: docList command bar and docItem tabular toolbar
+    doc_search: String,
+    doc_search_focus: bool,
+    doc_filter_menu: bool,
+    tab_search: String,
+    tab_search_focus: bool,
+}
+
+impl Default for App {
+    fn default() -> Self {
+        let (today_y, today_m, _) = today_ymd();
+        // Data source: optional CLONE1C_BASE=1CD path loads real base and does
+        // not seed; otherwise demo Session, seeded only when CLONE1C_SEED is set.
+        let base_path = std::env::var("CLONE1C_BASE")
+            .ok()
+            .filter(|p| !p.trim().is_empty());
+        let mut loaded_base = false;
+        let mut session = if let Some(p) = base_path {
+            match Session::open_base(Path::new(p.trim())) {
+                Ok(s) => {
+                    loaded_base = true;
+                    s
+                }
+                Err(e) => {
+                    eprintln!("warning: failed to load CLONE1C_BASE={}: {}; using demo", p, e);
+                    Session::new()
+                }
+            }
+        } else {
+            Session::new()
+        };
+        if !loaded_base && std::env::var("CLONE1C_SEED").is_ok() {
+            session.seed_gui_demo();
+        }
+        App {
+            session,
+            doc_sel: 1,
+            line_sel: 0,
+            last_click: 0.0,
+            last_row: -1,
+            focus_col: 1,
+            editing: false,
+            edit_buf: String::new(),
+            picker_open: false,
+            picker_sel: 0,
+            nom_highlight: false,
+            maximized: false,
+            field_focus: 0,
+            field_buf: String::new(),
+            cat_sel: 0,
+            pickall_open: false,
+            pickall_sel: 0,
+            del_confirm: false,
+            doc_dirty: false,
+            close_confirm: false,
+            toast_lines: None,
+            mode_designer: std::env::var("CLONE1C_MODE").ok().as_deref() == Some("designer"),
+            designer_sel: 0,
+            editor_open: false,
+            editor_is_catalog: true,
+            editor_page: 0,
+            menu: None,
+            menu_scroll: 0.0,
+            menu_hover: None,
+            calendar_open: false,
+            cal_year: today_y,
+            cal_month: today_m,
+            cal_year_list: false,
+            cal_month_focus: false,
+            doc_search: String::new(),
+            doc_search_focus: false,
+            doc_filter_menu: false,
+            tab_search: String::new(),
+            tab_search_focus: false,
+        }
+    }
+}
+
+fn register_arial(cc: &eframe::CreationContext<'_>) {
+    let path = r"C:\Windows\Fonts\arial.ttf";
+    if let Ok(bytes) = std::fs::read(path) {
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert(
+            "arial".to_owned(),
+            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .insert(0, "arial".to_owned());
+        cc.egui_ctx.set_fonts(fonts);
+    }
+}
+
+// Drawing primitives (`text`, `btn`, `searchbox`, `search_field`, `form_header`
+// and the measured skin constants) now live in `clone1c_rust::ui` and are
+// imported above.
+
+impl App {
+    fn item_line_count(&self) -> usize {
+        self.session
+            .item
+            .as_ref()
+            .map(|i| i.table_rows("Товары").len())
+            .unwrap_or(0)
+    }
+
+    fn item_line(&self, line_idx: usize) -> GuiLine {
+        let Some(item) = &self.session.item else {
+            return GuiLine::default();
+        };
+        let Some(row) = item.table_rows("Товары").get(line_idx) else {
+            return GuiLine::default();
+        };
+        let nom = match row.get("Номенклатура") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Ref(r)) => r.key.clone(),
+            Some(Value::Undefined) | Some(Value::Null) | None => String::new(),
+            Some(other) => other.to_1c_string(),
+        };
+        let num = |key: &str| {
+            row.get(key)
+                .and_then(|v| v.as_number())
+                .unwrap_or(0.0)
+        };
+        GuiLine {
+            nom,
+            price: num("Цена"),
+            qty: num("Количество"),
+            discount: num("Скидка"),
+            sum: num("Сумма"),
+        }
+    }
+
+    fn item_number(&self) -> String {
+        self.session.item_number()
+    }
+
+    fn item_date(&self) -> String {
+        self.session.item_date()
+    }
+
+    fn doc_rows(&self) -> Vec<DocRowView> {
+        self.session
+            .list
+            .as_ref()
+            .map(|list| {
+                list.rows
+                    .iter()
+                    .map(|r| DocRowView {
+                        date: r.date.clone(),
+                        number: r.key.clone(),
+                        posted: r.posted,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn catalog_rows(&self) -> Vec<(String, String)> {
+        if let Some(list) = &self.session.list {
+            if list.object_kind == ObjectKind::Catalog && list.object == "Номенклатура" {
+                return list
+                    .rows
+                    .iter()
+                    .map(|r| (r.description.clone(), r.key.clone()))
+                    .collect();
+            }
+        }
+        self.session
+            .db
+            .catalog_items("Номенклатура")
+            .iter()
+            .map(|i| (i.description.clone(), i.code.clone()))
+            .collect()
+    }
+
+    fn sync_dirty(&mut self) {
+        self.doc_dirty = self
+            .session
+            .item
+            .as_ref()
+            .map(|i| i.dirty)
+            .unwrap_or(false);
+    }
+
+    fn set_tab_cell(&mut self, idx: usize, field: &str, val: &str) {
+        let (col, value) = match field {
+            "nom" => ("Номенклатура", Value::String(val.to_string())),
+            "price" => ("Цена", Value::Number(clone1c_rust::parse_num(val))),
+            "qty" => ("Количество", Value::Number(clone1c_rust::parse_num(val))),
+            "discount" => ("Скидка", Value::Number(clone1c_rust::parse_num(val))),
+            _ => ("Сумма", Value::Number(clone1c_rust::parse_num(val))),
+        };
+        let _ = self.session.item_set_cell("Товары", idx, col, value);
+        self.sync_dirty();
+    }
+
+    fn create_doc_gui(&mut self) {
+        let _ = self.session.apply_op("enterprise.createDoc", "", "");
+        self.doc_dirty = false;
+        self.close_confirm = false;
+        self.editing = false;
+        self.picker_open = false;
+        self.field_focus = 0;
+        self.field_buf.clear();
+        self.focus_col = 1;
+        self.line_sel = 0;
+    }
+
+    fn open_doc_gui(&mut self, key: &str) -> bool {
+        if self.session.open_doc_by_key(key).is_ok() {
+            self.doc_dirty = false;
+            self.close_confirm = false;
+            self.editing = false;
+            self.picker_open = false;
+            self.focus_col = 1;
+            self.line_sel = 0;
+            self.field_focus = 0;
+            self.field_buf.clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn begin_catalog_gui(&mut self, code: Option<&str>) {
+        if self
+            .session
+            .begin_catalog_item("Номенклатура", code)
+            .is_ok()
+        {
+            self.field_focus = 3;
+            self.field_buf = code
+                .map(|c| {
+                    self.session
+                        .db
+                        .catalog_item("Номенклатура", c)
+                        .map(|i| i.description.clone())
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default();
+            self.editing = false;
+            self.picker_open = false;
+        }
+    }
+
+    fn cell_text(&self, line_idx: usize, col: usize) -> String {
+        if line_idx >= self.item_line_count() {
+            return String::new();
+        }
+        let l = self.item_line(line_idx);
+        match col {
+            1 => l.nom,
+            2 => if l.price == 0.0 { String::new() } else { clone1c_rust::num(l.price) },
+            3 => if l.qty == 0.0 { String::new() } else { clone1c_rust::num(l.qty) },
+            4 => if l.discount == 0.0 { String::new() } else { clone1c_rust::num(l.discount) },
+            _ => if l.sum == 0.0 { String::new() } else { clone1c_rust::num(l.sum) },
+        }
+    }
+
+    fn picker_matches(&self) -> Vec<String> {
+        let q = self.edit_buf.to_lowercase();
+        self.catalog_rows()
+            .into_iter()
+            .filter(|c| q.is_empty() || c.0.to_lowercase().contains(&q))
+            .map(|c| format!("{} ({})", c.0, c.1))
+            .collect()
+    }
+
+    // docList search: real row indices whose rendered Дата/Номер text contains
+    // the query (case-insensitive substring).
+    fn doc_search_matches(&self) -> Vec<usize> {
+        let q = self.doc_search.to_lowercase();
+        self.doc_rows()
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                q.is_empty()
+                    || r.date.to_lowercase().contains(&q)
+                    || r.number.to_lowercase().contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    // tabular search: real line indices where any cell text contains the query.
+    fn tab_search_matches(&self) -> Vec<usize> {
+        let q = self.tab_search.to_lowercase();
+        (0..self.item_line_count())
+            .filter(|&i| {
+                q.is_empty() || (1..=5).any(|c| self.cell_text(i, c).to_lowercase().contains(&q))
+            })
+            .collect()
+    }
+
+    // Keep line_sel pointing at a visible line after the tabular filter changes.
+    fn clamp_line_sel(&mut self) {
+        let vis = self.tab_search_matches();
+        if vis.is_empty() {
+            self.line_sel = -1;
+        } else if !vis.contains(&(self.line_sel.max(0) as usize)) {
+            self.line_sel = vis[0] as i32;
+        }
+    }
+
+    fn apply_pick(&mut self, name: &str) {
+        let plain = match name.rfind(" (") {
+            Some(at) if name.ends_with(')') => &name[..at],
+            _ => name,
+        };
+        let idx = self.line_sel.max(0) as usize;
+        if idx < self.item_line_count() {
+            let _ = self.session.item_set_cell(
+                "Товары",
+                idx,
+                "Номенклатура",
+                Value::String(plain.to_string()),
+            );
+            self.sync_dirty();
+        }
+        self.nom_highlight = false;
+        self.picker_open = false;
+    }
+
+    // Open the Дата calendar popup, initialised from the field value (or today).
+    fn open_calendar(&mut self) {
+        let src = if self.field_focus == 2 {
+            self.field_buf.clone()
+        } else {
+            self.item_date()
+        };
+        let (y, m, _) = date_parts(&src).unwrap_or_else(today_ymd);
+        self.cal_year = y;
+        self.cal_month = m;
+        self.cal_year_list = false;
+        self.cal_month_focus = false;
+        self.calendar_open = true;
+        self.picker_open = false;
+        self.editing = false;
+    }
+
+    // Advance focus after Tab/Enter (shared by commit_edit and focus-only Tab).
+    // Live (agent-b): Tab into a numeric cell lands in edit mode (white interior,
+    // value blue-selected); Tab wrapping to col1 of the next row is focus-only.
+    fn advance_focus(&mut self) {
+        self.picker_open = false;
+        self.nom_highlight = false;
+        if self.focus_col < 5 {
+            self.focus_col += 1;
+            if self.focus_col == 1 {
+                self.editing = false;
+            } else {
+                self.editing = true;
+            }
+            let idx = self.line_sel.max(0) as usize;
+            self.edit_buf = self.cell_text(idx, self.focus_col);
+        } else {
+            let cur = self.line_sel.max(0) as usize;
+            if cur + 1 < self.item_line_count() {
+                self.line_sel += 1;
+                self.focus_col = 1;
+                self.editing = false;
+                self.edit_buf = self.cell_text(self.line_sel as usize, 1);
+            } else {
+                // last cell of last row: stay put, focus-only
+                self.editing = false;
+                self.edit_buf = self.cell_text(cur, 5);
+            }
+        }
+    }
+
+    fn commit_edit(&mut self, advance: bool) {
+        let idx = self.line_sel.max(0) as usize;
+        if idx < self.item_line_count() {
+            // NO auto-recalc (live verified): Цена/Количество/Скидка commit writes
+            // only that field; Сумма is a plain editable field, never recomputed.
+            let before = self.cell_text(idx, self.focus_col);
+            let changed = if self.focus_col >= 2 {
+                clone1c_rust::parse_num(&self.edit_buf) != clone1c_rust::parse_num(&before)
+            } else {
+                self.edit_buf != before
+            };
+            if self.focus_col == 1 && self.picker_open {
+                let m = self.picker_matches();
+                if let Some(name) = m.get(self.picker_sel).cloned() {
+                    self.apply_pick(&name);
+                } else {
+                    let v = self.edit_buf.clone();
+                    self.set_tab_cell(idx, "nom", &v);
+                }
+            } else {
+                let field = match self.focus_col {
+                    1 => "nom", 2 => "price", 3 => "qty", 4 => "discount", _ => "sum",
+                };
+                let v = self.edit_buf.clone();
+                self.set_tab_cell(idx, field, &v);
+                if self.focus_col == 1 {
+                    self.nom_highlight = false;
+                }
+            }
+            if changed {
+                self.sync_dirty();
+            }
+        }
+        self.picker_open = false;
+        if advance {
+            self.advance_focus();
+        } else {
+            self.editing = false;
+            let idx2 = self.line_sel.max(0) as usize;
+            self.edit_buf = self.cell_text(idx2, self.focus_col);
+        }
+    }
+
+    fn handle_keys(&mut self, ctx: &egui::Context) {
+        if self.menu.is_some() {
+            // menu is modal: only Esc (close) is handled, all other keys ignored
+            let events = ctx.input(|i| i.events.clone());
+            for ev in events {
+                if let egui::Event::Key { key: egui::Key::Escape, pressed: true, .. } = ev {
+                    self.menu = None;
+                }
+            }
+            return;
+        }
+        if self.doc_filter_menu {
+            // filter dropdown is modal: only Esc (close) is handled
+            let events = ctx.input(|i| i.events.clone());
+            for ev in events {
+                if let egui::Event::Key { key: egui::Key::Escape, pressed: true, .. } = ev {
+                    self.doc_filter_menu = false;
+                }
+            }
+            return;
+        }
+        if self.close_confirm {
+            // Esc = Отмена (dialog only; live untested for this dialog — chosen behaviour)
+            let events = ctx.input(|i| i.events.clone());
+            for ev in events {
+                if let egui::Event::Key { key: egui::Key::Escape, pressed: true, .. } = ev {
+                    self.close_confirm = false;
+                }
+            }
+            return;
+        }
+        if self.del_confirm {
+            return; // live: Esc does not close delete-confirm; only Да/Нет clicks
+        }
+        if self.calendar_open {
+            // calendar popup swallows keys; Esc closes the year list first,
+            // otherwise the popup itself
+            let events = ctx.input(|i| i.events.clone());
+            for ev in events {
+                if let egui::Event::Key { key: egui::Key::Escape, pressed: true, .. } = ev {
+                    if self.cal_year_list {
+                        self.cal_year_list = false;
+                    } else {
+                        self.calendar_open = false;
+                    }
+                }
+            }
+            return;
+        }
+        let kind = self.session.kind().to_string();
+        if kind == "catalogList" {
+            let events = ctx.input(|i| i.events.clone());
+            for ev in events {
+                if let egui::Event::Key { key: egui::Key::Delete, pressed: true, .. } = ev {
+                    self.del_confirm = true;
+                }
+            }
+            return;
+        }
+        if kind == "docList" {
+            // interactive search field in the command bar (editable, live filter)
+            let events = ctx.input(|i| i.events.clone());
+            for ev in events {
+                match ev {
+                    egui::Event::Text(t) => {
+                        if self.doc_search_focus && !t.chars().any(|c| c.is_control()) {
+                            self.doc_search.push_str(&t);
+                        }
+                    }
+                    egui::Event::Paste(t) => {
+                        if self.doc_search_focus {
+                            self.doc_search.push_str(&t);
+                        }
+                    }
+                    egui::Event::Key { key, pressed: true, modifiers, .. } => match key {
+                        egui::Key::F if modifiers.command || modifiers.ctrl => {
+                            self.doc_search_focus = true;
+                        }
+                        egui::Key::Backspace if self.doc_search_focus => {
+                            self.doc_search.pop();
+                        }
+                        egui::Key::Escape if self.doc_search_focus => {
+                            self.doc_search.clear();
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            return;
+        }
+        if kind != "docItem" && kind != "catalogItem" {
+            return;
+        }
+        if kind == "docItem" && self.tab_search_focus {
+            // tabular-part search field: live filter of the table lines
+            let events = ctx.input(|i| i.events.clone());
+            for ev in events {
+                match ev {
+                    egui::Event::Text(t) => {
+                        if !t.chars().any(|c| c.is_control()) {
+                            self.tab_search.push_str(&t);
+                        }
+                    }
+                    egui::Event::Paste(t) => self.tab_search.push_str(&t),
+                    egui::Event::Key { key, pressed: true, .. } => match key {
+                        egui::Key::Backspace => {
+                            self.tab_search.pop();
+                        }
+                        egui::Key::Escape => {
+                            self.tab_search.clear();
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            self.clamp_line_sel();
+            return;
+        }
+        if self.field_focus != 0 {
+            let events = ctx.input(|i| i.events.clone());
+            for ev in events {
+                match ev {
+                    egui::Event::Text(t) => {
+                        if !t.chars().any(|c| c.is_control()) {
+                            self.field_buf.push_str(&t);
+                        }
+                    }
+                    egui::Event::Key { key, pressed: true, .. } => match key {
+                        egui::Key::Backspace => {
+                            self.field_buf.pop();
+                        }
+                        egui::Key::Enter => {
+                            if self.field_focus == 1 {
+                                let buf = self.field_buf.clone();
+                                let _ = self
+                                    .session
+                                    .item_set_field("Номер", Value::String(buf));
+                                self.sync_dirty();
+                            } else if self.field_focus == 2 {
+                                let buf = self.field_buf.clone();
+                                let _ = self
+                                    .session
+                                    .item_set_field("Дата", Value::String(buf));
+                                self.sync_dirty();
+                            } else if self.field_focus == 3 {
+                                let buf = self.field_buf.clone();
+                                let _ = self
+                                    .session
+                                    .item_set_field("Наименование", Value::String(buf));
+                            }
+                            self.field_focus = 0;
+                            self.field_buf.clear();
+                        }
+                        egui::Key::Escape => {
+                            self.field_focus = 0;
+                            self.field_buf.clear();
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            return;
+        }
+        if kind != "docItem" {
+            if !self.editing {
+                return;
+            }
+        }
+        // Live edit model: click = focus only. Edit starts on F2 / first typed
+        // char (replace) / Backspace (cell text minus last char) / double-click.
+        let events = ctx.input(|i| i.events.clone());
+        for ev in events {
+            match ev {
+                egui::Event::Text(t) => {
+                    if !t.chars().any(|c| c.is_control()) {
+                        if !self.editing {
+                            // starting to type in a focused cell: replace contents
+                            self.editing = true;
+                            self.edit_buf = t.clone();
+                        } else {
+                            self.edit_buf.push_str(&t);
+                        }
+                        self.nom_highlight = false;
+                        if self.focus_col == 1 {
+                            self.picker_open = true;
+                            self.picker_sel = 0;
+                        }
+                    }
+                }
+                egui::Event::Key { key, pressed: true, .. } => match key {
+                    egui::Key::F2 => {
+                        if !self.editing {
+                            self.editing = true;
+                            let idx = self.line_sel.max(0) as usize;
+                            self.edit_buf = self.cell_text(idx, self.focus_col);
+                            // picker stays closed until typing (live)
+                            self.picker_open = false;
+                        }
+                    }
+                    egui::Key::Backspace => {
+                        if !self.editing {
+                            self.editing = true;
+                            let idx = self.line_sel.max(0) as usize;
+                            self.edit_buf = self.cell_text(idx, self.focus_col);
+                        }
+                        self.edit_buf.pop();
+                        if self.focus_col == 1 {
+                            self.picker_open = !self.edit_buf.is_empty();
+                            self.picker_sel = 0;
+                        }
+                    }
+                    egui::Key::Enter | egui::Key::Tab => {
+                        if self.editing {
+                            self.commit_edit(true);
+                        } else {
+                            self.advance_focus();
+                        }
+                    }
+                    egui::Key::Escape => {
+                        self.editing = false;
+                        self.picker_open = false;
+                        let idx = self.line_sel.max(0) as usize;
+                        self.edit_buf = self.cell_text(idx, self.focus_col);
+                    }
+                    egui::Key::ArrowDown => {
+                        if self.picker_open {
+                            let n = self.picker_matches().len();
+                            if n > 0 && self.picker_sel + 1 < n {
+                                self.picker_sel += 1;
+                            }
+                        }
+                    }
+                    egui::Key::ArrowUp => {
+                        if self.picker_open && self.picker_sel > 0 {
+                            self.picker_sel -= 1;
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+
+    fn draw_designer(&mut self, p: &egui::Painter, rect: egui::Rect, ctx: &egui::Context, pointer: Option<egui::Pos2>, clicked: bool, now: f64) {
+        // Configurator shell, measured live in agent-a VM (1024x768 guest, absolute px)
+        let x = rect.left();
+        let y = rect.top();
+        let w = rect.width();
+        let bottom = rect.bottom();
+        let client_bottom = bottom - 17.0;
+        let title_fill = egui::Color32::from_rgb(243, 243, 243);
+        let cream = egui::Color32::from_rgb(245, 242, 221);
+        let client_fill = egui::Color32::from_rgb(215, 211, 189);
+        let gray_border = egui::Color32::from_rgb(0xA0, 0xA0, 0xA0);
+        let gray_dark = egui::Color32::from_rgb(0x80, 0x80, 0x80);
+
+        // title bar h23
+        p.rect_filled(egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, 23.0)), 0.0, title_fill);
+        let icon = egui::Rect::from_min_size(egui::pos2(x + 11.0, y + 5.0), egui::vec2(12.0, 12.0));
+        p.rect_filled(icon, 0.0, egui::Color32::from_rgb(0xCC, 0x00, 0x00));
+        p.text(icon.center(), egui::Align2::CENTER_CENTER, "1C", egui::FontId::proportional(6.0), egui::Color32::WHITE);
+        text(p, x + 25.0, y + 4.0, "Конфигуратор (учебная версия) - Конфигурация", 13.0, egui::Color32::BLACK);
+        let btn_min = egui::Rect::from_min_size(egui::pos2(x + w - 84.0, y), egui::vec2(28.0, 23.0));
+        let btn_max = egui::Rect::from_min_size(egui::pos2(x + w - 56.0, y), egui::vec2(28.0, 23.0));
+        let btn_close = egui::Rect::from_min_size(egui::pos2(x + w - 28.0, y), egui::vec2(28.0, 23.0));
+        for (r, g) in [(&btn_min, "−"), (&btn_max, "□"), (&btn_close, "✕")] {
+            p.text(r.center(), egui::Align2::CENTER_CENTER, g, egui::FontId::proportional(13.0), egui::Color32::BLACK);
+        }
+
+        // menu bar y23-45
+        p.rect_filled(egui::Rect::from_min_size(egui::pos2(x, y + 23.0), egui::vec2(w, 22.0)), 0.0, cream);
+        for (mx, label) in [
+            (16.0, "Файл"),
+            (58.0, "Правка"),
+            (107.0, "Конфигурация"),
+            (186.0, "Отладка"),
+            (237.0, "Администрирование"),
+            (350.0, "Сервис"),
+            (401.0, "Окна"),
+            (441.0, "Справка"),
+        ] {
+            text(p, x + mx, y + 27.0, label, 13.0, egui::Color32::BLACK);
+        }
+
+        // toolbar rows y46-97 (cream background)
+        p.rect_filled(egui::Rect::from_min_size(egui::pos2(x, y + 45.0), egui::vec2(w, 53.0)), 0.0, cream);
+        p.line_segment([egui::pos2(x, y + 45.0), egui::pos2(x + w, y + 45.0)], egui::Stroke::new(1.0, egui::Color32::from_rgb(0xD8, 0xD2, 0xB8)));
+        p.line_segment([egui::pos2(x, y + 73.0), egui::pos2(x + w, y + 73.0)], egui::Stroke::new(1.0, egui::Color32::from_rgb(0xD8, 0xD2, 0xB8)));
+        for i in 0..10 {
+            let r = egui::Rect::from_min_size(egui::pos2(x + 12.0 + (i as f32) * 22.0, y + 52.0), egui::vec2(16.0, 16.0));
+            p.rect_stroke(r, 0.0, egui::Stroke::new(1.0, BTN_BORDER_A0), egui::StrokeKind::Inside);
+        }
+        let combo = egui::Rect::from_min_size(egui::pos2(x + 305.0, y + 50.0), egui::vec2(150.0, 18.0));
+        p.rect_filled(combo, 0.0, egui::Color32::WHITE);
+        p.rect_stroke(combo, 0.0, egui::Stroke::new(1.0, gray_border), egui::StrokeKind::Inside);
+        for i in 0..6 {
+            let r = egui::Rect::from_min_size(egui::pos2(x + 12.0 + (i as f32) * 22.0, y + 79.0), egui::vec2(16.0, 16.0));
+            p.rect_stroke(r, 0.0, egui::Stroke::new(1.0, BTN_BORDER_A0), egui::StrokeKind::Inside);
+        }
+
+        // client area y98..bottom-17
+        let client_h = (client_bottom - (y + 98.0)).max(0.0);
+        p.rect_filled(egui::Rect::from_min_size(egui::pos2(x, y + 98.0), egui::vec2(w, client_h)), 0.0, client_fill);
+
+        // tree panel header y99-115
+        p.rect_filled(egui::Rect::from_min_size(egui::pos2(x, y + 99.0), egui::vec2(250.0, 17.0)), 0.0, egui::Color32::from_rgb(0xCC, 0xCC, 0xCC));
+        // bold approximated by double-strike
+        text(p, x + 8.0, y + 101.0, "Конфигурация", 13.0, egui::Color32::BLACK);
+        text(p, x + 8.6, y + 101.0, "Конфигурация", 13.0, egui::Color32::BLACK);
+        text(p, x + 224.0, y + 101.0, "×", 13.0, egui::Color32::BLACK);
+        // sub-row + search (on client-fill background)
+        text(p, x + 8.0, y + 122.0, "Действия ▾", 13.0, egui::Color32::BLACK);
+        let tree_search = egui::Rect::from_min_size(egui::pos2(x + 2.0, y + 141.0), egui::vec2(246.0, 17.0));
+        p.rect_filled(tree_search, 0.0, egui::Color32::WHITE);
+        p.rect_stroke(tree_search, 0.0, egui::Stroke::new(1.0, gray_border), egui::StrokeKind::Inside);
+        text(p, x + 10.0, y + 143.0, "Поиск (Ctrl+Alt+M)", 13.0, egui::Color32::GRAY);
+
+        // tree body white y159..client_bottom
+        let tree_top = y + 159.0;
+        let tree_h = (client_bottom - tree_top).max(0.0);
+        let tree_body = egui::Rect::from_min_size(egui::pos2(x, tree_top), egui::vec2(250.0, tree_h));
+        p.rect_filled(tree_body, 0.0, egui::Color32::WHITE);
+        let sel_fill = egui::Color32::from_rgb(111, 152, 207);
+        for (i, (name, level, kind, has_expander)) in DESIGNER_TREE.iter().enumerate() {
+            let row_top = tree_top + (i as f32) * 19.0;
+            if row_top >= client_bottom {
+                break;
+            }
+            let row_rect = egui::Rect::from_min_size(egui::pos2(x, row_top), egui::vec2(250.0, 19.0));
+            p.rect_filled(row_rect, 0.0, if i == self.designer_sel { sel_fill } else { egui::Color32::WHITE });
+            let text_x = x + match level {
+                0 => 48.0,
+                1 => 66.0,
+                2 => 91.0,
+                _ => 116.0,
+            };
+            if *has_expander {
+                let exp = egui::Rect::from_min_size(egui::pos2(text_x - 40.0, row_top + 4.0), egui::vec2(10.0, 10.0));
+                p.rect_stroke(exp, 0.0, egui::Stroke::new(1.0, gray_dark), egui::StrokeKind::Inside);
+                p.line_segment(
+                    [egui::pos2(exp.left() + 2.0, exp.center().y), egui::pos2(exp.right() - 2.0, exp.center().y)],
+                    egui::Stroke::new(1.0, gray_dark),
+                );
+            }
+            let icon_rect = egui::Rect::from_min_size(egui::pos2(text_x - 20.0, row_top + 1.0), egui::vec2(16.0, 16.0));
+            let (icon_fill, icon_border) = match kind {
+                0 => (egui::Color32::from_rgb(0xFF, 0xD7, 0x00), egui::Color32::from_rgb(0xB8, 0x96, 0x00)),
+                1 => (egui::Color32::from_rgb(0x5B, 0x8F, 0xD6), egui::Color32::from_rgb(0x2F, 0x5B, 0x94)),
+                _ => (egui::Color32::from_rgb(0xC8, 0xC8, 0xC8), gray_dark),
+            };
+            p.rect_filled(icon_rect, 0.0, icon_fill);
+            p.rect_stroke(icon_rect, 0.0, egui::Stroke::new(1.0, icon_border), egui::StrokeKind::Inside);
+            text(p, text_x, row_top + 3.0, name, 13.0, egui::Color32::BLACK);
+        }
+        p.rect_stroke(tree_body, 0.0, egui::Stroke::new(1.0, BTN_BORDER_A0), egui::StrokeKind::Inside);
+
+        // vertical scrollbar x233-249 in tree body
+        let track = egui::Rect::from_min_size(egui::pos2(x + 233.0, tree_top), egui::vec2(16.0, tree_h));
+        p.rect_filled(track, 0.0, egui::Color32::from_rgb(0xF0, 0xF0, 0xF0));
+        let thumb_h = tree_h / 3.0;
+        let thumb = egui::Rect::from_min_size(egui::pos2(x + 233.0, tree_top), egui::vec2(16.0, thumb_h));
+        p.rect_filled(thumb, 0.0, egui::Color32::from_rgb(0xB5, 0xB5, 0xB5));
+        p.rect_stroke(thumb, 0.0, egui::Stroke::new(1.0, gray_dark), egui::StrokeKind::Inside);
+
+        // splitter cream x250-253 full client height
+        p.rect_filled(egui::Rect::from_min_size(egui::pos2(x + 250.0, y + 98.0), egui::vec2(3.0, client_h)), 0.0, cream);
+
+        // status bar y=bottom-17 h17
+        p.rect_filled(egui::Rect::from_min_size(egui::pos2(x, client_bottom), egui::vec2(w, 17.0)), 0.0, cream);
+        p.line_segment([egui::pos2(x, client_bottom), egui::pos2(x + w, client_bottom)], egui::Stroke::new(1.0, gray_border));
+        for (off, label) in [(70.0, "CAP"), (35.0, "NUM")] {
+            let cell = egui::Rect::from_min_size(egui::pos2(x + w - off, client_bottom + 1.0), egui::vec2(30.0, 14.0));
+            p.rect_stroke(cell, 0.0, egui::Stroke::new(1.0, gray_border), egui::StrokeKind::Inside);
+            p.text(cell.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(9.0), egui::Color32::BLACK);
+        }
+
+        // object editor window (modal-ish, centered 500x505, clamped)
+        let ed_w = 500.0;
+        let ed_h = 505.0;
+        let edx = x + ((w - ed_w) / 2.0).max(0.0);
+        let edy = y + ((bottom - y - ed_h) / 2.0).max(0.0);
+        let ed_rect = egui::Rect::from_min_size(egui::pos2(edx, edy), egui::vec2(ed_w, ed_h));
+        // editor title-bar close (right-21) and bottom Закрыть button rects
+        let ed_close = egui::Rect::from_min_size(egui::pos2(edx + ed_w - 21.0, edy), egui::vec2(21.0, 21.0));
+        let ed_btn_close = egui::Rect::from_min_size(egui::pos2(edx + 335.0, edy + 480.0), egui::vec2(75.0, 23.0));
+        let ed_pages: &[&str] = if self.editor_is_catalog { CATALOG_PAGES } else { DOC_PAGES };
+        if self.editor_open {
+            let ed_fill = egui::Color32::from_rgb(252, 250, 235);
+            let ed_gray = egui::Color32::from_rgb(204, 204, 204);
+            let col_fill = egui::Color32::from_rgb(235, 230, 204);
+            let input_border = egui::Color32::from_rgb(0xD7, 0xD7, 0xD7);
+            p.rect_filled(ed_rect, 0.0, ed_fill);
+            // title bar h21
+            p.rect_filled(egui::Rect::from_min_size(egui::pos2(edx, edy), egui::vec2(ed_w, 21.0)), 0.0, ed_gray);
+            let ed_title = if self.editor_is_catalog { "Справочник Номенклатура" } else { "Документ Заказы" };
+            text(p, edx + 6.0, edy + 4.0, ed_title, 13.0, egui::Color32::BLACK);
+            for (off, glyph) in [(437.0, "−"), (458.0, "□"), (479.0, "✕")] {
+                let gr = egui::Rect::from_min_size(egui::pos2(edx + off, edy), egui::vec2(21.0, 21.0));
+                p.text(gr.center(), egui::Align2::CENTER_CENTER, glyph, egui::FontId::proportional(12.0), egui::Color32::BLACK);
+            }
+            // left page-list column
+            let col_x = edx + 12.0;
+            let col_top = edy + 21.0;
+            p.rect_filled(
+                egui::Rect::from_min_size(egui::pos2(col_x, col_top), egui::vec2(157.0, 480.0 - 21.0)),
+                0.0, col_fill,
+            );
+            for (i, page) in ed_pages.iter().enumerate() {
+                let row = egui::Rect::from_min_size(
+                    egui::pos2(col_x, col_top + (i as f32) * 22.0),
+                    egui::vec2(157.0, 22.0),
+                );
+                if i == self.editor_page {
+                    p.rect_filled(row, 0.0, ed_gray);
+                }
+                text(p, row.left() + 6.0, row.top() + 4.0, page, 13.0, egui::Color32::BLACK);
+            }
+            // Основные page fields (other pages blank)
+            if self.editor_page == 0 {
+                let obj_name = if self.editor_is_catalog { "Номенклатура" } else { "Заказы" };
+                let blue = egui::Color32::from_rgb(83, 106, 194);
+                for (i, (label, off)) in EDITOR_FIELDS.iter().enumerate() {
+                    text(p, edx + 191.0, edy + off + 3.0, label, 13.0, egui::Color32::BLACK);
+                    let input = egui::Rect::from_min_size(
+                        egui::pos2(edx + 278.0, edy + off),
+                        egui::vec2(203.0, 19.0),
+                    );
+                    p.rect_filled(input, 0.0, egui::Color32::WHITE);
+                    p.rect_stroke(input, 0.0, egui::Stroke::new(1.0, input_border), egui::StrokeKind::Inside);
+                    if i == 0 {
+                        // Имя highlighted like live: blue fill across value width (~chars*7.5), white text
+                        let bw = ((obj_name.chars().count() as f32) * 7.5).min(input.width() - 2.0);
+                        let hl = egui::Rect::from_min_size(
+                            egui::pos2(input.left() + 1.0, input.top() + 1.0),
+                            egui::vec2(bw, input.height() - 2.0),
+                        );
+                        p.rect_filled(hl, 0.0, blue);
+                        text(p, input.left() + 3.0, input.top() + 2.0, obj_name, 13.0, egui::Color32::WHITE);
+                    }
+                }
+                text(p, edx + 191.0, edy + 294.0 + 3.0, "Пояснение", 13.0, egui::Color32::BLACK);
+                let multi = egui::Rect::from_min_size(
+                    egui::pos2(edx + 278.0, edy + 310.0),
+                    egui::vec2(203.0, 70.0),
+                );
+                p.rect_filled(multi, 0.0, egui::Color32::WHITE);
+                p.rect_stroke(multi, 0.0, egui::Stroke::new(1.0, input_border), egui::StrokeKind::Inside);
+            }
+            // bottom buttons y+480 h23 w75
+            let by = edy + 480.0;
+            let mk = |off: f32| egui::Rect::from_min_size(egui::pos2(edx + off, by), egui::vec2(75.0, 23.0));
+            btn(p, mk(85.0), "Действия▾", egui::Color32::WHITE, BTN_BORDER, false);
+            // Назад disabled (gray text)
+            let back = mk(170.0);
+            p.rect_filled(back, 0.0, egui::Color32::WHITE);
+            p.rect_stroke(back, 0.0, egui::Stroke::new(1.0, BTN_BORDER), egui::StrokeKind::Inside);
+            p.text(back.center(), egui::Align2::CENTER_CENTER, "Назад", egui::FontId::proportional(13.0), egui::Color32::GRAY);
+            btn(p, mk(252.0), "Далее›", egui::Color32::WHITE, BTN_BORDER, false);
+            btn(p, ed_btn_close, "Закрыть", egui::Color32::WHITE, BTN_BORDER, false);
+            btn(p, mk(417.0), "Справка", egui::Color32::WHITE, BTN_BORDER, false);
+            p.rect_stroke(ed_rect, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(0x80, 0x80, 0x80)), egui::StrokeKind::Inside);
+        }
+
+        // interactions: window buttons / drag (title bar), row click select
+        if clicked {
+            if let Some(pos) = pointer {
+                if self.editor_open {
+                    // modal-ish: only editor interactions (close / page select)
+                    if ed_close.contains(pos) || ed_btn_close.contains(pos) {
+                        self.editor_open = false;
+                    } else if pos.x >= edx + 12.0 && pos.x < edx + 12.0 + 157.0
+                        && pos.y >= edy + 21.0 && pos.y < edy + 21.0 + (ed_pages.len() as f32) * 22.0
+                    {
+                        let pidx = ((pos.y - (edy + 21.0)) / 22.0).floor() as usize;
+                        if pidx < ed_pages.len() {
+                            self.editor_page = pidx;
+                        }
+                    }
+                } else if btn_close.contains(pos) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                } else if btn_max.contains(pos) {
+                    self.maximized = !self.maximized;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.maximized));
+                } else if btn_min.contains(pos) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                } else if pos.y >= y && pos.y < y + 23.0 && pos.x < x + w - 84.0 {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                } else if pos.x >= x && pos.x < x + 250.0 && pos.y >= tree_top && pos.y < client_bottom {
+                    let idx = ((pos.y - tree_top) / 19.0).floor() as i32;
+                    if idx >= 0 && (idx as usize) < DESIGNER_TREE.len() {
+                        let dbl = idx == self.last_row && (now - self.last_click) < 1.0;
+                        self.last_click = now;
+                        self.last_row = idx;
+                        self.designer_sel = idx as usize;
+                        if dbl {
+                            // indices in DESIGNER_TREE: 4=Номенклатура under Справочники, 13=Заказы under Документы
+                            match (idx, DESIGNER_TREE[idx as usize].0) {
+                                (4, "Номенклатура") => {
+                                    self.editor_is_catalog = true;
+                                    self.editor_page = 0;
+                                    self.editor_open = true;
+                                }
+                                (13, "Заказы") => {
+                                    self.editor_is_catalog = false;
+                                    self.editor_page = 0;
+                                    self.editor_open = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn draw_doc_list(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, pointer: Option<egui::Pos2>, clicked: bool, dbl_clicked: bool, now: f64) {
+        let x = base.x;
+        let top = base.y + CONTENT_Y;
+        form_header(p, x, top, w, "Заказы");
+        let cmd_y = top + 52.0;
+        let create = egui::Rect::from_min_size(egui::pos2(x + 12.0, cmd_y), egui::vec2(77.0, 26.0));
+        btn(p, create, "Создать", egui::Color32::WHITE, BTN_BORDER, false);
+        let post = egui::Rect::from_min_size(egui::pos2(x + 98.0, cmd_y), egui::vec2(30.0, 26.0));
+        btn(p, post, "", egui::Color32::WHITE, BTN_BORDER_A0, false);
+        p.line_segment(
+            [egui::pos2(post.left() + 8.0, post.top() + 14.0), egui::pos2(post.left() + 13.0, post.top() + 19.0)],
+            egui::Stroke::new(2.0, GREEN),
+        );
+        p.line_segment(
+            [egui::pos2(post.left() + 13.0, post.top() + 19.0), egui::pos2(post.left() + 22.0, post.top() + 8.0)],
+            egui::Stroke::new(2.0, GREEN),
+        );
+        // right-side command area (measured relative to right edge)
+        let search_rect = egui::Rect::from_min_size(egui::pos2(x + w - 400.0, cmd_y), egui::vec2(238.0, 26.0));
+        let search_clear = search_field(p, search_rect, &self.doc_search, "поиск (Ctrl+F)");
+        btn(p, egui::Rect::from_min_size(egui::pos2(x + w - 162.0, cmd_y), egui::vec2(21.0, 26.0)), "⌕", egui::Color32::WHITE, BTN_BORDER_A0, false);
+        let filter_btn = egui::Rect::from_min_size(egui::pos2(x + w - 131.0, cmd_y), egui::vec2(41.0, 26.0));
+        btn(p, filter_btn, "▽▾", egui::Color32::WHITE, BTN_BORDER_A0, false);
+        let more = egui::Rect::from_min_size(egui::pos2(x + w - 80.0, cmd_y), egui::vec2(60.0, 26.0));
+        btn(p, more, "Еще ▾", egui::Color32::WHITE, BTN_BORDER_A0, false);
+
+        // table
+        let date_w = 217.0;
+        let ty = cmd_y + 30.0;
+        let hdr = egui::Rect::from_min_size(egui::pos2(x, ty), egui::vec2(w, 28.0));
+        p.rect_filled(hdr, 0.0, HDR_FILL);
+        p.line_segment(
+            [egui::pos2(x, ty + 27.0), egui::pos2(x + w, ty + 27.0)],
+            egui::Stroke::new(1.0, BTN_BORDER_A0),
+        );
+        p.line_segment(
+            [egui::pos2(x + date_w, ty), egui::pos2(x + date_w, ty + 28.0)],
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(0xCC, 0xCC, 0xCC)),
+        );
+        text(p, x + 8.0, ty + 6.0, "Дата", 13.0, egui::Color32::BLACK);
+        text(p, x + date_w - 24.0, ty + 5.0, "↓", 13.0, egui::Color32::BLACK);
+        text(p, x + date_w + 10.0, ty + 6.0, "Номер", 13.0, egui::Color32::BLACK);
+
+        let visible = self.doc_search_matches();
+        let doc_rows = self.doc_rows();
+        for (vi, &ri) in visible.iter().enumerate() {
+            let ry = ty + 28.0 + 4.0 + (vi as f32) * 29.0;
+            if ri == self.doc_sel {
+                let date_cell = egui::Rect::from_min_size(egui::pos2(x + 1.0, ry - 2.0), egui::vec2(date_w - 1.0, 29.0));
+                p.rect_filled(date_cell, 0.0, SEL_DATE);
+                p.rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(x + date_w, ry - 2.0), egui::vec2(w - date_w - 1.0, 29.0)),
+                    0.0, SEL_FILL,
+                );
+                // focused Дата cell border #FACC1F (top/right/bottom edges)
+                let bc = egui::Color32::from_rgb(0xFA, 0xCC, 0x1F);
+                p.line_segment([date_cell.left_top(), date_cell.right_top()], egui::Stroke::new(1.0, bc));
+                p.line_segment([date_cell.right_top(), date_cell.right_bottom()], egui::Stroke::new(1.0, bc));
+                p.line_segment([date_cell.left_bottom(), date_cell.right_bottom()], egui::Stroke::new(1.0, bc));
+            } else {
+                let zebra = if vi % 2 == 0 {
+                    egui::Color32::WHITE
+                } else {
+                    egui::Color32::from_rgb(0xFA, 0xFA, 0xFA)
+                };
+                p.rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(x, ry - 2.0), egui::vec2(w, 29.0)),
+                    0.0, zebra,
+                );
+            }
+            let row = doc_rows.get(ri).cloned().unwrap_or_default();
+            // doc icon (drawn, measured geometry)
+            let icon = egui::Rect::from_min_size(egui::pos2(x + 10.0, ry + 1.0), egui::vec2(16.0, 14.0));
+            p.rect_filled(icon, 0.0, egui::Color32::WHITE);
+            p.rect_stroke(icon, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(0x9D, 0xA9, 0xB3)), egui::StrokeKind::Inside);
+            if row.posted {
+                p.line_segment(
+                    [egui::pos2(icon.right() - 1.0, icon.bottom() - 2.0), egui::pos2(icon.right() + 2.0, icon.bottom() + 1.0)],
+                    egui::Stroke::new(2.0, GREEN),
+                );
+                p.line_segment(
+                    [egui::pos2(icon.right() + 2.0, icon.bottom() + 1.0), egui::pos2(icon.right() + 7.0, icon.bottom() - 5.0)],
+                    egui::Stroke::new(2.0, GREEN),
+                );
+            }
+            text(p, x + 36.0, ry, &row.date, 13.0, egui::Color32::BLACK);
+            text(p, x + date_w + 10.0, ry, &row.number, 13.0, egui::Color32::BLACK);
+            // separator
+            p.line_segment(
+                [egui::pos2(x + 1.0, ry + 28.0), egui::pos2(x + w - 1.0, ry + 28.0)],
+                egui::Stroke::new(1.0, egui::Color32::from_rgb(0xE6, 0xE6, 0xE6)),
+            );
+        }
+
+        if clicked {
+            if let Some(pos) = pointer {
+                if search_rect.contains(pos) {
+                    self.doc_search_focus = true;
+                    return;
+                }
+                if let Some(cr) = search_clear {
+                    if cr.contains(pos) {
+                        self.doc_search.clear();
+                        self.doc_search_focus = true;
+                        return;
+                    }
+                }
+                self.doc_search_focus = false;
+                if filter_btn.contains(pos) {
+                    self.doc_filter_menu = true;
+                    self.menu = None;
+                    return;
+                }
+                if more.contains(pos) {
+                    self.menu = Some(0);
+                    self.menu_scroll = 0.0;
+                    self.menu_hover = None;
+                    return;
+                }
+                if create.contains(pos) {
+                    self.create_doc_gui();
+                    return;
+                }
+                if post.contains(pos) {
+                    let _ = self.session.apply_op("enterprise.docPostList", "", "");
+                    let n = self.doc_rows().len();
+                    if n > 0 && self.doc_sel >= n {
+                        self.doc_sel = n - 1;
+                    }
+                    return;
+                }
+                let vidx = ((pos.y - (ty + 28.0 + 4.0)) / 29.0).floor() as i32;
+                if vidx >= 0 && (vidx as usize) < visible.len() {
+                    let idx = visible[vidx as usize] as i32;
+                    let dbl = dbl_clicked || (idx == self.last_row && (now - self.last_click) < 1.0);
+                    if std::env::var("CLONE1C_DEBUG").is_ok() {
+                        use std::io::Write as _;
+                        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(r"C:\tmp\rea-tools\iso\gui_debug.log") {
+                            let _ = writeln!(f, "rowclick idx={} dbl_clicked={} dbl={} now={:.3} last={:.3} lastrow={}", idx, dbl_clicked, dbl, now, self.last_click, self.last_row);
+                        }
+                    }
+                    self.last_click = now;
+                    self.last_row = idx;
+                    self.doc_sel = idx as usize;
+                    if dbl {
+                        let rows = self.doc_rows();
+                        if let Some(row) = rows.get(idx as usize) {
+                            let key = row.number.clone();
+                            self.open_doc_gui(&key);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn draw_doc_item(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, pointer: Option<egui::Pos2>, clicked: bool, dbl_clicked: bool) {
+        self.clamp_line_sel();
+        let x = base.x;
+        let top = base.y + CONTENT_Y;
+        let title = self.session.title();
+        form_header(p, x, top, w, &title);
+        // header ✕ (form_header glyph at x+w-16, top+12): close / close-confirm
+        let close_rect = egui::Rect::from_min_size(egui::pos2(x + w - 28.0, top + 8.0), egui::vec2(28.0, 28.0));
+        let cmd_y = top + 44.0;
+        // measured live @1024: buttons h27 incl 1px shadow #D2D2D2 (rect 26 + shadow line)
+        let b_postclose = egui::Rect::from_min_size(egui::pos2(x + 12.0, cmd_y), egui::vec2(160.0, 26.0));
+        let b_write = egui::Rect::from_min_size(egui::pos2(x + 182.0, cmd_y), egui::vec2(83.0, 26.0));
+        let b_post = egui::Rect::from_min_size(egui::pos2(x + 286.0, cmd_y), egui::vec2(83.0, 26.0));
+        for r in [b_postclose, b_write, b_post] {
+            p.line_segment(
+                [egui::pos2(r.left(), r.bottom() + 1.0), egui::pos2(r.right(), r.bottom() + 1.0)],
+                egui::Stroke::new(1.0, egui::Color32::from_rgb(0xD2, 0xD2, 0xD2)),
+            );
+        }
+        let b_more = egui::Rect::from_min_size(egui::pos2(x + w - 80.0, cmd_y), egui::vec2(60.0, 26.0));
+        btn(p, b_postclose, "Провести и закрыть", PRIMARY_YELLOW, PRIMARY_BORDER, true);
+        btn(p, b_write, "Записать", egui::Color32::WHITE, BTN_BORDER_A0, false);
+        btn(p, b_post, "Провести", egui::Color32::WHITE, BTN_BORDER_A0, false);
+        btn(p, b_more, "Еще ▾", egui::Color32::WHITE, BTN_BORDER_A0, false);
+
+        // fields: Номер (top+82) and Дата (top+115) on separate lines, pitch 33
+        text(p, x + 12.0, top + 86.0, "Номер:", 13.0, egui::Color32::BLACK);
+        let nf1 = egui::Rect::from_min_size(egui::pos2(x + 60.0, top + 82.0), egui::vec2(101.0, 25.0));
+        p.rect_filled(nf1, 0.0, egui::Color32::WHITE);
+        p.rect_stroke(nf1, 0.0, egui::Stroke::new(1.0, BTN_BORDER_A0), egui::StrokeKind::Inside);
+        if self.field_focus == 1 {
+            p.rect_filled(egui::Rect::from_min_size(egui::pos2(nf1.left() + 1.0, nf1.top() + 1.0), egui::vec2(nf1.width() - 2.0, nf1.height() - 2.0)), 0.0, egui::Color32::from_rgb(0x53, 0x6A, 0xC2));
+            text(p, nf1.left() + 6.0, nf1.top() + 4.0, &self.field_buf.clone(), 13.0, egui::Color32::WHITE);
+        } else {
+            let number = self.item_number();
+            if !number.is_empty() {
+                text(p, nf1.left() + 6.0, nf1.top() + 4.0, &number, 13.0, egui::Color32::BLACK);
+            }
+        }
+        text(p, x + 12.0, top + 119.0, "Дата:", 13.0, egui::Color32::BLACK);
+        // measured live: Дата field unfocused (57,266 rel) 188x25 1px #A0A0A0; focused expands to h31 with 2px #FACC1F (top-3)
+        let nf2 = if self.field_focus == 2 {
+            egui::Rect::from_min_size(egui::pos2(x + 57.0, top + 113.0), egui::vec2(188.0, 31.0))
+        } else {
+            egui::Rect::from_min_size(egui::pos2(x + 57.0, top + 116.0), egui::vec2(188.0, 25.0))
+        };
+        p.rect_filled(nf2, 0.0, egui::Color32::WHITE);
+        p.rect_stroke(
+            nf2,
+            0.0,
+            egui::Stroke::new(
+                if self.field_focus == 2 { 2.0 } else { 1.0 },
+                if self.field_focus == 2 { FOCUS_YELLOW } else { BTN_BORDER_A0 },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        if self.field_focus == 2 {
+            p.rect_filled(egui::Rect::from_min_size(egui::pos2(nf2.left() + 1.0, nf2.top() + 1.0), egui::vec2(nf2.width() - 2.0, nf2.height() - 2.0)), 0.0, egui::Color32::from_rgb(0x53, 0x6A, 0xC2));
+            text(p, nf2.left() + 6.0, nf2.top() + 4.0, &self.field_buf.clone(), 13.0, egui::Color32::WHITE);
+        } else {
+            text(p, nf2.left() + 6.0, nf2.top() + 4.0, &self.item_date(), 13.0, egui::Color32::BLACK);
+        }
+        // calendar glyph at right of date field (measured live: 9x10 glyph,
+        // field right edge 243 → glyph x+226..234)
+        let cal = egui::Rect::from_min_size(egui::pos2(nf2.right() - 20.0, nf2.top() + 5.0), egui::vec2(10.0, 10.0));
+        p.rect_stroke(cal, 0.0, egui::Stroke::new(1.0, egui::Color32::from_gray(90)), egui::StrokeKind::Inside);
+        p.line_segment(
+            [cal.left_top(), egui::pos2(cal.right(), cal.top() + 3.0)],
+            egui::Stroke::new(1.0, egui::Color32::from_gray(90)),
+        );
+
+        // tabular toolbar
+        let tb_y = top + 148.0;
+        let b_add = egui::Rect::from_min_size(egui::pos2(x + 12.0, tb_y), egui::vec2(83.0, 26.0));
+        btn(p, b_add, "Добавить", egui::Color32::WHITE, BTN_BORDER_A0, false);
+        let b_add2 = egui::Rect::from_min_size(egui::pos2(x + 96.0, tb_y), egui::vec2(21.0, 26.0));
+        btn(p, b_add2, "+", egui::Color32::WHITE, BTN_BORDER_A0, false);
+        let b_up = egui::Rect::from_min_size(egui::pos2(x + 117.0, tb_y), egui::vec2(30.0, 26.0));
+        let b_down = egui::Rect::from_min_size(egui::pos2(x + 147.0, tb_y), egui::vec2(29.0, 26.0));
+        btn(p, b_up, "↑", egui::Color32::WHITE, BTN_BORDER_A0, false);
+        btn(p, b_down, "↓", egui::Color32::WHITE, BTN_BORDER_A0, false);
+        let tab_search_rect = egui::Rect::from_min_size(egui::pos2(x + w - 349.0, tb_y), egui::vec2(238.0, 26.0));
+        let tab_search_clear = search_field(p, tab_search_rect, &self.tab_search, "поиск (Ctrl+F)");
+        // magnifier button right after the search box (measured live by VM agent-b)
+        btn(p, egui::Rect::from_min_size(egui::pos2(x + w - 111.0, tb_y), egui::vec2(21.0, 26.0)), "⌕", egui::Color32::WHITE, BTN_BORDER_A0, false);
+        let t_more = egui::Rect::from_min_size(egui::pos2(x + w - 80.0, tb_y), egui::vec2(60.0, 26.0));
+        btn(p, t_more, "Еще ▾", egui::Color32::WHITE, BTN_BORDER_A0, false);
+
+        // table
+        // measured live @1024: fixed px widths (N96, Цена137, Количество116, Скидка116, Сумма137), Номенклатура = remainder
+        let cw: Vec<f32> = vec![96.0, 0.0, 137.0, 116.0, 116.0, 137.0];
+        let mut widths = cw.clone();
+        let sum_known: f32 = widths.iter().sum();
+        widths[1] = w - sum_known; // Номенклатура absorbs remainder (fixed px for other columns)
+        let ty = tb_y + 30.0;
+        let cols = ["N", "Номенклатура", "Цена", "Количество", "Скидка", "Сумма"];
+        p.rect_filled(
+            egui::Rect::from_min_size(egui::pos2(x, ty), egui::vec2(w, 28.0)),
+            0.0, HDR_FILL,
+        );
+        p.line_segment(
+            [egui::pos2(x, ty + 27.0), egui::pos2(x + w, ty + 27.0)],
+            egui::Stroke::new(1.0, BTN_BORDER_A0),
+        );
+        let mut colx: Vec<f32> = Vec::new();
+        let mut acc = x;
+        for wd in &widths {
+            colx.push(acc);
+            acc += *wd;
+        }
+        for (i, cname) in cols.iter().enumerate() {
+            text(p, colx[i] + 8.0, ty + 6.0, cname, 13.0, egui::Color32::BLACK);
+        }
+        // vertical dividers 2px #CCCCCC in header (measured live @1024)
+        for i in 1..6usize {
+            let dx = colx[i];
+            p.rect_filled(
+                egui::Rect::from_min_size(egui::pos2(dx, ty), egui::vec2(2.0, 28.0)),
+                0.0,
+                egui::Color32::from_rgb(0xCC, 0xCC, 0xCC),
+            );
+        }
+        let vis = self.tab_search_matches();
+        let table_bottom = ty + 28.0 + ((vis.len().max(1)) as f32) * 28.0;
+        for (vi, &ri) in vis.iter().enumerate() {
+            let ry = ty + 28.0 + (vi as f32) * 28.0;
+            if ri as i32 == self.line_sel {
+                // measured live: row fill #FEF2C7, focused cell fill #FDE68F (focus col while editing, else N column) — unchanged
+                p.rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(x + 1.0, ry), egui::vec2(w - 2.0, 28.0)),
+                    0.0, SEL_FILL,
+                );
+                let fc = if self.editing { self.focus_col.min(5) } else { 0 };
+                p.rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(colx[fc], ry), egui::vec2(widths[fc], 28.0)),
+                    0.0, SEL_DATE,
+                );
+                if self.editing {
+                    // edit mode: focused cell interior white
+                    let efc = self.focus_col.min(5).max(1);
+                    p.rect_filled(
+                        egui::Rect::from_min_size(egui::pos2(colx[efc], ry), egui::vec2(widths[efc], 28.0)),
+                        0.0, egui::Color32::WHITE,
+                    );
+                }
+            }
+            let l = self.item_line(ri);
+            let is_sel_line = ri as i32 == self.line_sel;
+            text_right(p, colx[0] + widths[0] - 8.0, ry + 5.0, &(ri + 1).to_string(), 13.0);
+            if is_sel_line && self.nom_highlight && !self.picker_open && !(self.editing && self.focus_col == 1) {
+                // blue selected-text highlight like C# clone (measured text width approximated by char count)
+                let tw = (l.nom.chars().count() as f32) * 7.5 + 10.0;
+                p.rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(colx[1] + 6.0, ry + 4.0), egui::vec2(tw, 18.0)),
+                    0.0,
+                    egui::Color32::from_rgb(0x00, 0x78, 0xD7),
+                );
+                text(p, colx[1] + 8.0, ry + 5.0, &l.nom, 13.0, egui::Color32::WHITE);
+            } else if is_sel_line && self.editing && self.focus_col == 1 {
+                // edit mode: value blue-selected rgb(83,106,194), white text
+                let shown = self.edit_buf.clone();
+                if !shown.is_empty() {
+                    let tw = ((shown.chars().count() as f32) * 7.5 + 10.0).min(widths[1] - 4.0);
+                    p.rect_filled(
+                        egui::Rect::from_min_size(egui::pos2(colx[1] + 6.0, ry + 4.0), egui::vec2(tw, 18.0)),
+                        0.0,
+                        egui::Color32::from_rgb(83, 106, 194),
+                    );
+                    text(p, colx[1] + 8.0, ry + 5.0, &shown, 13.0, egui::Color32::WHITE);
+                }
+            } else {
+                text(p, colx[1] + 8.0, ry + 5.0, &l.nom, 13.0, egui::Color32::BLACK);
+            }
+            let mut nums = [
+                if l.price == 0.0 { String::new() } else { fmt_money(l.price) },
+                if l.qty == 0.0 { String::new() } else { fmt_num(l.qty) },
+                if l.discount == 0.0 { String::new() } else { fmt_num(l.discount) },
+                if l.sum == 0.0 { String::new() } else { fmt_money(l.sum) },
+            ];
+            if is_sel_line && self.editing && self.focus_col >= 2 {
+                nums[self.focus_col - 2] = self.edit_buf.clone();
+            }
+            for c in 2..6usize {
+                if is_sel_line && self.editing && self.focus_col == c {
+                    // edit mode numeric: blue-selected value, white text, right-aligned
+                    let shown = nums[c - 2].clone();
+                    if !shown.is_empty() {
+                        let tw = ((shown.chars().count() as f32) * 7.5 + 10.0).min(widths[c] - 4.0);
+                        let right = colx[c] + widths[c] - 8.0;
+                        p.rect_filled(
+                            egui::Rect::from_min_size(egui::pos2(right - tw, ry + 4.0), egui::vec2(tw, 18.0)),
+                            0.0,
+                            egui::Color32::from_rgb(83, 106, 194),
+                        );
+                        p.text(
+                            egui::pos2(right, ry + 5.0),
+                            egui::Align2::RIGHT_TOP,
+                            &shown,
+                            egui::FontId::proportional(13.0),
+                            egui::Color32::WHITE,
+                        );
+                    }
+                } else {
+                    text_right(p, colx[c] + widths[c] - 8.0, ry + 5.0, &nums[c - 2], 13.0);
+                }
+            }
+            if is_sel_line && self.field_focus == 0 {
+                // focused cell gold border #FACC1F — in edit mode and focus-only alike
+                let fc = self.focus_col.min(5).max(1);
+                p.rect_stroke(
+                    egui::Rect::from_min_size(
+                        egui::pos2(colx[fc], ry + 1.0),
+                        egui::vec2(widths[fc] - 1.0, 26.0),
+                    ),
+                    0.0,
+                    egui::Stroke::new(1.0, FOCUS_YELLOW),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            p.line_segment(
+                [egui::pos2(x + 1.0, ry + 27.0), egui::pos2(x + w - 1.0, ry + 27.0)],
+                egui::Stroke::new(1.0, egui::Color32::from_rgb(0xE6, 0xE6, 0xE6)),
+            );
+        }
+        p.rect_stroke(
+            egui::Rect::from_min_max(egui::pos2(x, ty), egui::pos2(x + w, table_bottom)),
+            0.0,
+            egui::Stroke::new(1.0, BTN_BORDER_A0),
+            egui::StrokeKind::Inside,
+        );
+        // picker popup (measured live agent-b, vm_agent_b_picker1/2.png):
+        // opens UPWARD above the cell, fixed width 318, border #666666;
+        // empty-on-entry: blank 31px section + footer 50 (no hints, no items);
+        // with text: hint lines (only when text not exactly in list) + item rows 33px (white, dark text, NO yellow/green highlight in live);
+        // footer: separator #B3B3B3, "Показать все" #0071BC underlined at left+17, "+" button right (border #B2B2B2, glyph #009245)
+        let mut picker_rect: Option<egui::Rect> = None;
+        let mut picker_item_rects: Vec<egui::Rect> = Vec::new();
+        let mut picker_link_rect: Option<egui::Rect> = None;
+        if self.editing && self.focus_col == 1 && self.picker_open && !self.pickall_open {
+            // visual y of the selected line (filter may hide lines above it)
+            let ry_sel = vis
+                .iter()
+                .position(|&ri| ri == self.line_sel.max(0) as usize)
+                .map(|vp| ty + 28.0 + vp as f32 * 28.0)
+                .unwrap_or(ty + 28.0);
+            let matches: Vec<String> = if self.edit_buf.is_empty() {
+                Vec::new()
+            } else {
+                self.picker_matches()
+            };
+            // live: hints only when filtered list is empty (partial match "Демо" shows item highlighted, no hints)
+            let has_hints = !self.edit_buf.is_empty() && matches.is_empty();
+            let hints_h: f32 = if has_hints { 94.0 } else if self.edit_buf.is_empty() { 31.0 } else { 0.0 };
+            let ph = hints_h + (matches.len() as f32) * 29.0 + 50.0 + 2.0;
+            let pr = egui::Rect::from_min_size(
+                egui::pos2(colx[1], ry_sel - ph),
+                egui::vec2(318.0, ph),
+            );
+            picker_rect = Some(pr);
+            p.rect_filled(pr, 0.0, egui::Color32::WHITE);
+            p.rect_stroke(pr, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(0x66, 0x66, 0x66)), egui::StrokeKind::Inside);
+            let dark = egui::Color32::from_rgb(0x33, 0x33, 0x33);
+            let blue = egui::Color32::from_rgb(0x00, 0x71, 0xBC);
+            let green = egui::Color32::from_rgb(0x00, 0x92, 0x45);
+            let mut cy = pr.top() + 1.0;
+            if has_hints {
+                text(p, pr.left() + 17.0, cy + 18.0, &format!("\"{}\" нет в списке.", self.edit_buf), 13.0, dark);
+                // line 2: Нажмите <blue underlined Показать все> для выбора
+                let l2y = cy + 40.0;
+                text(p, pr.left() + 17.0, l2y, "Нажмите ", 13.0, dark);
+                let x1 = pr.left() + 17.0 + 8.0 * 7.2;
+                text(p, x1, l2y, "Показать все", 13.0, blue);
+                p.line_segment(
+                    [egui::pos2(x1, l2y + 15.0), egui::pos2(x1 + 12.0 * 7.2, l2y + 15.0)],
+                    egui::Stroke::new(1.0, blue),
+                );
+                text(p, x1 + 12.0 * 7.2 + 7.2, l2y, "для выбора", 13.0, dark);
+                // line 3: Нажмите <green +> <blue underlined (создать)> для добавления
+                let l3y = cy + 62.0;
+                text(p, pr.left() + 17.0, l3y, "Нажмите ", 13.0, dark);
+                let x2 = pr.left() + 17.0 + 8.0 * 7.2;
+                text(p, x2, l3y, "+", 13.0, green);
+                text(p, x2 + 14.0, l3y, "(создать)", 13.0, blue);
+                p.line_segment(
+                    [egui::pos2(x2 + 14.0, l3y + 15.0), egui::pos2(x2 + 14.0 + 9.0 * 7.2, l3y + 15.0)],
+                    egui::Stroke::new(1.0, blue),
+                );
+                text(p, x2 + 14.0 + 9.0 * 7.2 + 7.2, l3y, "для добавления", 13.0, dark);
+                cy += hints_h;
+            } else {
+                cy += hints_h;
+            }
+            // separator before items (only when items exist; live picker2 has sep y569 above item)
+            if !matches.is_empty() {
+                p.line_segment(
+                    [egui::pos2(pr.left() + 1.0, cy), egui::pos2(pr.right() - 1.0, cy)],
+                    egui::Stroke::new(1.0, egui::Color32::from_rgb(0xB3, 0xB3, 0xB3)),
+                );
+                cy += 1.0;
+            }
+            for (mi, name) in matches.iter().enumerate() {
+                let ir = egui::Rect::from_min_size(egui::pos2(pr.left() + 1.0, cy), egui::vec2(pr.width() - 2.0, 29.0));
+                picker_item_rects.push(ir);
+                if mi == self.picker_sel {
+                    // live filtered picker: selected row solid FACC1F (vm_agent_b_pickall2)
+                    p.rect_filled(ir, 0.0, FOCUS_YELLOW);
+                }
+                text(p, ir.left() + 10.0, ir.top() + 6.0, name, 13.0, dark);
+                cy += 29.0;
+            }
+            // footer separator + link + plus button
+            let foot_top = pr.bottom() - 50.0;
+            p.line_segment(
+                [egui::pos2(pr.left() + 1.0, foot_top), egui::pos2(pr.right() - 1.0, foot_top)],
+                egui::Stroke::new(1.0, egui::Color32::from_rgb(0xB3, 0xB3, 0xB3)),
+            );
+            picker_link_rect = Some(egui::Rect::from_min_size(egui::pos2(pr.left() + 17.0, foot_top + 16.0), egui::vec2(92.0, 22.0)));
+            text(p, pr.left() + 17.0, foot_top + 19.0, "Показать все", 13.0, blue);
+            p.line_segment(
+                [egui::pos2(pr.left() + 17.0, foot_top + 34.0), egui::pos2(pr.left() + 17.0 + 12.0 * 7.2, foot_top + 34.0)],
+                egui::Stroke::new(1.0, blue),
+            );
+            let plus = egui::Rect::from_min_size(egui::pos2(pr.right() - 50.0, foot_top + 11.0), egui::vec2(36.0, 25.0));
+            p.rect_filled(plus, 0.0, egui::Color32::WHITE);
+            p.rect_stroke(plus, 0.0, egui::Stroke::new(1.0, BTN_BORDER), egui::StrokeKind::Inside);
+            p.text(plus.center(), egui::Align2::CENTER_CENTER, "+", egui::FontId::proportional(16.0), green);
+        }
+
+        // ---- date calendar popup (measured live in 1C by VM agent-a) ----------
+        // 361x249 at (x+76, top+154): 8 bands of 31px; left pane 108 (2x54 month
+        // columns), 1px dividers at 108/115 with a 6px white gap, right pane
+        // 245 = 7x35 day columns. Year list geometry is modeled (not measured).
+        let cal_popup = calendar_rect(base);
+        let mut cal_day_rects: Vec<(egui::Rect, i32, u32, u32)> = Vec::new();
+        let mut cal_month_rects: Vec<(egui::Rect, u32)> = Vec::new();
+        let mut cal_year_rects: Vec<(egui::Rect, i32)> = Vec::new();
+        let mut cal_today_rect: Option<egui::Rect> = None;
+        let cal_hdr_l = egui::Rect::from_min_size(cal_popup.min, egui::vec2(108.0, 31.0));
+        let cal_hdr_r = egui::Rect::from_min_size(
+            egui::pos2(cal_popup.left() + 116.0, cal_popup.top()),
+            egui::vec2(245.0, 31.0),
+        );
+        if self.calendar_open {
+            let lp = cal_popup.left();
+            let tp = cal_popup.top();
+            p.rect_filled(cal_popup, 0.0, egui::Color32::WHITE);
+            p.rect_stroke(cal_popup, 0.0, egui::Stroke::new(1.0, CAL_BORDER), egui::StrokeKind::Inside);
+            for dx in [108.0f32, 115.0] {
+                p.line_segment(
+                    [egui::pos2(lp + dx, tp + 1.0), egui::pos2(lp + dx, cal_popup.bottom() - 1.0)],
+                    egui::Stroke::new(1.0, CAL_BORDER),
+                );
+            }
+            let tri = |px: f32, py: f32| {
+                p.add(egui::Shape::convex_polygon(
+                    vec![egui::pos2(px, py), egui::pos2(px + 4.0, py), egui::pos2(px + 2.0, py + 4.0)],
+                    CAL_TEXT,
+                    egui::Stroke::NONE,
+                ));
+            };
+            // header: YEAR (left) and MONTH NAME (right), each with a 4x4 triangle
+            let ys = self.cal_year.to_string();
+            text(p, lp + 34.0, tp + 9.0, &ys, 13.0, egui::Color32::BLACK);
+            tri(lp + 34.0 + ys.chars().count() as f32 * 7.2 + 4.0, tp + 15.0);
+            let mname = MONTH_FULL[(self.cal_month.clamp(1, 12) - 1) as usize];
+            let mtw = mname.chars().count() as f32 * 7.2;
+            let mcx = cal_hdr_r.center().x;
+            p.text(
+                egui::pos2(mcx - 4.0, tp + 9.0),
+                egui::Align2::CENTER_TOP,
+                mname,
+                egui::FontId::proportional(13.0),
+                egui::Color32::BLACK,
+            );
+            tri(mcx - 4.0 + mtw / 2.0 + 3.0, tp + 15.0);
+            // left pane: 2 columns x 6 rows of 54x31 month cells
+            for col in 0..2usize {
+                for row in 0..6usize {
+                    let m = (col * 6 + row + 1) as u32;
+                    let mr = egui::Rect::from_min_size(
+                        egui::pos2(lp + col as f32 * 54.0, tp + 31.0 + row as f32 * 31.0),
+                        egui::vec2(54.0, 31.0),
+                    );
+                    cal_month_rects.push((mr, m));
+                    let label = MONTH_SHORT[(m - 1) as usize];
+                    if m == self.cal_month {
+                        p.rect_filled(mr, 0.0, CAL_SEL_FILL);
+                        p.text(mr.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(13.0), egui::Color32::WHITE);
+                        if self.cal_month_focus {
+                            p.rect_stroke(mr, 0.0, egui::Stroke::new(2.0, FOCUS_YELLOW), egui::StrokeKind::Inside);
+                        }
+                    } else {
+                        p.text(mr.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(13.0), CAL_TEXT);
+                    }
+                }
+            }
+            // weekday row (Пн..Вс), weekends orange
+            for (i, wd) in ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"].iter().enumerate() {
+                let wr = egui::Rect::from_min_size(
+                    egui::pos2(lp + 116.0 + i as f32 * 35.0, tp + 31.0),
+                    egui::vec2(35.0, 31.0),
+                );
+                p.text(
+                    wr.center(),
+                    egui::Align2::CENTER_CENTER,
+                    *wd,
+                    egui::FontId::proportional(13.0),
+                    if i >= 5 { CAL_WEEKEND } else { CAL_TEXT },
+                );
+            }
+            // day grid: 5 rows in the 155px band, 6th row in the bottom band
+            let (today_y, today_m, today_d) = today_ymd();
+            let sel = date_parts(&self.item_date());
+            let first = weekday_mon0(self.cal_year, self.cal_month, 1) as i32;
+            let ndays = days_in_month(self.cal_year, self.cal_month) as i32;
+            let weeks = ((first + ndays + 6) / 7).clamp(5, 6);
+            let (prev_y, prev_m) = if self.cal_month == 1 {
+                (self.cal_year - 1, 12)
+            } else {
+                (self.cal_year, self.cal_month - 1)
+            };
+            let (next_y, next_m) = if self.cal_month == 12 {
+                (self.cal_year + 1, 1)
+            } else {
+                (self.cal_year, self.cal_month + 1)
+            };
+            for r in 0..weeks {
+                for c in 0..7i32 {
+                    let idx = r * 7 + c - first + 1;
+                    let (yy, mm, dd) = if idx < 1 {
+                        (prev_y, prev_m, (days_in_month(prev_y, prev_m) as i32 + idx) as u32)
+                    } else if idx > ndays {
+                        (next_y, next_m, (idx - ndays) as u32)
+                    } else {
+                        (self.cal_year, self.cal_month, idx as u32)
+                    };
+                    let dr = egui::Rect::from_min_size(
+                        egui::pos2(lp + 116.0 + c as f32 * 35.0, tp + 62.0 + r as f32 * 31.0),
+                        egui::vec2(35.0, 31.0),
+                    );
+                    cal_day_rects.push((dr, yy, mm, dd));
+                    p.rect_stroke(dr, 0.0, egui::Stroke::new(1.0, CAL_BORDER), egui::StrokeKind::Inside);
+                    let is_sel = sel == Some((yy, mm, dd));
+                    if is_sel {
+                        p.rect_filled(dr, 0.0, CAL_SEL_FILL);
+                    }
+                    let is_adj = idx < 1 || idx > ndays;
+                    let tcol = if is_sel {
+                        egui::Color32::WHITE
+                    } else if is_adj {
+                        CAL_ADJ
+                    } else if c >= 5 {
+                        CAL_WEEKEND
+                    } else {
+                        CAL_TEXT
+                    };
+                    p.text(
+                        dr.center(),
+                        egui::Align2::CENTER_CENTER,
+                        dd.to_string(),
+                        egui::FontId::proportional(13.0),
+                        tcol,
+                    );
+                    if (yy, mm, dd) == (today_y, today_m, today_d) {
+                        p.rect_stroke(dr, 0.0, egui::Stroke::new(2.0, CAL_TODAY), egui::StrokeKind::Inside);
+                    }
+                    if is_sel {
+                        p.rect_stroke(dr, 0.0, egui::Stroke::new(2.0, FOCUS_YELLOW), egui::StrokeKind::Inside);
+                    }
+                }
+            }
+            // bottom band: «Сегодня» link (left pane)
+            cal_today_rect = Some(egui::Rect::from_min_size(egui::pos2(lp + 4.0, tp + 217.0), egui::vec2(100.0, 31.0)));
+            text(p, lp + 8.0, tp + 226.0, "Сегодня", 13.0, CAL_LINK);
+            // year list (measured live by VM agent-a): floating 109x238 list
+            // vertically centered on the year header cell (extends 103px above
+            // the popup), 3px #E6E6E6 halo, 7 rows of 31px + 10px padding.
+            if self.cal_year_list {
+                let yr = year_list_rect(cal_popup);
+                p.rect_filled(yr.expand(3.0), 0.0, CAL_HALO);
+                p.rect_filled(yr, 0.0, egui::Color32::WHITE);
+                p.rect_stroke(yr, 0.0, egui::Stroke::new(1.0, CAL_YEAR_BORDER), egui::StrokeKind::Inside);
+                let rows_top = yr.top() + 1.0 + 10.0;
+                for i in 0..7 {
+                    let yy = self.cal_year - 3 + i;
+                    let row = egui::Rect::from_min_size(
+                        egui::pos2(yr.left() + 1.0, rows_top + i as f32 * 31.0),
+                        egui::vec2(yr.width() - 2.0, 31.0),
+                    );
+                    cal_year_rects.push((row, yy));
+                    if i < 6 {
+                        p.line_segment(
+                            [egui::pos2(row.left(), row.bottom()), egui::pos2(row.right(), row.bottom())],
+                            egui::Stroke::new(1.0, CAL_BORDER),
+                        );
+                    }
+                    let tx = yr.center().x;
+                    if yy == self.cal_year {
+                        // measured: fill #606060 over 79..181 rel, 2px #FFD75C
+                        // frame around the row cell 76..184 rel
+                        p.rect_filled(
+                            egui::Rect::from_min_max(
+                                egui::pos2(yr.left() + 3.0, row.top() + 2.0),
+                                egui::pos2(yr.left() + 105.0, row.bottom() - 2.0),
+                            ),
+                            0.0,
+                            CAL_SEL_FILL,
+                        );
+                        p.rect_stroke(
+                            egui::Rect::from_min_size(egui::pos2(yr.left(), row.top()), egui::vec2(108.0, 31.0)),
+                            0.0,
+                            egui::Stroke::new(2.0, CAL_YEAR_FRAME),
+                            egui::StrokeKind::Inside,
+                        );
+                        p.text(
+                            egui::pos2(tx, row.center().y),
+                            egui::Align2::CENTER_CENTER,
+                            yy.to_string(),
+                            egui::FontId::proportional(13.0),
+                            egui::Color32::WHITE,
+                        );
+                    } else {
+                        p.text(
+                            egui::pos2(tx, row.center().y),
+                            egui::Align2::CENTER_CENTER,
+                            yy.to_string(),
+                            egui::FontId::proportional(13.0),
+                            CAL_TEXT,
+                        );
+                    }
+                }
+            }
+        }
+        if clicked {
+            if let Some(pos) = pointer {
+                // calendar popup is on top: it handles its own clicks and
+                // swallows everything inside it
+                if self.calendar_open {
+                    if self.cal_year_list {
+                        for (yr, yy) in &cal_year_rects {
+                            if yr.contains(pos) {
+                                self.cal_year = *yy;
+                                self.cal_year_list = false;
+                                return;
+                            }
+                        }
+                        self.cal_year_list = false;
+                        return;
+                    }
+                    if cal_hdr_l.contains(pos) {
+                        self.cal_year_list = true;
+                        self.cal_month_focus = false;
+                        return;
+                    }
+                    if cal_hdr_r.contains(pos) {
+                        self.cal_month_focus = !self.cal_month_focus;
+                        return;
+                    }
+                    for (mr, m) in &cal_month_rects {
+                        if mr.contains(pos) {
+                            self.cal_month = *m;
+                            return;
+                        }
+                    }
+                    for (dr, yy, mm, dd) in &cal_day_rects {
+                        if dr.contains(pos) {
+                            // measured live: day click writes DD.MM.YYYY 0:00:00,
+                            // marks the form dirty and closes the popup
+                            let new_date = fmt_date_1c(*yy, *mm, *dd);
+                            let _ = self
+                                .session
+                                .item_set_field("Дата", Value::String(new_date));
+                            self.sync_dirty();
+                            self.calendar_open = false;
+                            self.cal_year_list = false;
+                            self.field_focus = 0;
+                            self.field_buf.clear();
+                            return;
+                        }
+                    }
+                    if let Some(tr) = cal_today_rect {
+                        if tr.contains(pos) {
+                            // modeled: «Сегодня» sets today and closes
+                            let (ty, tm, td) = today_ymd();
+                            let new_date = fmt_date_1c(ty, tm, td);
+                            let _ = self
+                                .session
+                                .item_set_field("Дата", Value::String(new_date));
+                            self.sync_dirty();
+                            self.calendar_open = false;
+                            self.cal_year_list = false;
+                            self.field_focus = 0;
+                            self.field_buf.clear();
+                            return;
+                        }
+                    }
+                    return;
+                }
+                if close_rect.contains(pos) {
+                    if self.doc_dirty {
+                        self.close_confirm = true;
+                    } else {
+                        self.session.close_item_without_save();
+                        self.editing = false;
+                        self.picker_open = false;
+                        self.field_focus = 0;
+                        self.field_buf.clear();
+                    }
+                    return;
+                }
+                if b_more.contains(pos) {
+                    self.menu = Some(1);
+                    self.menu_scroll = 0.0;
+                    self.menu_hover = Some(0); // first item highlighted on open (live)
+                    return;
+                }
+                if b_postclose.contains(pos) {
+                    if self.session.item.is_some() {
+                        let _ = self.session.post_item_and_close();
+                    } else {
+                        let _ = self.session.apply_op("enterprise.docPostClose", "", "");
+                    }
+                    self.doc_dirty = false;
+                    self.close_confirm = false;
+                    return;
+                }
+                if b_write.contains(pos) {
+                    let _ = self.session.write_item();
+                    self.sync_dirty();
+                    return;
+                }
+                if b_post.contains(pos) {
+                    let _ = self.session.post_item();
+                    self.sync_dirty();
+                    return;
+                }
+                if b_add.contains(pos) || b_add2.contains(pos) {
+                    let _ = self.session.item_add_row("Товары");
+                    self.sync_dirty();
+                    return;
+                }
+                if t_more.contains(pos) {
+                    self.menu = Some(2);
+                    self.menu_scroll = 0.0;
+                    self.menu_hover = None;
+                    return;
+                }
+                if tab_search_rect.contains(pos) {
+                    self.tab_search_focus = true;
+                    self.field_focus = 0;
+                    self.field_buf.clear();
+                    self.editing = false;
+                    self.picker_open = false;
+                    return;
+                }
+                if let Some(cr) = tab_search_clear {
+                    if cr.contains(pos) {
+                        self.tab_search.clear();
+                        self.tab_search_focus = true;
+                        self.clamp_line_sel();
+                        return;
+                    }
+                }
+                self.tab_search_focus = false;
+                if nf1.contains(pos) {
+                    self.field_focus = 1;
+                    self.field_buf = self.item_number();
+                    self.editing = false;
+                    self.picker_open = false;
+                    return;
+                }
+                if cal.contains(pos) {
+                    if self.calendar_open {
+                        self.calendar_open = false;
+                        self.cal_year_list = false;
+                    } else {
+                        self.open_calendar();
+                    }
+                    return;
+                }
+                if nf2.contains(pos) {
+                    self.field_focus = 2;
+                    self.field_buf = self.item_date();
+                    self.editing = false;
+                    self.picker_open = false;
+                    return;
+                }
+                if let Some(lr) = picker_link_rect {
+                    if lr.contains(pos) {
+                        self.pickall_open = true;
+                        self.pickall_sel = self.picker_sel;
+                        self.picker_open = false;
+                        return;
+                    }
+                }
+                if let Some(pr) = picker_rect {
+                    if pr.contains(pos) {
+                        for (mi, ir) in picker_item_rects.iter().enumerate() {
+                            if ir.contains(pos) {
+                                let m = self.picker_matches();
+                                if let Some(name) = m.get(mi).cloned() {
+                                    self.apply_pick(&name);
+                                }
+                                break;
+                            }
+                        }
+                        return;
+                    }
+                }
+                let vidx = ((pos.y - (ty + 28.0)) / 28.0).floor() as i32;
+                if vidx >= 0 && (vidx as usize) < vis.len() {
+                    let idx = vis[vidx as usize] as i32;
+                    self.line_sel = idx;
+                    // column by x
+                    let mut col = 1usize;
+                    for c in 0..6usize {
+                        if pos.x < colx[c] + widths[c] {
+                            col = c.max(1);
+                            break;
+                        }
+                        col = (c + 1).max(1);
+                    }
+                    if col > 5 { col = 5; }
+                    self.focus_col = col;
+                    self.field_focus = 0;
+                    self.field_buf.clear();
+                    // live: single click = FOCUS ONLY (gold border); edit mode on
+                    // F2 / typing / double-click. Picker opens only on typing.
+                    self.editing = dbl_clicked;
+                    self.edit_buf = self.cell_text(idx as usize, col);
+                    self.picker_sel = 0;
+                    self.nom_highlight = false;
+                    self.picker_open = false;
+                }
+            }
+        }
+    }
+
+
+fn draw_close_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h: f32, pointer: Option<egui::Pos2>, clicked: bool) {
+        // live agent-b: ~340x150, "Данные были изменены. Сохранить изменения?",
+        // Да yellow w69 h27 (solid #FCE41E, border #AA9600, halo #FACC1F) / Нет, Отмена white w69
+        let dw = 340.0f32;
+        let dh = 150.0f32;
+        let dx = base.x + ((w - dw) / 2.0).max(0.0);
+        let dy = base.y + ((h - dh) / 2.0).max(0.0);
+        let dlg = egui::Rect::from_min_size(egui::pos2(dx, dy), egui::vec2(dw, dh));
+        p.rect_filled(dlg, 0.0, egui::Color32::WHITE);
+        p.rect_stroke(dlg, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(0xA5, 0xA5, 0xA5)), egui::StrokeKind::Inside);
+        text(p, dx + 16.0, dy + 22.0, "Данные были изменены. Сохранить изменения?", 13.0, egui::Color32::BLACK);
+        let by = dy + dh - 40.0;
+        let b_cancel = egui::Rect::from_min_size(egui::pos2(dlg.right() - 12.0 - 69.0, by), egui::vec2(69.0, 27.0));
+        let b_no = egui::Rect::from_min_size(egui::pos2(b_cancel.left() - 8.0 - 69.0, by), egui::vec2(69.0, 27.0));
+        let b_yes = egui::Rect::from_min_size(egui::pos2(b_no.left() - 8.0 - 69.0, by), egui::vec2(69.0, 27.0));
+        p.rect_stroke(egui::Rect::from_min_size(egui::pos2(b_yes.left() - 3.0, by - 3.0), egui::vec2(b_yes.width() + 6.0, b_yes.height() + 6.0)), 0.0, egui::Stroke::new(1.0, FOCUS_YELLOW), egui::StrokeKind::Inside);
+        btn(p, b_yes, "Да", egui::Color32::from_rgb(0xFC, 0xE4, 0x1E), egui::Color32::from_rgb(0xAA, 0x96, 0x00), false);
+        btn(p, b_no, "Нет", egui::Color32::WHITE, BTN_BORDER, false);
+        btn(p, b_cancel, "Отмена", egui::Color32::WHITE, BTN_BORDER, false);
+        if clicked {
+            if let Some(pos) = pointer {
+                if b_yes.contains(pos) {
+                    if self.session.item.is_some() {
+                        let _ = self.session.write_item_and_close();
+                    }
+                    self.doc_dirty = false;
+                    self.close_confirm = false;
+                    self.editing = false;
+                    self.picker_open = false;
+                    self.field_focus = 0;
+                    self.field_buf.clear();
+                    return;
+                }
+                if b_no.contains(pos) {
+                    // discard edits and reload the list from Db
+                    self.session.close_item_without_save();
+                    self.doc_dirty = false;
+                    self.close_confirm = false;
+                    self.editing = false;
+                    self.picker_open = false;
+                    self.field_focus = 0;
+                    self.field_buf.clear();
+                    return;
+                }
+                if b_cancel.contains(pos) {
+                    self.close_confirm = false;
+                }
+            }
+        }
+    }
+
+fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h: f32, pointer: Option<egui::Pos2>, clicked: bool) {
+        // measured live agent-b: 371x156 border #A5A5A5, blue ? circle #4C8CD3, message, buttons y+116 h27: Да yellow w69 (halo #FACC1F) / Нет white w69
+        let dw = 371.0f32;
+        let dh = 156.0f32;
+        let dx = base.x + ((w - dw) / 2.0).max(0.0);
+        let dy = base.y + ((h - dh) / 2.0).max(0.0);
+        let dlg = egui::Rect::from_min_size(egui::pos2(dx, dy), egui::vec2(dw, dh));
+        p.rect_filled(dlg, 0.0, egui::Color32::WHITE);
+        p.rect_stroke(dlg, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(0xA5, 0xA5, 0xA5)), egui::StrokeKind::Inside);
+        let center = egui::pos2(dx + 57.0, dy + 63.0);
+        p.circle_filled(center, 30.0, egui::Color32::from_rgb(0x4C, 0x8C, 0xD3));
+        p.text(center, egui::Align2::CENTER_CENTER, "?", egui::FontId::proportional(28.0), egui::Color32::WHITE);
+        let catalog_rows = self.catalog_rows();
+        let name = if self.cat_sel < catalog_rows.len() { catalog_rows[self.cat_sel].0.clone() } else { String::new() };
+        text(p, dx + 95.0, dy + 57.0, &format!("Пометить \"{}\" на удаление?", name), 14.0, egui::Color32::BLACK);
+        let by = dy + 116.0;
+        let b_yes = egui::Rect::from_min_size(egui::pos2(dlg.right() - 167.0, by), egui::vec2(69.0, 27.0));
+        let b_no = egui::Rect::from_min_size(egui::pos2(dlg.right() - 88.0, by), egui::vec2(69.0, 27.0));
+        // focus halo around Да
+        p.rect_stroke(egui::Rect::from_min_size(egui::pos2(b_yes.left() - 3.0, by - 3.0), egui::vec2(b_yes.width() + 6.0, b_yes.height() + 6.0)), 0.0, egui::Stroke::new(1.0, FOCUS_YELLOW), egui::StrokeKind::Inside);
+        for (i, col) in [egui::Color32::from_rgb(0xFF, 0xE6, 0x2D), egui::Color32::from_rgb(0xFD, 0xDF, 0x00), egui::Color32::from_rgb(0xEC, 0xD0, 0x00)].iter().enumerate() {
+            let hh = 27.0 / 3.0;
+            p.rect_filled(egui::Rect::from_min_size(egui::pos2(b_yes.left(), by + (i as f32) * hh), egui::vec2(b_yes.width(), hh + 1.0)), 0.0, *col);
+        }
+        p.rect_stroke(b_yes, 0.0, egui::Stroke::new(1.0, PRIMARY_BORDER), egui::StrokeKind::Inside);
+        p.text(b_yes.center(), egui::Align2::CENTER_CENTER, "Да", egui::FontId::proportional(13.0), egui::Color32::BLACK);
+        btn(p, b_no, "Нет", egui::Color32::WHITE, BTN_BORDER, false);
+        if clicked {
+            if let Some(pos) = pointer {
+                if b_yes.contains(pos) || b_no.contains(pos) {
+                    // live: Да only marks (row stays listed, no visual change); Нет cancels. Esc ignored.
+                    self.del_confirm = false;
+                }
+            }
+        }
+    }
+
+    fn draw_pickall(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h: f32, pointer: Option<egui::Pos2>, clicked: bool) {
+        // measured live agent-b (1024): dialog 546x598 border #A5A5A5, title Номенклатура, TOP toolbar (Выбрать primary yellow / Создать / doc+ / search / magnifier / Еще), table Наименование|Код divider rel417, rows pitch29 zebra, selected #FDE68F + #FACC1F top/bottom, bottom border + 4 nav buttons right
+        let dw = 546.0f32;
+        let dh = 598.0f32.min(h - 8.0);
+        let dx = base.x + ((w - dw) / 2.0).max(0.0);
+        let dy = base.y + ((h - dh) / 2.0).max(0.0);
+        let dlg = egui::Rect::from_min_size(egui::pos2(dx, dy), egui::vec2(dw, dh));
+        p.rect_filled(dlg, 0.0, egui::Color32::WHITE);
+        p.rect_stroke(dlg, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(0xA5, 0xA5, 0xA5)), egui::StrokeKind::Inside);
+        text(p, dx + 26.0, dy + 9.0, "Номенклатура", 16.0, egui::Color32::BLACK);
+        for (off, glyph) in [(-121.0, "\u{1f517}"), (-82.0, "⋮"), (-51.0, "▢"), (-21.0, "✕")] {
+            p.text(egui::pos2(dx + dw + off, dy + 18.0), egui::Align2::CENTER_CENTER, glyph, egui::FontId::proportional(14.0), egui::Color32::BLACK);
+        }
+        let ty = dy + 44.0;
+        let b_choose = egui::Rect::from_min_size(egui::pos2(dx + 13.0, ty), egui::vec2(86.0, 27.0));
+        for (i, col) in [egui::Color32::from_rgb(0xFF, 0xE8, 0x3C), egui::Color32::from_rgb(0xF2, 0xD6, 0x00), egui::Color32::from_rgb(0xEC, 0xD0, 0x00)].iter().enumerate() {
+            let hh = 27.0 / 3.0;
+            p.rect_filled(egui::Rect::from_min_size(egui::pos2(b_choose.left(), ty + (i as f32) * hh), egui::vec2(b_choose.width(), hh + 1.0)), 0.0, *col);
+        }
+        p.rect_stroke(b_choose, 0.0, egui::Stroke::new(1.0, PRIMARY_BORDER), egui::StrokeKind::Inside);
+        p.text(b_choose.center(), egui::Align2::CENTER_CENTER, "Выбрать", egui::FontId::proportional(13.0), egui::Color32::BLACK);
+        let b_create = egui::Rect::from_min_size(egui::pos2(dx + 108.0, ty), egui::vec2(77.0, 27.0));
+        btn(p, b_create, "Создать", egui::Color32::from_rgb(0xF2, 0xF2, 0xF2), BTN_BORDER, false);
+        let b_doc = egui::Rect::from_min_size(egui::pos2(dx + 194.0, ty), egui::vec2(30.0, 27.0));
+        btn(p, b_doc, "+", egui::Color32::from_rgb(0xF2, 0xF2, 0xF2), BTN_BORDER, false);
+        searchbox(p, egui::Rect::from_min_size(egui::pos2(dx + 233.0, ty), egui::vec2(151.0, 27.0)));
+        btn(p, egui::Rect::from_min_size(egui::pos2(dx + 404.0, ty), egui::vec2(51.0, 27.0)), "⌕", egui::Color32::from_rgb(0xF2, 0xF2, 0xF2), BTN_BORDER, false);
+        btn(p, egui::Rect::from_min_size(egui::pos2(dx + 465.0, ty), egui::vec2(60.0, 27.0)), "Еще ▾", egui::Color32::from_rgb(0xF2, 0xF2, 0xF2), BTN_BORDER, false);
+        // table
+        let tx = dx + 13.0;
+        let tw = dw - 26.0;
+        let thy = dy + 80.0;
+        p.rect_filled(egui::Rect::from_min_size(egui::pos2(tx, thy), egui::vec2(tw, 30.0)), 0.0, HDR_FILL);
+        p.line_segment([egui::pos2(tx, thy + 29.0), egui::pos2(tx + tw, thy + 29.0)], egui::Stroke::new(1.0, egui::Color32::from_rgb(0xCC, 0xCC, 0xCC)));
+        p.line_segment([egui::pos2(tx + 404.0, thy), egui::pos2(tx + 404.0, thy + 30.0)], egui::Stroke::new(1.0, egui::Color32::from_rgb(0xCC, 0xCC, 0xCC)));
+        text(p, tx + 8.0, thy + 7.0, "Наименование", 13.0, egui::Color32::BLACK);
+        text(p, tx + 399.0, thy + 6.0, "↓", 13.0, egui::Color32::BLACK);
+        text(p, tx + 417.0, thy + 7.0, "Код", 13.0, egui::Color32::BLACK);
+        let mut row_rects: Vec<egui::Rect> = Vec::new();
+        let items: Vec<(String, String)> = self.catalog_rows();
+        for (i, (name, code)) in items.iter().enumerate() {
+            let ry = thy + 30.0 + (i as f32) * 29.0;
+            let rrow = egui::Rect::from_min_size(egui::pos2(tx, ry), egui::vec2(tw, 29.0));
+            row_rects.push(rrow);
+            let fill = if i == self.pickall_sel {
+                SEL_DATE
+            } else if i % 2 == 0 {
+                egui::Color32::WHITE
+            } else {
+                egui::Color32::from_rgb(0xFA, 0xFA, 0xFA)
+            };
+            p.rect_filled(rrow, 0.0, fill);
+            if i == self.pickall_sel {
+                p.line_segment([egui::pos2(tx, ry), egui::pos2(tx + tw, ry)], egui::Stroke::new(1.0, FOCUS_YELLOW));
+                p.line_segment([egui::pos2(tx, ry + 29.0), egui::pos2(tx + tw, ry + 29.0)], egui::Stroke::new(1.0, FOCUS_YELLOW));
+            }
+            text(p, tx + 8.0, ry + 6.0, "≡", 13.0, egui::Color32::from_gray(120));
+            text(p, tx + 21.0, ry + 6.0, name, 13.0, egui::Color32::BLACK);
+            text(p, tx + 417.0, ry + 6.0, code, 13.0, egui::Color32::BLACK);
+            p.line_segment([egui::pos2(tx, ry + 28.0), egui::pos2(tx + tw, ry + 28.0)], egui::Stroke::new(1.0, egui::Color32::from_rgb(0xE6, 0xE6, 0xE6)));
+        }
+        let table_bottom = thy + 30.0 + (items.len() as f32) * 29.0;
+        p.line_segment([egui::pos2(tx, table_bottom), egui::pos2(tx + tw, table_bottom)], egui::Stroke::new(1.0, BTN_BORDER_A0));
+        // 4 nav buttons below table right (measured live: ~24px wide, ~33 high at dialog bottom-right)
+        for i in 0..4 {
+            let nb = egui::Rect::from_min_size(egui::pos2(tx + tw - 96.0 + (i as f32) * 24.0, dy + dh - 34.0), egui::vec2(24.0, 33.0));
+            p.rect_stroke(nb, 0.0, egui::Stroke::new(1.0, BTN_BORDER_A0), egui::StrokeKind::Inside);
+        }
+        if clicked {
+            if let Some(pos) = pointer {
+                let close_x = egui::Rect::from_min_size(egui::pos2(dx + dw - 35.0, dy), egui::vec2(35.0, 35.0));
+                if close_x.contains(pos) {
+                    self.pickall_open = false;
+                    return;
+                }
+                if b_choose.contains(pos) {
+                    let items = self.catalog_rows();
+                    if self.pickall_sel < items.len() {
+                        let nm = items[self.pickall_sel].0.clone();
+                        self.apply_pick(&nm);
+                        self.focus_col = 2;
+                        let idx2 = self.line_sel.max(0) as usize;
+                        self.edit_buf = self.cell_text(idx2, 2);
+                        self.editing = true;
+                    }
+                    self.pickall_open = false;
+                    return;
+                }
+                if b_create.contains(pos) || b_doc.contains(pos) {
+                    self.pickall_open = false;
+                    self.begin_catalog_gui(None);
+                    self.field_focus = 3;
+                    self.field_buf = String::new();
+                    self.editing = false;
+                    return;
+                }
+                for (i, rr) in row_rects.iter().enumerate() {
+                    if rr.contains(pos) {
+                        self.pickall_sel = i;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn draw_catalog_list(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, pointer: Option<egui::Pos2>, clicked: bool, dbl_clicked: bool, now: f64) {
+        let x = base.x;
+        let top = base.y + CONTENT_Y;
+        form_header(p, x, top, w, &self.session.title());
+        let cmd_y = top + 52.0;
+        let create_rect = egui::Rect::from_min_size(egui::pos2(x + 12.0, cmd_y), egui::vec2(92.0, 26.0));
+        btn(p, create_rect, "Создать", egui::Color32::WHITE, BTN_BORDER_A0, false);
+        // post icon button (same as docList, C# PaintCatalogList)
+        let post = egui::Rect::from_min_size(egui::pos2(x + 98.0, cmd_y), egui::vec2(30.0, 26.0));
+        btn(p, post, "", egui::Color32::WHITE, BTN_BORDER_A0, false);
+        p.line_segment(
+            [egui::pos2(post.left() + 8.0, post.top() + 14.0), egui::pos2(post.left() + 13.0, post.top() + 19.0)],
+            egui::Stroke::new(2.0, GREEN),
+        );
+        p.line_segment(
+            [egui::pos2(post.left() + 13.0, post.top() + 19.0), egui::pos2(post.left() + 22.0, post.top() + 8.0)],
+            egui::Stroke::new(2.0, GREEN),
+        );
+        searchbox(p, egui::Rect::from_min_size(egui::pos2(x + w - 400.0, cmd_y), egui::vec2(238.0, 26.0)));
+        btn(p, egui::Rect::from_min_size(egui::pos2(x + w - 162.0, cmd_y), egui::vec2(21.0, 26.0)), "⌕", egui::Color32::WHITE, BTN_BORDER_A0, false);
+        btn(p, egui::Rect::from_min_size(egui::pos2(x + w - 131.0, cmd_y), egui::vec2(41.0, 26.0)), "▽▾", egui::Color32::WHITE, BTN_BORDER_A0, false);
+        btn(p, egui::Rect::from_min_size(egui::pos2(x + w - 80.0, cmd_y), egui::vec2(60.0, 26.0)), "Еще ▾", egui::Color32::WHITE, BTN_BORDER_A0, false);
+        // table header: Наименование (wide) | Код (right 110px) - C# PaintCatalogList geometry
+        let ty = cmd_y + 30.0;
+        p.rect_filled(
+            egui::Rect::from_min_size(egui::pos2(x, ty), egui::vec2(w, 28.0)),
+            0.0, HDR_FILL,
+        );
+        p.line_segment(
+            [egui::pos2(x, ty + 27.0), egui::pos2(x + w, ty + 27.0)],
+            egui::Stroke::new(1.0, BTN_BORDER_A0),
+        );
+        // measured live vm_agent_a_catalog.png (1024): NO vertical divider between Наименование and Код (only table outer border at right); Код text right-offset 118, sort arrow right-offset ~146
+        text(p, x + 8.0, ty + 6.0, "Наименование", 13.0, egui::Color32::BLACK);
+        text(p, x + w - 148.0, ty + 5.0, "↓", 13.0, egui::Color32::BLACK);
+        text(p, x + w - 118.0, ty + 6.0, "Код", 13.0, egui::Color32::BLACK);
+        let catalog_rows = self.catalog_rows();
+        for (i, (name, code)) in catalog_rows.iter().enumerate() {
+            let ry = ty + 28.0 + 4.0 + (i as f32) * 28.0;
+            if i == self.cat_sel {
+                // measured live agent-a: name part SEL_DATE #FDE68F, code part SEL_FILL #FEF2C7 (boundary approx w-128)
+                p.rect_filled(
+                    egui::Rect::from_min_max(egui::pos2(x + 1.0, ry - 2.0), egui::pos2(x + w - 128.0, ry - 2.0 + 28.0)),
+                    0.0, SEL_DATE,
+                );
+                p.rect_filled(
+                    egui::Rect::from_min_max(egui::pos2(x + w - 128.0, ry - 2.0), egui::pos2(x + w - 1.0, ry - 2.0 + 28.0)),
+                    0.0, SEL_FILL,
+                );
+            }
+            let icon = egui::Rect::from_min_size(egui::pos2(x + 10.0, ry + 1.0), egui::vec2(12.0, 14.0));
+            p.rect_filled(icon, 0.0, egui::Color32::WHITE);
+            p.rect_stroke(icon, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(0x9D, 0xA9, 0xB3)), egui::StrokeKind::Inside);
+            text(p, x + 36.0, ry, name, 13.0, egui::Color32::BLACK);
+            text(p, x + w - 118.0, ry, code, 13.0, egui::Color32::BLACK);
+        }
+        if self.del_confirm {
+            return;
+        }
+        if clicked {
+            if let Some(pos) = pointer {
+                if create_rect.contains(pos) {
+                    self.begin_catalog_gui(None);
+                    self.field_focus = 3;
+                    self.field_buf = String::new();
+                    self.editing = false;
+                    return;
+                }
+                let rows = self.catalog_rows();
+                let idx = ((pos.y - (ty + 28.0 + 4.0)) / 28.0).floor() as i32;
+                if idx >= 0 && (idx as usize) < rows.len() {
+                    let dbl = dbl_clicked || (idx as usize == self.cat_sel && (now - self.last_click) < 1.0 && self.last_row == idx);
+                    self.last_click = now;
+                    self.last_row = idx;
+                    self.cat_sel = idx as usize;
+                    if dbl {
+                        let (name, code) = rows[idx as usize].clone();
+                        self.begin_catalog_gui(Some(&code));
+                        self.field_focus = 3;
+                        self.field_buf = name;
+                        self.editing = false;
+                        self.picker_open = false;
+                    }
+                }
+            }
+        }
+    }
+
+    fn draw_catalog_item(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, pointer: Option<egui::Pos2>, clicked: bool, now: f64) {
+        // measured live agent-a (1024x768): title y12-30 star x15-32, icons link/-121, dots/-82, restore/-51, close/-21; buttons y43-69; Код field (109,79,101x25); Наименование (106,110,416x31) focused yellow 2px + blue selected text
+        let x = base.x;
+        let top = base.y + CONTENT_Y;
+        let (name, code, is_new) = if let Some(item) = &self.session.item {
+            let name = item
+                .fields
+                .get("Наименование")
+                .map(|v| v.to_1c_string())
+                .unwrap_or_default();
+            (name, item.number.clone(), item.is_new)
+        } else {
+            (String::new(), String::new(), false)
+        };
+        // header star (outline approximation)
+        let star = egui::Rect::from_min_size(egui::pos2(x + 15.0, top + 12.0), egui::vec2(18.0, 16.0));
+        p.rect_stroke(star, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(0xCA, 0xCE, 0xD1)), egui::StrokeKind::Inside);
+        let title = if is_new {
+            "Номенклатура (создание)".to_string()
+        } else {
+            format!("{} (Номенклатура)", name)
+        };
+        text(p, x + 43.0, top + 13.0, &title, 16.0, egui::Color32::BLACK);
+        let icon_close = egui::Rect::from_min_size(egui::pos2(x + w - 28.0, top + 8.0), egui::vec2(28.0, 28.0));
+        for (off, glyph) in [(-121.0, "🔗"), (-82.0, "⋮"), (-51.0, "▢"), (-21.0, "✕")] {
+            let cx = x + w + off;
+            p.text(egui::pos2(cx, top + 19.0), egui::Align2::CENTER_CENTER, glyph, egui::FontId::proportional(14.0), egui::Color32::BLACK);
+        }
+        // command buttons y+43 h27
+        let by = top + 43.0;
+        let b_primary = egui::Rect::from_min_size(egui::pos2(x + 12.0, by), egui::vec2(160.0, 27.0));
+        // vertical gradient approximation: 3 bands #FFE83C -> #FCE41E -> #EDD100
+        for (i, col) in [
+            egui::Color32::from_rgb(0xFF, 0xE8, 0x3C),
+            egui::Color32::from_rgb(0xFC, 0xE4, 0x1E),
+            egui::Color32::from_rgb(0xED, 0xD1, 0x00),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let hh = 26.0 / 3.0;
+            p.rect_filled(
+                egui::Rect::from_min_size(egui::pos2(b_primary.left(), by + (i as f32) * hh), egui::vec2(b_primary.width(), hh + 1.0)),
+                0.0,
+                *col,
+            );
+        }
+        p.rect_stroke(b_primary, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(0xAA, 0x96, 0x00)), egui::StrokeKind::Inside);
+        p.text(b_primary.center(), egui::Align2::CENTER_CENTER, "Записать и закрыть", egui::FontId::proportional(13.0), egui::Color32::from_rgb(0x47, 0x47, 0x47));
+        let b_write = egui::Rect::from_min_size(egui::pos2(x + 181.0, by), egui::vec2(83.0, 27.0));
+        btn(p, b_write, "Записать", egui::Color32::WHITE, BTN_BORDER, false);
+        let b_more = egui::Rect::from_min_size(egui::pos2(x + w - 80.0, by), egui::vec2(61.0, 27.0));
+        btn(p, b_more, "Еще ▾", egui::Color32::WHITE, BTN_BORDER, false);
+        // fields
+        text(p, x + 12.0, top + 86.0, "Код:", 13.0, egui::Color32::BLACK);
+        let f_code = egui::Rect::from_min_size(egui::pos2(x + 109.0, top + 79.0), egui::vec2(101.0, 25.0));
+        p.rect_filled(f_code, 0.0, egui::Color32::WHITE);
+        p.rect_stroke(f_code, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(0xD7, 0xD7, 0xD7)), egui::StrokeKind::Inside);
+        text(p, f_code.left() + 5.0, f_code.top() + 5.0, &code, 13.0, egui::Color32::BLACK);
+        text(p, x + 12.0, top + 120.0, "Наименование:", 13.0, egui::Color32::BLACK);
+        let f_name = egui::Rect::from_min_size(egui::pos2(x + 106.0, top + 110.0), egui::vec2(416.0, 31.0));
+        p.rect_filled(f_name, 0.0, egui::Color32::WHITE);
+        let focused = self.field_focus == 3;
+        p.rect_stroke(
+            f_name,
+            0.0,
+            egui::Stroke::new(if focused { 2.0 } else { 1.0 }, if focused { FOCUS_YELLOW } else { egui::Color32::from_rgb(0xD7, 0xD7, 0xD7) }),
+            egui::StrokeKind::Inside,
+        );
+        let shown = if focused { self.field_buf.clone() } else { name.clone() };
+        if focused {
+            let tw = (shown.chars().count() as f32) * 7.5 + 10.0;
+            p.rect_filled(
+                egui::Rect::from_min_size(egui::pos2(f_name.left() + 7.0, f_name.top() + 7.0), egui::vec2(tw, 17.0)),
+                0.0,
+                egui::Color32::from_rgb(0x53, 0x6A, 0xC2),
+            );
+            text(p, f_name.left() + 7.0, f_name.top() + 7.0, &shown, 13.0, egui::Color32::WHITE);
+        } else {
+            text(p, f_name.left() + 7.0, f_name.top() + 7.0, &shown, 13.0, egui::Color32::BLACK);
+        }
+        if clicked {
+            if let Some(pos) = pointer {
+                if b_primary.contains(pos) {
+                    let focused = self.field_focus == 3;
+                    let was_new = self
+                        .session
+                        .item
+                        .as_ref()
+                        .map(|i| i.is_new)
+                        .unwrap_or(false);
+                    let new_name = self.field_buf.clone();
+                    if focused && self.session.item.is_some() {
+                        let _ = self
+                            .session
+                            .item_set_field("Наименование", Value::String(new_name.clone()));
+                    }
+                    if self.session.item.is_some() {
+                        let _ = self.session.write_item_and_close();
+                    }
+                    if was_new && focused {
+                        self.toast_lines = Some(("Создание:".to_string(), new_name, now));
+                    }
+                    self.field_focus = 0;
+                    self.field_buf.clear();
+                    return;
+                }
+                if icon_close.contains(pos) {
+                    self.session.close_item_without_save();
+                    self.field_focus = 0;
+                    self.field_buf.clear();
+                    return;
+                }
+                if f_name.contains(pos) {
+                    self.field_focus = 3;
+                    self.field_buf = name.clone();
+                    self.editing = false;
+                    return;
+                }
+            }
+        }
+    }
+
+    // ---- docList filter dropdown (▽▾) --------------------------------------
+    // Measured live by agent-b @1024x768: x 680-1022 (right-aligned, width 343),
+    // y 223-383. White fill, 1px #A0A0A0 border, first row highlighted #FACC1F
+    // (h30), row pitch 31, no checkmarks; items 3 and 5 carry magnifier icons.
+    fn draw_filter_menu(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, pointer: Option<egui::Pos2>, clicked: bool) {
+        let cmd_y = base.y + CONTENT_Y + 52.0;
+        // y=223 relative to cmd_y=204 as measured; right edge at window right - 1
+        let mr = egui::Rect::from_min_size(
+            egui::pos2(base.x + w - 1.0 - 343.0, cmd_y + 19.0),
+            egui::vec2(343.0, 161.0),
+        );
+        p.rect_filled(mr, 0.0, egui::Color32::WHITE);
+        p.rect_stroke(mr, 0.0, egui::Stroke::new(1.0, MENU_BORDER), egui::StrokeKind::Inside);
+        let l = mr.left();
+        let r = mr.right();
+        let black = egui::Color32::BLACK;
+        let mut y = mr.top() + 1.0;
+        let mut enabled_rows: Vec<egui::Rect> = Vec::new();
+        // 1: counter at left, text after (highlighted on open, h30)
+        let r1 = egui::Rect::from_min_size(egui::pos2(l + 1.0, y), egui::vec2(mr.width() - 2.0, 30.0));
+        p.rect_filled(r1, 0.0, FOCUS_YELLOW);
+        text(p, l + 8.0, y + 7.0, "(0)", 13.0, black);
+        text(p, l + 34.0, y + 7.0, "Установить период…", 13.0, black);
+        enabled_rows.push(r1);
+        y += 30.0;
+        // 2
+        let r2 = egui::Rect::from_min_size(egui::pos2(l + 1.0, y), egui::vec2(mr.width() - 2.0, 31.0));
+        text(p, l + 8.0, y + 8.0, "Найти: дата", 13.0, black);
+        enabled_rows.push(r2);
+        y += 31.0;
+        // 3: magnifier icon in the left gutter
+        let r3 = egui::Rect::from_min_size(egui::pos2(l + 1.0, y), egui::vec2(mr.width() - 2.0, 31.0));
+        menu_icon(p, egui::Rect::from_min_size(egui::pos2(l + 7.0, y + 8.0), egui::vec2(16.0, 16.0)), Icon::Search, black);
+        text(p, l + 30.0, y + 8.0, "Расширенный поиск", 13.0, black);
+        enabled_rows.push(r3);
+        y += 31.0;
+        // separator
+        p.line_segment([egui::pos2(l + 1.0, y + 1.0), egui::pos2(r - 1.0, y + 1.0)], egui::Stroke::new(1.0, MENU_SEP));
+        y += 3.0;
+        // 4: history (disabled)
+        text(p, l + 8.0, y + 8.0, "История поиска: Пока история пустая", 13.0, egui::Color32::from_rgb(0xA6, 0xA6, 0xA6));
+        y += 31.0;
+        // separator
+        p.line_segment([egui::pos2(l + 1.0, y + 1.0), egui::pos2(r - 1.0, y + 1.0)], egui::Stroke::new(1.0, MENU_SEP));
+        y += 3.0;
+        // 5: cancel search (disabled, magnifier icon, right-aligned shortcut)
+        let gray = egui::Color32::from_rgb(0x99, 0x99, 0x99);
+        menu_icon(p, egui::Rect::from_min_size(egui::pos2(l + 7.0, y + 8.0), egui::vec2(16.0, 16.0)), Icon::Search, gray);
+        text(p, l + 30.0, y + 8.0, "Отменить поиск", 13.0, gray);
+        p.text(
+            egui::pos2(r - 8.0, y + 8.0),
+            egui::Align2::RIGHT_TOP,
+            "Ctrl+Q",
+            egui::FontId::proportional(12.0),
+            gray,
+        );
+
+        if clicked {
+            if let Some(pt) = pointer {
+                // click outside (incl. the ▽▾ button itself -> toggle) closes
+                if !mr.contains(pt) {
+                    self.doc_filter_menu = false;
+                    return;
+                }
+                // enabled item: just closes (no action measured in live)
+                for rr in enabled_rows {
+                    if rr.contains(pt) {
+                        self.doc_filter_menu = false;
+                        return;
+                    }
+                }
+                // disabled rows / padding: no action, menu stays open
+            }
+        }
+    }
+
+    // ---- "Еще" dropdown menu overlay ----------------------------------------
+    // Modal: drawn above all other UI; underlying clicks are suppressed while
+    // open (ui() passes clicked=false to the forms). Handles its own clicks.
+    fn draw_menu(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h: f32, pointer: Option<egui::Pos2>, clicked: bool) {
+        let kind = match self.menu {
+            Some(k) => k,
+            None => return,
+        };
+        let entries = menu_entries(kind);
+        let content_h = menu_content_h(entries);
+        let mr = menu_rect(kind, base, w, h, content_h);
+        p.rect_filled(mr, 0.0, egui::Color32::WHITE);
+        p.rect_stroke(mr, 0.0, egui::Stroke::new(1.0, MENU_BORDER), egui::StrokeKind::Inside);
+        // interior inside the 1px border + 1px white padding ring
+        let interior = mr.shrink(2.0);
+        let overflow = content_h > interior.height() + 0.5;
+        let viewport = if overflow {
+            egui::Rect::from_min_max(
+                egui::pos2(interior.left(), interior.top() + MENU_STRIP_H),
+                egui::pos2(interior.right(), interior.bottom() - MENU_STRIP_H),
+            )
+        } else {
+            interior
+        };
+        let max_scroll = (content_h - viewport.height()).max(0.0);
+        self.menu_scroll = self.menu_scroll.clamp(0.0, max_scroll);
+        let cp = p.with_clip_rect(viewport);
+
+        let mut y = viewport.top() - self.menu_scroll;
+        let mut item_rects: Vec<(usize, egui::Rect)> = Vec::new();
+        let mut hover: Option<usize> = None;
+        for (i, e) in entries.iter().enumerate() {
+            if e.sep {
+                let ly = y + MENU_SEP_H / 2.0;
+                if ly >= viewport.top() && ly <= viewport.bottom() {
+                    cp.line_segment(
+                        [egui::pos2(interior.left(), ly), egui::pos2(interior.right(), ly)],
+                        egui::Stroke::new(1.0, MENU_SEP),
+                    );
+                }
+                y += MENU_SEP_H;
+                continue;
+            }
+            let r = egui::Rect::from_min_size(egui::pos2(interior.left(), y), egui::vec2(interior.width(), MENU_ROW_H));
+            item_rects.push((i, r));
+            if let Some(pt) = pointer {
+                if r.contains(pt) && viewport.contains(pt) {
+                    hover = Some(i);
+                }
+            }
+            y += MENU_ROW_H;
+        }
+        if let Some(hv) = hover {
+            self.menu_hover = Some(hv);
+        }
+        for (i, r) in &item_rects {
+            let e = &entries[*i];
+            let hl = self.menu_hover == Some(*i);
+            if hl {
+                cp.rect_filled(*r, 0.0, FOCUS_YELLOW);
+            }
+            let col = if e.disabled { MENU_DISABLED } else { egui::Color32::BLACK };
+            let ir = egui::Rect::from_min_size(
+                egui::pos2(r.left() + 6.0, r.top() + (MENU_ROW_H - 16.0) / 2.0),
+                egui::vec2(16.0, 16.0),
+            );
+            menu_icon(&cp, ir, e.icon, col);
+            cp.text(
+                egui::pos2(r.left() + 28.0, r.top() + 7.0),
+                egui::Align2::LEFT_TOP,
+                e.label,
+                egui::FontId::proportional(13.0),
+                col,
+            );
+            if e.submenu {
+                cp.text(
+                    egui::pos2(r.right() - 9.0, r.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    "▶",
+                    egui::FontId::proportional(9.0),
+                    egui::Color32::BLACK,
+                );
+            }
+            if !e.hint.is_empty() {
+                cp.text(
+                    egui::pos2(r.right() - 8.0, r.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    e.hint,
+                    egui::FontId::proportional(12.0),
+                    if e.disabled { MENU_DISABLED } else { MENU_HINT },
+                );
+            }
+        }
+        // #EEEEEE scroll-arrow strips when content overflows
+        if overflow {
+            for up in [true, false] {
+                let top = if up { interior.top() } else { interior.bottom() - MENU_STRIP_H };
+                let sr = egui::Rect::from_min_size(egui::pos2(interior.left(), top), egui::vec2(interior.width(), MENU_STRIP_H));
+                p.rect_filled(sr, 0.0, MENU_STRIP);
+                let can = if up { self.menu_scroll > 0.0 } else { self.menu_scroll < max_scroll };
+                p.text(
+                    sr.center(),
+                    egui::Align2::CENTER_CENTER,
+                    if up { "▲" } else { "▼" },
+                    egui::FontId::proportional(9.0),
+                    if can { egui::Color32::from_rgb(0x60, 0x60, 0x60) } else { egui::Color32::from_rgb(0xB5, 0xB5, 0xB5) },
+                );
+            }
+        }
+
+        if clicked {
+            if let Some(pt) = pointer {
+                // click outside (incl. the "Еще" button itself -> toggle) closes
+                if !mr.contains(pt) {
+                    self.menu = None;
+                    return;
+                }
+                for (i, r) in item_rects {
+                    if r.contains(pt) && viewport.contains(pt) {
+                        let (disabled, action) = (entries[i].disabled, entries[i].action);
+                        if disabled {
+                            return; // disabled: no action, menu stays open
+                        }
+                        self.menu = None;
+                        self.activate_menu_item(action);
+                        return;
+                    }
+                }
+                return; // inside menu but not on an item (separator/padding)
+            }
+        }
+    }
+
+    fn activate_menu_item(&mut self, action: MAct) {
+        match action {
+            MAct::Create => {
+                self.create_doc_gui();
+            }
+            MAct::Add => {
+                let _ = self.session.item_add_row("Товары");
+                self.sync_dirty();
+            }
+            MAct::PostClose => {
+                if self.session.item.is_some() {
+                    let _ = self.session.post_item_and_close();
+                } else {
+                    let _ = self.session.apply_op("enterprise.docPostClose", "", "");
+                }
+                self.doc_dirty = false;
+                self.close_confirm = false;
+                self.editing = false;
+                self.picker_open = false;
+            }
+            MAct::Write => {
+                let _ = self.session.write_item();
+                self.sync_dirty();
+            }
+            MAct::Post => {
+                let _ = self.session.post_item();
+                self.sync_dirty();
+            }
+            MAct::None => {}
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let rect = ui.max_rect();
+        ui.painter().rect_filled(rect, 0.0, egui::Color32::WHITE);
+        let p = ui.painter().clone();
+        let x = rect.left();
+        let y = rect.top();
+        let w = rect.width();
+        let ctx = ui.ctx().clone();
+        // "Еще" menu is a modal overlay: while open, underlying clicks are
+        // suppressed and the wheel scrolls the menu content instead.
+        let menu_open = self.menu.is_some();
+        let overlay_open = menu_open || self.doc_filter_menu;
+        self.handle_keys(&ctx);
+        let pointer = ctx.input(|i| i.pointer.latest_pos());
+        let clicked_raw = ctx.input(|i| i.pointer.primary_clicked());
+        let now = ui.ctx().input(|i| i.time);
+        let dbl_clicked = ctx.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
+        if menu_open {
+            if let (Some(k), Some(pt)) = (self.menu, pointer) {
+                let entries = menu_entries(k);
+                let mr = menu_rect(k, egui::pos2(rect.left(), rect.top()), rect.width(), rect.height(), menu_content_h(entries));
+                if mr.contains(pt) {
+                    let dy = ctx.input(|i| i.smooth_scroll_delta.y);
+                    if dy != 0.0 {
+                        self.menu_scroll -= dy;
+                    }
+                }
+            }
+        }
+        let mut clicked = clicked_raw && !overlay_open;
+        // Calendar popup is modal for clicks: an outside click only closes it.
+        // While the year list is open it also covers its (taller) floating rect.
+        if self.calendar_open && clicked {
+            if let Some(pt) = pointer {
+                let cal = calendar_rect(egui::pos2(x, y));
+                let modal = if self.cal_year_list {
+                    cal.union(year_list_rect(cal).expand(3.0))
+                } else {
+                    cal
+                };
+                if !modal.contains(pt) {
+                    self.calendar_open = false;
+                    self.cal_year_list = false;
+                    clicked = false;
+                }
+            }
+        }
+
+        if self.mode_designer {
+            self.draw_designer(&p, rect, &ctx, pointer, clicked, now);
+            return;
+        }
+
+        // title bar
+        p.rect_filled(
+            egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, TITLE_H)),
+            0.0,
+            TITLE_FILL,
+        );
+        p.line_segment(
+            [egui::pos2(x, y + TITLE_H), egui::pos2(x + w, y + TITLE_H)],
+            egui::Stroke::new(1.0, TITLE_BORDER),
+        );
+        let kind_name = self.session.kind().to_string();
+        let caption = if kind_name.is_empty() {
+            "Конфигурация (1С:Предприятие, учебная версия)".to_string()
+        } else {
+            format!(
+                "{} - Конфигурация (1С:Предприятие, учебная версия)",
+                self.session.title()
+            )
+        };
+        text(&p, x + 92.0, y + 7.0, &caption, 14.0, egui::Color32::BLACK);
+        // main search box (title bar): right edge at x+w-237, width 298, y+4, h=22
+        // (measured live 1920x1080: x=1385..1683, y=4..26)
+        let title_search = egui::Rect::from_min_size(
+            egui::pos2(x + w - 237.0 - 298.0, y + 4.0),
+            egui::vec2(298.0, 22.0),
+        );
+        searchbox_title(&p, title_search);
+        // right-side title icons between search box and window buttons:
+        // bell, history/clock, star, hamburger (ends at x+w-115, before w-84)
+        for (i, glyph) in ["◔", "↺", "☆", "☰"].iter().enumerate() {
+            text(&p, x + w - 237.0 + (i as f32) * 34.0, y + 7.0, glyph, 14.0, egui::Color32::BLACK);
+        }
+        // custom window buttons (borderless mode): min / max / close at right edge of title bar
+        let btn_min = egui::Rect::from_min_size(egui::pos2(x + w - 84.0, y), egui::vec2(28.0, TITLE_H));
+        let btn_max = egui::Rect::from_min_size(egui::pos2(x + w - 56.0, y), egui::vec2(28.0, TITLE_H));
+        let btn_close = egui::Rect::from_min_size(egui::pos2(x + w - 28.0, y), egui::vec2(28.0, TITLE_H));
+        for (r, g) in [(&btn_min, "−"), (&btn_max, "□"), (&btn_close, "✕")] {
+            p.text(r.center(), egui::Align2::CENTER_CENTER, g, egui::FontId::proportional(14.0), egui::Color32::BLACK);
+        }
+        let mut title_handled = false;
+        if clicked {
+            if let Some(pos) = pointer {
+                if btn_close.contains(pos) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    title_handled = true;
+                } else if btn_max.contains(pos) {
+                    self.maximized = !self.maximized;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(self.maximized));
+                    title_handled = true;
+                } else if btn_min.contains(pos) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    title_handled = true;
+                } else if pos.y >= y && pos.y < y + TITLE_H && pos.x < x + w - 84.0 && pos.x < x + w - 237.0 && !title_search.contains(pos) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    title_handled = true;
+                }
+            }
+        }
+
+        // sections band
+        p.rect_filled(
+            egui::Rect::from_min_size(egui::pos2(x, y + TITLE_H), egui::vec2(w, SECTIONS_H)),
+            0.0,
+            TITLE_FILL,
+        );
+        let tab0 = egui::Rect::from_min_size(egui::pos2(x, y + TITLE_H), egui::vec2(142.0, SECTIONS_H));
+        let tab1 =
+            egui::Rect::from_min_size(egui::pos2(x + 142.0, y + TITLE_H), egui::vec2(137.0, SECTIONS_H));
+        if self.session.sel_tab == 0 {
+            p.rect_filled(tab0, 0.0, BAND_FILL);
+        }
+        if self.session.sel_tab == 1 {
+            p.rect_filled(tab1, 0.0, BAND_FILL);
+        }
+        p.line_segment(
+            [egui::pos2(x, y + TITLE_H + SECTIONS_H - 1.0), egui::pos2(x + w, y + TITLE_H + SECTIONS_H - 1.0)],
+            egui::Stroke::new(1.0, SECT_BORDER),
+        );
+        text(&p, x + 72.0, y + TITLE_H + 26.0, "Главное", 14.0, egui::Color32::BLACK);
+        if self.session.sel_tab == 0 {
+            p.line_segment(
+                [egui::pos2(x + 72.0, y + TITLE_H + 44.0), egui::pos2(x + 124.0, y + TITLE_H + 44.0)],
+                egui::Stroke::new(1.0, egui::Color32::BLACK),
+            );
+        }
+        p.circle_filled(
+            egui::pos2(x + 142.0 + 28.0, y + TITLE_H + 34.0),
+            12.0,
+            egui::Color32::from_rgb(0xFF, 0xC7, 0x33),
+        );
+        text(&p, x + 142.0 + 62.0, y + TITLE_H + 26.0, "Основная", 14.0, egui::Color32::BLACK);
+        if self.session.sel_tab == 1 {
+            p.line_segment(
+                [egui::pos2(x + 204.0, y + TITLE_H + 44.0), egui::pos2(x + 262.0, y + TITLE_H + 44.0)],
+                egui::Stroke::new(1.0, egui::Color32::BLACK),
+            );
+        }
+
+        // command band
+        let band_y = y + TITLE_H + SECTIONS_H;
+        p.rect_filled(
+            egui::Rect::from_min_size(egui::pos2(x, band_y), egui::vec2(w, BAND_H)),
+            0.0,
+            BAND_FILL,
+        );
+        p.line_segment(
+            [egui::pos2(x, band_y + BAND_H - 2.0), egui::pos2(x + w, band_y + BAND_H - 2.0)],
+            egui::Stroke::new(1.0, egui::Color32::from_gray(160)),
+        );
+        let link1 = egui::Rect::from_min_size(egui::pos2(x + 18.0, band_y + 16.0), egui::vec2(52.0, 22.0));
+        let link2 = egui::Rect::from_min_size(egui::pos2(x + 86.0, band_y + 16.0), egui::vec2(110.0, 22.0));
+        if self.session.sel_tab == 1 {
+            text(&p, x + 18.0, band_y + 16.0, "Заказы", 14.0, egui::Color32::BLACK);
+            text(&p, x + 86.0, band_y + 16.0, "Номенклатура", 14.0, egui::Color32::BLACK);
+        }
+
+        // clicks: tabs + band links (before forms, which handle their own clicks)
+        let mut handled = title_handled;
+        if clicked {
+            if let Some(pos) = pointer {
+                if tab0.contains(pos) {
+                    self.session.go_home();
+                    self.editing = false;
+                    self.picker_open = false;
+                    self.close_confirm = false;
+                    self.doc_dirty = false;
+                    self.field_focus = 0;
+                    self.field_buf.clear();
+                    self.calendar_open = false;
+                    handled = true;
+                } else if tab1.contains(pos) {
+                    self.session.sel_tab = 1;
+                    handled = true;
+                } else if self.session.sel_tab == 1 && link1.contains(pos) {
+                    let _ = self.session.apply_op("enterprise.openSection", "", "Заказы");
+                    self.editing = false;
+                    self.picker_open = false;
+                    self.close_confirm = false;
+                    self.doc_dirty = false;
+                    self.calendar_open = false;
+                    handled = true;
+                } else if self.session.sel_tab == 1 && link2.contains(pos) {
+                    let _ = self.session.apply_op("enterprise.openSection", "", "Номенклатура");
+                    self.editing = false;
+                    self.picker_open = false;
+                    self.field_focus = 0;
+                    self.field_buf.clear();
+                    handled = true;
+                }
+            }
+        }
+
+        // content form
+        match self.session.kind().to_string().as_str() {
+            "docList" => self.draw_doc_list(&p, egui::pos2(x, y), w, pointer, clicked && !handled, dbl_clicked, now),
+            "docItem" => self.draw_doc_item(&p, egui::pos2(x, y), w, pointer, clicked && !handled && !self.close_confirm, dbl_clicked),
+            "catalogList" => self.draw_catalog_list(&p, egui::pos2(x, y), w, pointer, clicked && !handled, dbl_clicked, now),
+            "catalogItem" => self.draw_catalog_item(&p, egui::pos2(x, y), w, pointer, clicked && !handled, now),
+            _ => {}
+        }
+
+        if self.pickall_open {
+            self.draw_pickall(&p, egui::pos2(x, y), w, rect.height(), pointer, clicked && !handled);
+        }
+        if self.del_confirm {
+            self.draw_delete_confirm(&p, egui::pos2(x, y), w, rect.height(), pointer, clicked && !handled);
+        }
+        if self.close_confirm {
+            self.draw_close_confirm(&p, egui::pos2(x, y), w, rect.height(), pointer, clicked && !handled);
+        }
+
+        // transient toast (C# clone Enterprise.cs): white 290x76 at right-300/bottom-92,
+        // border #FFC733, "ⓘ" glyph, first line black, second line blue #1A64C8, expires after 4s
+        if let Some((line1, line2, start)) = self.toast_lines.clone() {
+            if now - start >= 4.0 {
+                self.toast_lines = None;
+            } else {
+                let remaining = 4.0 - (now - start);
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining.max(0.0)));
+                let tr = egui::Rect::from_min_size(
+                    egui::pos2(x + w - 300.0, rect.bottom() - 92.0),
+                    egui::vec2(290.0, 76.0),
+                );
+                p.rect_filled(tr, 0.0, egui::Color32::WHITE);
+                p.rect_stroke(tr, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(0xFF, 0xC7, 0x33)), egui::StrokeKind::Inside);
+                text(&p, tr.left() + 12.0, tr.top() + 10.0, "ⓘ", 13.0, egui::Color32::BLACK);
+                text(&p, tr.left() + 44.0, tr.top() + 12.0, &line1, 13.0, egui::Color32::BLACK);
+                text(&p, tr.left() + 44.0, tr.top() + 12.0 + 18.0, &line2, 13.0, egui::Color32::from_rgb(0x1A, 0x64, 0xC8));
+            }
+        }
+
+        // "Еще" dropdown menu: topmost modal overlay (above forms and dialogs)
+        if menu_open {
+            self.draw_menu(&p, egui::pos2(x, y), w, rect.height(), pointer, clicked_raw);
+        }
+        // docList filter dropdown: same modal overlay layer
+        if self.doc_filter_menu {
+            self.draw_filter_menu(&p, egui::pos2(x, y), w, pointer, clicked_raw);
+        }
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1438.0, 753.0])
+            .with_decorations(false),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Конфигурация (1С:Предприятие, учебная версия) — Rust clone",
+        options,
+        Box::new(|cc| {
+            register_arial(cc);
+            Ok(Box::new(App::default()))
+        }),
+    )
+}

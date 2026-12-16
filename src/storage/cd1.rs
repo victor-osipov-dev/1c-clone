@@ -1,0 +1,821 @@
+//! Reader for 1C:Enterprise file infobase `1Cv8.1CD`.
+//!
+//! Format notes (verified against the demo infobase copy, 8.3.8.0, 8192-byte pages):
+//! * file header 24 bytes: `1CDBMSV8`, version 4 bytes, total pages u32 @12,
+//!   page size u32 @20 (8.3.8.0 only);
+//! * objects: signature `1C FD`, fat level u16 @2, length u64 @16, FAT entries u32
+//!   from @24; fat level 0 lists data pages directly, fat level 1 lists FAT pages;
+//! * root object page 2 stores table descriptions as 256-byte blob chains
+//!   (`next:u32, size:i16, data[250]`); blob offset 1 starts the root directory
+//!   (`locale[32]`, tables_count i32, offsets i32[]);
+//! * table description lists fields `{"Name","Type",null,length,precision,"CS"|"CI"}`
+//!   and `{"Files",data_page,blob_page,index_page}`. Row layout starts at offset 1,
+//!   or 17 when an `RV` version field exists (its 16 bytes sit at offset 1..17);
+//! * value encodings: `B` raw bytes, `L` 1 byte bool, `N` packed BCD nibbles
+//!   (first nibble sign: 0 = negative, 1 = positive), `NVC` u16 char count +
+//!   UTF-16LE, `NC` fixed UTF-16LE, `DT` 7 bytes BCD `YYYYMMDDHHMMSS`,
+//!   `RV` four i32 numbers, `NT`/`I` 8-byte blob reference (offset,size) into the
+//!   table blob object;
+//! * optional NULL prefix byte for fields with the null flag (0 = NULL).
+
+use std::fmt;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Cd1Error {
+    Io(String),
+    BadSignature(Vec<u8>),
+    UnsupportedVersion(String),
+    Truncated,
+    BadTableDescription(String),
+    BadValue(String),
+}
+
+impl fmt::Display for Cd1Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Cd1Error::Io(s) => write!(f, "io error: {}", s),
+            Cd1Error::BadSignature(s) => write!(f, "not a 1CD object (signature {:02X?})", s),
+            Cd1Error::UnsupportedVersion(v) => write!(f, "unsupported 1CD format version {}", v),
+            Cd1Error::Truncated => write!(f, "unexpected end of file"),
+            Cd1Error::BadTableDescription(s) => write!(f, "bad table description: {}", s),
+            Cd1Error::BadValue(s) => write!(f, "bad value: {}", s),
+        }
+    }
+}
+
+impl std::error::Error for Cd1Error {}
+
+pub type Result<T> = std::result::Result<T, Cd1Error>;
+
+const PAGE_HEADER_SIZE: usize = 24;
+const ROOT_OBJECT_PAGE: usize = 2;
+const BLOB_CHUNK: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DateTime {
+    pub year: u16,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+}
+
+impl fmt::Display for DateTime {
+    /// 1C display form: `DD.MM.YYYY H:MM:SS` (hour without leading zero).
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{:02}.{:02}.{:04} {}:{:02}:{:02}",
+            self.day, self.month, self.year, self.hour, self.minute, self.second
+        )
+    }
+}
+
+/// BLOB reference stored inline in `NT`/`I` fields (8 bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cd1BlobRef {
+    /// Chunk offset in the table's blob object (units of 256 bytes).
+    pub chunk: u32,
+    /// Byte size of the blob.
+    pub size: u32,
+    /// True for `NT` (UTF-16LE text), false for `I` (binary).
+    pub text: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Cd1Value {
+    Null,
+    Bool(bool),
+    Number(f64),
+    Text(String),
+    Binary(Vec<u8>),
+    DateTime(DateTime),
+    Version(String),
+    Blob(Cd1BlobRef),
+}
+
+impl Cd1Value {
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            Cd1Value::Text(s) => Some(s),
+            _ => None,
+        }
+    }
+    pub fn as_number(&self) -> Option<f64> {
+        match self {
+            Cd1Value::Number(n) => Some(*n),
+            _ => None,
+        }
+    }
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Cd1Value::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+    /// Hex string of binary data (used for `_IDRREF` style values).
+    pub fn hex(&self) -> Option<String> {
+        match self {
+            Cd1Value::Binary(b) => Some(b.iter().map(|x| format!("{:02X}", x)).collect()),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldType {
+    Binary,
+    Bool,
+    Numeric,
+    TextFixed,
+    TextVar,
+    Version,
+    Number64,
+    Integer64,
+    DateTime,
+}
+
+#[derive(Debug, Clone)]
+pub struct Cd1Field {
+    pub name: String,
+    pub ftype: FieldType,
+    pub null_exists: bool,
+    pub length: u32,
+    pub precision: u32,
+    pub case_sensitive: bool,
+    /// Byte offset inside a row (including the optional null prefix byte).
+    pub data_offset: usize,
+    /// Total bytes occupied by the field in a row.
+    pub data_length: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct Cd1Table {
+    pub name: String,
+    pub fields: Vec<Cd1Field>,
+    pub data_page: u32,
+    pub blob_page: u32,
+    pub index_page: u32,
+    pub row_length: usize,
+}
+
+impl Cd1Table {
+    pub fn field(&self, name: &str) -> Option<&Cd1Field> {
+        self.fields.iter().find(|f| f.name == name)
+    }
+
+    fn parse(desc: &str) -> Result<Cd1Table> {
+        let name_start = desc
+            .find('"')
+            .ok_or_else(|| Cd1Error::BadTableDescription("no name".into()))?;
+        let name_end = desc[name_start + 1..]
+            .find('"')
+            .map(|i| name_start + 1 + i)
+            .ok_or_else(|| Cd1Error::BadTableDescription("unterminated name".into()))?;
+        let name = desc[name_start + 1..name_end].to_string();
+
+        let fields_marker = desc
+            .find("{\"Fields\"")
+            .ok_or_else(|| Cd1Error::BadTableDescription(format!("{}: no Fields", name)))?;
+        let fields_start = desc[fields_marker..]
+            .find(',')
+            .map(|i| fields_marker + i + 1)
+            .ok_or_else(|| Cd1Error::BadTableDescription("fields comma".into()))?;
+        let indexes_at = desc[fields_start..]
+            .find("{\"Indexes\"")
+            .map(|i| fields_start + i)
+            .ok_or_else(|| Cd1Error::BadTableDescription(format!("{}: no Indexes", name)))?;
+        let mut fields_block = &desc[fields_start..indexes_at];
+        // Trim the closing "}," of the Fields array if present.
+        fields_block = fields_block.trim();
+        if let Some(stripped) = fields_block.strip_suffix("},") {
+            fields_block = stripped;
+        } else if let Some(stripped) = fields_block.strip_suffix('}') {
+            fields_block = stripped;
+        }
+
+        let has_rv = fields_block
+            .lines()
+            .any(|l| l.contains("\"RV\""));
+        let mut offset: usize = if has_rv { 17 } else { 1 };
+
+        let mut fields = Vec::new();
+        for line in fields_block.lines() {
+            let line = line.trim();
+            if !line.starts_with('{') {
+                continue;
+            }
+            let (fname, ftype_code, null_flag, length, precision, cs) = parse_field_line(line)
+                .ok_or_else(|| {
+                    Cd1Error::BadTableDescription(format!("{}: bad field line {}", name, line))
+                })?;
+            let ftype = match ftype_code.as_str() {
+                "B" => FieldType::Binary,
+                "L" => FieldType::Bool,
+                "N" => FieldType::Numeric,
+                "NC" => FieldType::TextFixed,
+                "NVC" => FieldType::TextVar,
+                "RV" => FieldType::Version,
+                "NT" => FieldType::Number64,
+                "I" => FieldType::Integer64,
+                "DT" => FieldType::DateTime,
+                other => {
+                    return Err(Cd1Error::BadTableDescription(format!(
+                        "{}: unknown field type {}",
+                        name, other
+                    )))
+                }
+            };
+            let base_size = field_base_size(ftype, length)?;
+            let data_length = if null_flag { 1 + base_size } else { base_size };
+            let data_offset = if ftype == FieldType::Version {
+                1
+            } else {
+                let off = offset;
+                offset += data_length;
+                off
+            };
+            fields.push(Cd1Field {
+                name: fname,
+                ftype,
+                null_exists: null_flag,
+                length,
+                precision,
+                case_sensitive: cs,
+                data_offset,
+                data_length,
+            });
+        }
+
+        let files_marker = desc
+            .find("{\"Files\"")
+            .ok_or_else(|| Cd1Error::BadTableDescription(format!("{}: no Files", name)))?;
+        let after = &desc[files_marker + "{\"Files\"".len()..];
+        let close = after
+            .find('}')
+            .ok_or_else(|| Cd1Error::BadTableDescription("files close".into()))?;
+        let nums: Vec<u32> = after[..close]
+            .split(',')
+            .filter_map(|s| s.trim().parse::<u32>().ok())
+            .collect();
+        if nums.len() < 3 {
+            return Err(Cd1Error::BadTableDescription(format!(
+                "{}: bad Files entry",
+                name
+            )));
+        }
+
+        Ok(Cd1Table {
+            name,
+            fields,
+            data_page: nums[0],
+            blob_page: nums[1],
+            index_page: nums[2],
+            row_length: offset.max(5),
+        })
+    }
+}
+
+fn field_base_size(ftype: FieldType, length: u32) -> Result<usize> {
+    let n = match ftype {
+        FieldType::Binary => length as usize,
+        FieldType::Bool => 1,
+        FieldType::Numeric => (length as usize) / 2 + 1,
+        FieldType::TextFixed => length as usize * 2,
+        FieldType::TextVar => length as usize * 2 + 2,
+        FieldType::Version => 16,
+        FieldType::Number64 | FieldType::Integer64 => 8,
+        FieldType::DateTime => 7,
+    };
+    Ok(n)
+}
+
+/// Parse one field line `{"NAME","TYPE",null,length,precision,"CS"}`.
+fn parse_field_line(line: &str) -> Option<(String, String, bool, u32, u32, bool)> {
+    let toks: Vec<String> = line
+        .trim()
+        .trim_start_matches('{')
+        .trim_end_matches(|c| c == '}' || c == ',')
+        .split(',')
+        .map(|t| t.trim().trim_matches('"').to_string())
+        .collect();
+    if toks.len() < 6 {
+        return None;
+    }
+    Some((
+        toks[0].clone(),
+        toks[1].clone(),
+        toks[2] == "1",
+        toks[3].parse().ok()?,
+        toks[4].parse().ok()?,
+        toks[5] == "CS",
+    ))
+}
+
+#[derive(Debug, Clone)]
+pub struct Cd1Row {
+    pub bytes: Vec<u8>,
+}
+
+impl Cd1Row {
+    pub fn is_empty(&self) -> bool {
+        self.bytes.first().copied() == Some(1)
+    }
+}
+
+pub struct Cd1File {
+    data: Vec<u8>,
+    pub version: [u8; 4],
+    pub total_pages: u32,
+    pub page_size: u32,
+    pub locale: String,
+    pub tables: Vec<Cd1Table>,
+    root_obj: Vec<u8>,
+}
+
+impl Cd1File {
+    pub fn open(path: &std::path::Path) -> Result<Cd1File> {
+        let data = std::fs::read(path).map_err(|e| Cd1Error::Io(e.to_string()))?;
+        Cd1File::from_bytes(data)
+    }
+
+    pub fn from_bytes(data: Vec<u8>) -> Result<Cd1File> {
+        if data.len() < PAGE_HEADER_SIZE {
+            return Err(Cd1Error::Truncated);
+        }
+        if &data[0..8] != b"1CDBMSV8" {
+            return Err(Cd1Error::BadSignature(data[0..8].to_vec()));
+        }
+        let version = [data[8], data[9], data[10], data[11]];
+        let version_str = format!("{}.{}.{}.{}", version[0], version[1], version[2], version[3]);
+        if version_str != "8.3.8.0" && version_str != "8.2.14.0" {
+            return Err(Cd1Error::UnsupportedVersion(version_str));
+        }
+        let total_pages = u32::from_le_bytes([data[0x0C], data[0x0D], data[0x0E], data[0x0F]]);
+        let page_size = if version_str == "8.3.8.0" {
+            u32::from_le_bytes([data[0x14], data[0x15], data[0x16], data[0x17]])
+        } else {
+            4096
+        };
+        if page_size < 4096 || page_size % 4 != 0 {
+            return Err(Cd1Error::BadTableDescription(format!(
+                "bad page size {}",
+                page_size
+            )));
+        }
+
+        let mut file = Cd1File {
+            data,
+            version,
+            total_pages,
+            page_size,
+            locale: String::new(),
+            tables: Vec::new(),
+            root_obj: Vec::new(),
+        };
+        file.read_root()?;
+        Ok(file)
+    }
+
+    pub fn version_string(&self) -> String {
+        format!(
+            "{}.{}.{}.{}",
+            self.version[0], self.version[1], self.version[2], self.version[3]
+        )
+    }
+
+    fn page(&self, n: u32) -> Result<&[u8]> {
+        let start = n as usize * self.page_size as usize;
+        let end = start + self.page_size as usize;
+        if end > self.data.len() {
+            return Err(Cd1Error::Truncated);
+        }
+        Ok(&self.data[start..end])
+    }
+
+    /// Read a database object whose pages are described by the header at `page`.
+    pub fn read_object(&self, page_num: u32) -> Result<Vec<u8>> {
+        let header = self.page(page_num)?;
+        if header.len() < PAGE_HEADER_SIZE || header[0] != 0x1C || header[1] != 0xFD {
+            return Err(Cd1Error::BadSignature(header[..2.min(header.len())].to_vec()));
+        }
+        let fat_level = u16::from_le_bytes([header[2], header[3]]);
+        let length = u64::from_le_bytes([
+            header[16], header[17], header[18], header[19], header[20], header[21], header[22],
+            header[23],
+        ]) as usize;
+        let n_entries = (self.page_size as usize - PAGE_HEADER_SIZE) / 4;
+        let mut fat = Vec::with_capacity(n_entries);
+        for i in 0..n_entries {
+            let o = PAGE_HEADER_SIZE + i * 4;
+            fat.push(u32::from_le_bytes([
+                header[o],
+                header[o + 1],
+                header[o + 2],
+                header[o + 3],
+            ]));
+        }
+        let mut pages: Vec<u32> = Vec::new();
+        match fat_level {
+            0 => {
+                let need = (length + self.page_size as usize - 1) / self.page_size as usize;
+                pages.extend(fat.iter().take(need).copied());
+            }
+            1 => {
+                for ip in fat {
+                    if ip == 0 {
+                        break;
+                    }
+                    let buf = self.page(ip)?;
+                    for chunk in buf.chunks_exact(4) {
+                        let v = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                        if v == 0 {
+                            break;
+                        }
+                        pages.push(v);
+                    }
+                }
+            }
+            other => {
+                return Err(Cd1Error::BadValue(format!(
+                    "unsupported fat level {}",
+                    other
+                )))
+            }
+        }
+        let mut out = Vec::with_capacity(length);
+        for p in pages {
+            if out.len() >= length {
+                break;
+            }
+            out.extend_from_slice(self.page(p)?);
+        }
+        out.truncate(length);
+        Ok(out)
+    }
+
+    fn read_root_blob(&self, offset: usize) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut pos = offset;
+        for _ in 0..1_000_000 {
+            let start = pos
+                .checked_mul(BLOB_CHUNK)
+                .ok_or(Cd1Error::Truncated)?;
+            let end = start + BLOB_CHUNK;
+            if end > self.root_obj.len() {
+                return Err(Cd1Error::Truncated);
+            }
+            let block = &self.root_obj[start..end];
+            let next = u32::from_le_bytes([block[0], block[1], block[2], block[3]]);
+            let size = i16::from_le_bytes([block[4], block[5]]);
+            if size < 0 {
+                return Err(Cd1Error::BadValue("negative blob chunk size".into()));
+            }
+            let size = size as usize;
+            if 6 + size > block.len() {
+                return Err(Cd1Error::Truncated);
+            }
+            out.extend_from_slice(&block[6..6 + size]);
+            if next == 0 {
+                return Ok(out);
+            }
+            pos = next as usize;
+        }
+        Err(Cd1Error::BadValue("blob chain too long".into()))
+    }
+
+    fn read_root(&mut self) -> Result<()> {
+        let root = self.read_object(ROOT_OBJECT_PAGE as u32)?;
+        self.root_obj = root;
+        let dir = self.read_root_blob(1)?;
+        if dir.len() < 36 {
+            return Err(Cd1Error::Truncated);
+        }
+        let locale_raw = &dir[0..32];
+        let locale_end = locale_raw.iter().position(|&b| b == 0).unwrap_or(32);
+        self.locale = String::from_utf8_lossy(&locale_raw[..locale_end]).into_owned();
+        let count = i32::from_le_bytes([dir[32], dir[33], dir[34], dir[35]]);
+        if count < 0 || count as usize > 100_000 {
+            return Err(Cd1Error::BadValue(format!("bad table count {}", count)));
+        }
+        let count = count as usize;
+        if dir.len() < 36 + count * 4 {
+            return Err(Cd1Error::Truncated);
+        }
+        let mut offsets = Vec::with_capacity(count);
+        for i in 0..count {
+            let o = 36 + i * 4;
+            offsets.push(i32::from_le_bytes([dir[o], dir[o + 1], dir[o + 2], dir[o + 3]]) as usize);
+        }
+        for off in offsets {
+            let text = self.read_root_blob(off)?;
+            let text = String::from_utf8_lossy(&text).into_owned();
+            self.tables.push(Cd1Table::parse(&text)?);
+        }
+        Ok(())
+    }
+
+    pub fn table(&self, name: &str) -> Option<&Cd1Table> {
+        self.tables.iter().find(|t| t.name.eq_ignore_ascii_case(name))
+    }
+
+    /// All rows of a table's data object (including empty slots).
+    pub fn table_rows(&self, table: &Cd1Table) -> Result<Vec<Cd1Row>> {
+        let data = self.read_object(table.data_page)?;
+        let rl = table.row_length;
+        if rl == 0 {
+            return Ok(Vec::new());
+        }
+        let mut rows = Vec::with_capacity(data.len() / rl);
+        for chunk in data.chunks_exact(rl) {
+            rows.push(Cd1Row {
+                bytes: chunk.to_vec(),
+            });
+        }
+        Ok(rows)
+    }
+
+    /// Decode a single field of a row.
+    pub fn value(&self, table: &Cd1Table, row: &Cd1Row, field_name: &str) -> Result<Cd1Value> {
+        let field = table
+            .field(field_name)
+            .ok_or_else(|| Cd1Error::BadValue(format!("no field {}", field_name)))?;
+        if row.is_empty() {
+            return Ok(Cd1Value::Null);
+        }
+        let start = field.data_offset;
+        let end = start + field.data_length;
+        if end > row.bytes.len() {
+            return Err(Cd1Error::Truncated);
+        }
+        let mut buf = &row.bytes[start..end];
+        if field.null_exists {
+            if buf.is_empty() {
+                return Err(Cd1Error::Truncated);
+            }
+            if buf[0] == 0 {
+                return Ok(Cd1Value::Null);
+            }
+            buf = &buf[1..];
+        }
+        decode_field(field, buf)
+    }
+
+    /// Decode all fields of a row (in field order).
+    pub fn row_values(&self, table: &Cd1Table, row: &Cd1Row) -> Result<Vec<(String, Cd1Value)>> {
+        let mut out = Vec::with_capacity(table.fields.len());
+        for f in &table.fields {
+            out.push((f.name.clone(), self.value(table, row, &f.name)?));
+        }
+        Ok(out)
+    }
+
+    /// Read a blob (256-byte chunk chain) from a table's blob object.
+    pub fn read_blob_data(&self, blob_page: u32, chunk_offset: u32, size: u32) -> Result<Vec<u8>> {
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        let obj = self.read_object(blob_page)?;
+        let mut out = Vec::with_capacity(size as usize);
+        let mut pos = chunk_offset as usize;
+        for _ in 0..1_000_000 {
+            let start = pos.checked_mul(BLOB_CHUNK).ok_or(Cd1Error::Truncated)?;
+            let end = start + BLOB_CHUNK;
+            if end > obj.len() {
+                return Err(Cd1Error::Truncated);
+            }
+            let block = &obj[start..end];
+            let next = u32::from_le_bytes([block[0], block[1], block[2], block[3]]);
+            let chunk_size = i16::from_le_bytes([block[4], block[5]]);
+            if chunk_size < 0 {
+                return Err(Cd1Error::BadValue("negative blob size".into()));
+            }
+            let chunk_size = chunk_size as usize;
+            if 6 + chunk_size > block.len() {
+                return Err(Cd1Error::Truncated);
+            }
+            out.extend_from_slice(&block[6..6 + chunk_size]);
+            if out.len() >= size as usize || next == 0 {
+                break;
+            }
+            pos = next as usize;
+        }
+        out.truncate(size as usize);
+        Ok(out)
+    }
+
+    /// Resolve a blob reference value returned by [`Cd1File::value`].
+    pub fn resolve_blob(&self, table: &Cd1Table, value: &Cd1Value) -> Option<Result<Vec<u8>>> {
+        match value {
+            Cd1Value::Blob(b) => Some(self.read_blob_data(table.blob_page, b.chunk, b.size)),
+            _ => None,
+        }
+    }
+}
+
+fn decode_field(field: &Cd1Field, buf: &[u8]) -> Result<Cd1Value> {
+    match field.ftype {
+        FieldType::Binary => Ok(Cd1Value::Binary(buf.to_vec())),
+        FieldType::Bool => Ok(Cd1Value::Bool(buf.first().copied().unwrap_or(0) != 0)),
+        FieldType::Numeric => {
+            let hex: String = buf.iter().map(|b| format!("{:02X}", b)).collect();
+            let length = field.length as usize;
+            if hex.len() < length + 1 {
+                return Err(Cd1Error::BadValue("numeric field too short".into()));
+            }
+            let negative = &hex[0..1] == "0";
+            let digits = &hex[1..1 + length];
+            let precision = field.precision as usize;
+            let (int_part, frac_part) = if precision > 0 && precision <= digits.len() {
+                digits.split_at(digits.len() - precision)
+            } else {
+                (digits, "")
+            };
+            let mut s = String::new();
+            if negative {
+                s.push('-');
+            }
+            s.push_str(int_part.trim_start_matches('0'));
+            if s.is_empty() || s == "-" {
+                s.push('0');
+            }
+            if !frac_part.is_empty() {
+                s.push('.');
+                s.push_str(frac_part);
+            }
+            let n: f64 = s
+                .parse()
+                .map_err(|_| Cd1Error::BadValue(format!("bad numeric {}", s)))?;
+            Ok(Cd1Value::Number(n))
+        }
+        FieldType::TextVar => {
+            if buf.len() < 2 {
+                return Ok(Cd1Value::Text(String::new()));
+            }
+            let n = u16::from_le_bytes([buf[0], buf[1]]) as usize;
+            let need = 2 + n * 2;
+            if need > buf.len() {
+                return Err(Cd1Error::Truncated);
+            }
+            let units: Vec<u16> = buf[2..need]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            Ok(Cd1Value::Text(String::from_utf16_lossy(&units)))
+        }
+        FieldType::TextFixed => {
+            let units: Vec<u16> = buf
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            let s = String::from_utf16_lossy(&units);
+            Ok(Cd1Value::Text(s.trim_end_matches('\0').to_string()))
+        }
+        FieldType::Version => {
+            if buf.len() < 16 {
+                return Err(Cd1Error::Truncated);
+            }
+            let mut parts = Vec::new();
+            for i in 0..4 {
+                let v = i32::from_le_bytes([
+                    buf[i * 4],
+                    buf[i * 4 + 1],
+                    buf[i * 4 + 2],
+                    buf[i * 4 + 3],
+                ]);
+                parts.push(v.to_string());
+            }
+            Ok(Cd1Value::Version(parts.join(".")))
+        }
+        FieldType::Number64 | FieldType::Integer64 => {
+            if buf.len() < 8 {
+                return Err(Cd1Error::Truncated);
+            }
+            let chunk = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+            let size = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+            Ok(Cd1Value::Blob(Cd1BlobRef {
+                chunk,
+                size,
+                text: field.ftype == FieldType::Number64,
+            }))
+        }
+        FieldType::DateTime => {
+            if buf.len() < 7 {
+                return Err(Cd1Error::Truncated);
+            }
+            if buf[0] == 0 && buf[1] == 0 {
+                return Ok(Cd1Value::Null);
+            }
+            let hex: String = buf.iter().map(|b| format!("{:02X}", b)).collect();
+            // "YYYYMMDDHHMMSS" (14 BCD digits).
+            let num = |a: usize, b: usize| -> Result<u32> {
+                hex[a..b]
+                    .parse::<u32>()
+                    .map_err(|_| Cd1Error::BadValue(format!("bad date digits {}", hex)))
+            };
+            Ok(Cd1Value::DateTime(DateTime {
+                year: num(0, 4)? as u16,
+                month: num(4, 6)? as u8,
+                day: num(6, 8)? as u8,
+                hour: num(8, 10)? as u8,
+                minute: num(10, 12)? as u8,
+                second: num(12, 14)? as u8,
+            }))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_TABLE: &str = "{\"_Document56\",0,\n{\"Fields\",\n{\"_IDRREF\",\"B\",0,16,0,\"CS\"},\n{\"_VERSION\",\"RV\",0,0,0,\"CS\"},\n{\"_MARKED\",\"L\",0,0,0,\"CS\"},\n{\"_DATE_TIME\",\"DT\",0,0,0,\"CS\"},\n{\"_NUMBER\",\"NVC\",0,9,0,\"CI\"},\n{\"_POSTED\",\"L\",0,0,0,\"CS\"}\n},\n{\"Indexes\",\n{\"_IDRREFIDX\",1,\n{\"_IDRREF\",16}\n}\n},\n{\"Recordlock\",\"0\"},\n{\"Files\",421,0,422}\n}";
+
+    #[test]
+    fn parses_table_description() {
+        let t = Cd1Table::parse(SAMPLE_TABLE).unwrap();
+        assert_eq!(t.name, "_Document56");
+        assert_eq!((t.data_page, t.blob_page, t.index_page), (421, 0, 422));
+        assert_eq!(t.fields.len(), 6);
+        assert_eq!(t.fields[0].name, "_IDRREF");
+        assert_eq!(t.fields[0].data_offset, 17);
+        assert_eq!(t.fields[0].data_length, 16);
+        let ver = t.field("_VERSION").unwrap();
+        assert_eq!((ver.data_offset, ver.data_length), (1, 16));
+        let marked = t.field("_MARKED").unwrap();
+        assert_eq!((marked.data_offset, marked.data_length), (33, 1));
+        let dt = t.field("_DATE_TIME").unwrap();
+        assert_eq!((dt.data_offset, dt.data_length), (34, 7));
+        let number = t.field("_NUMBER").unwrap();
+        assert_eq!((number.data_offset, number.data_length), (41, 20));
+        assert_eq!(t.row_length, 62);
+    }
+
+    #[test]
+    fn decodes_numeric_bcd() {
+        let field = Cd1Field {
+            name: "N".into(),
+            ftype: FieldType::Numeric,
+            null_exists: false,
+            length: 10,
+            precision: 2,
+            case_sensitive: true,
+            data_offset: 0,
+            data_length: 6,
+        };
+        // positive 12345.67 -> nibbles 1 + "0001234567" + pad 0
+        let buf = [0x10, 0x00, 0x12, 0x34, 0x56, 0x70];
+        // hex = "100012345670"; digits = hex[1..11] = "0001234567"
+        match decode_field(&field, &buf).unwrap() {
+            Cd1Value::Number(n) => assert!((n - 12345.67).abs() < 1e-6),
+            other => panic!("unexpected {:?}", other),
+        }
+    }
+
+    #[test]
+    fn decodes_date_time() {
+        let field = Cd1Field {
+            name: "D".into(),
+            ftype: FieldType::DateTime,
+            null_exists: false,
+            length: 0,
+            precision: 0,
+            case_sensitive: true,
+            data_offset: 0,
+            data_length: 7,
+        };
+        let buf = [0x20, 0x26, 0x12, 0x15, 0x13, 0x19, 0x13];
+        match decode_field(&field, &buf).unwrap() {
+            Cd1Value::DateTime(d) => {
+                assert_eq!(d.to_string(), "15.12.2026 13:19:13");
+            }
+            other => panic!("unexpected {:?}", other),
+        }
+        let zero = [0u8; 7];
+        assert_eq!(decode_field(&field, &zero).unwrap(), Cd1Value::Null);
+    }
+
+    #[test]
+    fn decodes_nvc() {
+        let field = Cd1Field {
+            name: "S".into(),
+            ftype: FieldType::TextVar,
+            null_exists: false,
+            length: 9,
+            precision: 0,
+            case_sensitive: true,
+            data_offset: 0,
+            data_length: 20,
+        };
+        let mut buf = vec![0u8; 20];
+        buf[0] = 3;
+        for (i, ch) in "000".encode_utf16().enumerate() {
+            buf[2 + i * 2..4 + i * 2].copy_from_slice(&ch.to_le_bytes());
+        }
+        assert_eq!(
+            decode_field(&field, &buf).unwrap(),
+            Cd1Value::Text("000".into())
+        );
+    }
+}

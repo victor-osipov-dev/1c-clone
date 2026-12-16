@@ -1,0 +1,75 @@
+//! 1C query language engine (slice 3: negated predicates, register balance
+//! virtual tables, RIGHT JOIN).
+//!
+//! Self-contained lexer/parser/executor over `core::Db`. Sources: catalogs,
+//! documents, document tabular sections, registers, register balance virtual
+//! tables (`ОстаткиТоваров.Остатки[(Период)]`,
+//! `РегистрНакопления.ОстаткиТоваров.Остатки[(Период)]`) and INNER / LEFT /
+//! RIGHT joins (including chained joins). Supports `ВЫБРАТЬ`/`SELECT`,
+//! `РАЗЛИЧНЫЕ`/`DISTINCT`, `ПЕРВЫЕ`/`TOP`, arithmetic, aggregates
+//! (`СУММА`/`SUM`, `КОЛИЧЕСТВО`/`COUNT`, `МАКСИМУМ`/`MAX`,
+//! `МИНИМУМ`/`MIN`, `СРЕДНЕЕ`/`AVG`), `СГРУППИРОВАТЬ ПО`/`GROUP BY`,
+//! `ИМЕЮЩИЕ`/`HAVING`, `ГДЕ`/`WHERE` (with `В`/`IN`, `МЕЖДУ`/`BETWEEN`,
+//! `ПОДОБНО`/`LIKE`, `ЕСТЬ NULL`/`IS NULL`, negated infix forms),
+//! `УПОРЯДОЧИТЬ ПО`/`ORDER BY` and `АВТОУПОРЯДОЧИВАНИЕ`/`AUTOORDER`.
+//! Strings compare case-sensitively (modeled restriction); dates compare
+//! chronologically by parsed date key; LIKE is case-sensitive (modeled).
+//! FULL joins remain unsupported.
+
+mod lexer;
+mod parser;
+mod exec;
+
+use crate::core::{Db, Value};
+use std::collections::BTreeMap;
+use std::fmt;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueryError {
+    Syntax(String),
+    UnknownTable(String),
+    UnknownField(String),
+    Unsupported(String),
+}
+
+impl fmt::Display for QueryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            QueryError::Syntax(s) => write!(f, "query syntax error: {}", s),
+            QueryError::UnknownTable(s) => write!(f, "unknown table: {}", s),
+            QueryError::UnknownField(s) => write!(f, "unknown field: {}", s),
+            QueryError::Unsupported(s) => write!(f, "unsupported query: {}", s),
+        }
+    }
+}
+
+impl std::error::Error for QueryError {}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueryResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Value>>,
+}
+
+impl QueryResult {
+    /// Case-insensitive lookup of an output column index.
+    pub fn column_index(&self, name: &str) -> Option<usize> {
+        let wanted = name.to_lowercase();
+        self.columns
+            .iter()
+            .position(|c| c.to_lowercase() == wanted)
+    }
+}
+
+/// Parse and execute a 1C query against `db`.
+pub fn execute(
+    db: &Db,
+    query: &str,
+    params: &BTreeMap<String, Value>,
+) -> Result<QueryResult, QueryError> {
+    let ast = parser::parse_query(query)?;
+    exec::execute_query(db, &ast, params)
+}
+
+#[cfg(test)]
+mod tests;

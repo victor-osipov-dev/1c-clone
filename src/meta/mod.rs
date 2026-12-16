@@ -1,0 +1,143 @@
+//! Configuration metadata model.
+//!
+//! This is the logical schema of an infobase configuration: metadata objects
+//! (catalogs, documents, registers, reports...), their attributes, tabular
+//! sections, forms and modules. `core`, `forms` and `lang` operate on this model;
+//! eventually it will be produced by parsing the configuration stored in
+//! `CONFIG` of a `1Cv8.1CD` (or a `.cf` file). Until then `demo_configuration()`
+//! provides the modeled schema of the demo infobase.
+
+pub mod demo;
+pub mod loader;
+pub mod forms;
+
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ObjectKind {
+    Catalog,
+    Document,
+    Enumeration,
+    AccumulationRegister,
+    InformationRegister,
+    Report,
+    DataProcessor,
+    Constant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeDef {
+    String { length: u32 },
+    Number { length: u32, precision: u32 },
+    Date,
+    Boolean,
+    Ref { object: String },
+    Any,
+}
+
+impl TypeDef {
+    pub fn default_value(&self) -> crate::core::Value {
+        use crate::core::Value;
+        match self {
+            TypeDef::String { .. } => Value::String(String::new()),
+            TypeDef::Number { .. } => Value::Number(0.0),
+            TypeDef::Date => Value::Date(String::new()),
+            TypeDef::Boolean => Value::Bool(false),
+            TypeDef::Ref { .. } => Value::Undefined,
+            TypeDef::Any => Value::Undefined,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Attribute {
+    pub name: String,
+    pub synonym: String,
+    pub ty: TypeDef,
+    pub required: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct TabularSection {
+    pub name: String,
+    pub synonym: String,
+    pub attributes: Vec<Attribute>,
+}
+
+impl TabularSection {
+    pub fn attribute(&self, name: &str) -> Option<&Attribute> {
+        self.attributes.iter().find(|a| a.name == name)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormKind {
+    List,
+    Item,
+    Choice,
+}
+
+#[derive(Debug, Clone)]
+pub struct FormMeta {
+    pub name: String,
+    pub kind: FormKind,
+}
+
+#[derive(Debug, Clone)]
+pub struct MetadataObject {
+    pub name: String,
+    pub synonym: String,
+    pub kind: ObjectKind,
+    pub attributes: Vec<Attribute>,
+    pub tabular_sections: Vec<TabularSection>,
+    pub forms: Vec<FormMeta>,
+    /// Source text of the object module (1C built-in language). Empty if none.
+    pub module: String,
+    /// Documents only: posting is allowed.
+    pub posting: bool,
+    /// Document numbering: length of the numeric part.
+    pub number_length: u32,
+    pub number_auto: bool,
+}
+
+impl MetadataObject {
+    pub fn attribute(&self, name: &str) -> Option<&Attribute> {
+        self.attributes.iter().find(|a| a.name == name)
+    }
+    pub fn tabular_section(&self, name: &str) -> Option<&TabularSection> {
+        self.tabular_sections.iter().find(|t| t.name == name)
+    }
+    pub fn form(&self, kind: FormKind) -> Option<&FormMeta> {
+        self.forms.iter().find(|f| f.kind == kind)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Configuration {
+    pub name: String,
+    pub synonym: String,
+    pub version: String,
+    pub objects: Vec<MetadataObject>,
+    /// Ordered list of subsystem (section) names shown in the enterprise shell.
+    pub subsystems: Vec<String>,
+}
+
+impl Configuration {
+    pub fn object(&self, name: &str) -> Option<&MetadataObject> {
+        self.objects.iter().find(|o| o.name == name)
+    }
+    pub fn objects_of_kind<'a>(
+        &'a self,
+        kind: &'a ObjectKind,
+    ) -> impl Iterator<Item = &'a MetadataObject> + 'a {
+        self.objects.iter().filter(move |o| &o.kind == kind)
+    }
+    pub fn names_by_kind(&self, kind: ObjectKind) -> HashMap<String, usize> {
+        self.objects
+            .iter()
+            .filter(|o| o.kind == kind)
+            .enumerate()
+            .map(|(i, o)| (o.name.clone(), i))
+            .collect()
+    }
+}

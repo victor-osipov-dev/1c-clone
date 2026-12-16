@@ -1,0 +1,480 @@
+//! In-memory runtime database: catalogs, documents, tabular sections, posting,
+//! registers and snapshot transactions.
+//!
+//! This is the engine the GUI, headless API and the 1C language interpreter will
+//! share. A future persistence adapter mirrors it into `1Cv8.1CD` tables through
+//! [`crate::storage::Cd1File`].
+
+use super::value::{Ref, Value};
+use crate::meta::{Configuration, ObjectKind, TypeDef};
+use std::collections::BTreeMap;
+use std::fmt;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DbError {
+    ObjectNotFound(String),
+    NotACatalog(String),
+    NotADocument(String),
+    NotARegister(String),
+    DuplicateKey(String),
+    AttributeNotFound(String),
+    NotPosted(String),
+    Transaction(String),
+    Storage(String),
+}
+
+impl fmt::Display for DbError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DbError::ObjectNotFound(s) => write!(f, "object not found: {}", s),
+            DbError::NotACatalog(s) => write!(f, "not a catalog: {}", s),
+            DbError::NotADocument(s) => write!(f, "not a document: {}", s),
+            DbError::NotARegister(s) => write!(f, "not a register: {}", s),
+            DbError::DuplicateKey(s) => write!(f, "duplicate key: {}", s),
+            DbError::AttributeNotFound(s) => write!(f, "attribute not found: {}", s),
+            DbError::NotPosted(s) => write!(f, "document is not posted: {}", s),
+            DbError::Transaction(s) => write!(f, "transaction failed: {}", s),
+            DbError::Storage(s) => write!(f, "storage error: {}", s),
+        }
+    }
+}
+
+impl std::error::Error for DbError {}
+
+#[derive(Debug, Clone, Default)]
+pub struct CatalogItem {
+    pub code: String,
+    pub description: String,
+    pub attrs: BTreeMap<String, Value>,
+    pub marked: bool,
+}
+
+pub type TabularRow = BTreeMap<String, Value>;
+
+#[derive(Debug, Clone, Default)]
+pub struct DocumentObject {
+    pub number: String,
+    pub date: String,
+    pub posted: bool,
+    pub written: bool,
+    pub marked: bool,
+    pub attrs: BTreeMap<String, Value>,
+    /// Tabular section rows keyed by tabular section name.
+    pub tabular: BTreeMap<String, Vec<TabularRow>>,
+}
+
+impl DocumentObject {
+    pub fn tabular_rows(&self, section: &str) -> &[TabularRow] {
+        self.tabular.get(section).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+    pub fn tabular_rows_mut(&mut self, section: &str) -> &mut Vec<TabularRow> {
+        self.tabular.entry(section.to_string()).or_default()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Movement {
+    /// Registrar reference ("Заказы.00000001").
+    pub registrar: Ref,
+    /// Register dimensions (non-numeric attributes by metadata).
+    pub dims: BTreeMap<String, Value>,
+    /// Register resources (numeric attributes by metadata).
+    pub resources: BTreeMap<String, f64>,
+}
+
+/// Data-driven posting rule: a document tabular section writes register
+/// movements. Field names map register attribute -> document tabular attribute.
+#[derive(Debug, Clone)]
+pub struct PostingRule {
+    pub document: String,
+    pub tabular_section: String,
+    pub register: String,
+    pub dim_map: Vec<(String, String)>,
+    pub resource_map: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Db {
+    pub config: Configuration,
+    pub catalogs: BTreeMap<String, Vec<CatalogItem>>,
+    pub documents: BTreeMap<String, Vec<DocumentObject>>,
+    pub registers: BTreeMap<String, Vec<Movement>>,
+    pub posting_rules: Vec<PostingRule>,
+    next_catalog_code: BTreeMap<String, u64>,
+    next_document_number: BTreeMap<String, u64>,
+}
+
+impl Db {
+    pub fn new(config: Configuration) -> Db {
+        let mut db = Db {
+            config,
+            catalogs: BTreeMap::new(),
+            documents: BTreeMap::new(),
+            registers: BTreeMap::new(),
+            posting_rules: Vec::new(),
+            next_catalog_code: BTreeMap::new(),
+            next_document_number: BTreeMap::new(),
+        };
+        for o in &db.config.objects {
+            match o.kind {
+                ObjectKind::Catalog => {
+                    db.catalogs.insert(o.name.clone(), Vec::new());
+                    db.next_catalog_code.insert(o.name.clone(), 1);
+                }
+                ObjectKind::Document => {
+                    db.documents.insert(o.name.clone(), Vec::new());
+                    db.next_document_number.insert(o.name.clone(), 1);
+                }
+                ObjectKind::AccumulationRegister | ObjectKind::InformationRegister => {
+                    db.registers.insert(o.name.clone(), Vec::new());
+                }
+                _ => {}
+            }
+        }
+        db
+    }
+
+    /// Set the next auto-generated catalog code counter (used by the
+    /// persistence loader to continue numbering after loaded items).
+    pub(crate) fn set_next_catalog_code(&mut self, catalog: &str, next: u64) {
+        self.next_catalog_code.insert(catalog.to_string(), next);
+    }
+
+    /// Set the next auto-generated document number counter (used by the
+    /// persistence loader to continue numbering after loaded documents).
+    pub(crate) fn set_next_document_number(&mut self, doc_type: &str, next: u64) {
+        self.next_document_number.insert(doc_type.to_string(), next);
+    }
+
+    fn check_kind(&self, name: &str, kind: ObjectKind) -> Result<(), DbError> {
+        match self.config.object(name) {
+            None => Err(DbError::ObjectNotFound(name.into())),
+            Some(o) if o.kind == kind => Ok(()),
+            Some(_) => Err(match kind {
+                ObjectKind::Catalog => DbError::NotACatalog(name.into()),
+                ObjectKind::Document => DbError::NotADocument(name.into()),
+                _ => DbError::NotARegister(name.into()),
+            }),
+        }
+    }
+
+    // ---- Catalogs ---------------------------------------------------------
+
+    /// Add a catalog item. An empty `code` auto-generates the next 9-digit code.
+    pub fn create_catalog_item(
+        &mut self,
+        catalog: &str,
+        code: &str,
+        description: &str,
+    ) -> Result<Ref, DbError> {
+        self.check_kind(catalog, ObjectKind::Catalog)?;
+        let code = if code.is_empty() {
+            let n = *self.next_catalog_code.get(catalog).unwrap_or(&1);
+            self.next_catalog_code.insert(catalog.to_string(), n + 1);
+            format!("{:09}", n)
+        } else {
+            code.to_string()
+        };
+        let items = self.catalogs.get_mut(catalog).unwrap();
+        if items.iter().any(|i| i.code == code) {
+            return Err(DbError::DuplicateKey(code));
+        }
+        items.push(CatalogItem {
+            code: code.clone(),
+            description: description.to_string(),
+            attrs: BTreeMap::new(),
+            marked: false,
+        });
+        Ok(Ref::new(catalog, &code))
+    }
+
+    pub fn catalog_items(&self, catalog: &str) -> &[CatalogItem] {
+        self.catalogs.get(catalog).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+
+    pub fn catalog_item(&self, catalog: &str, code: &str) -> Option<&CatalogItem> {
+        self.catalogs.get(catalog)?.iter().find(|i| i.code == code)
+    }
+
+    pub fn catalog_item_mut(&mut self, catalog: &str, code: &str) -> Option<&mut CatalogItem> {
+        self.catalogs.get_mut(catalog)?.iter_mut().find(|i| i.code == code)
+    }
+
+    /// Delete a catalog item by code (marks nothing; removes the row).
+    pub fn delete_catalog_item(&mut self, catalog: &str, code: &str) -> Result<(), DbError> {
+        self.check_kind(catalog, ObjectKind::Catalog)?;
+        let items = self.catalogs.get_mut(catalog).unwrap();
+        let before = items.len();
+        items.retain(|i| i.code != code);
+        if items.len() == before {
+            return Err(DbError::ObjectNotFound(format!("{}.{}", catalog, code)));
+        }
+        Ok(())
+    }
+
+    // ---- Documents --------------------------------------------------------
+
+    /// Create a blank document with an auto number reserved at save time.
+    pub fn new_document(&self, doc_type: &str) -> Result<DocumentObject, DbError> {
+        self.check_kind(doc_type, ObjectKind::Document)?;
+        Ok(DocumentObject {
+            number: String::new(),
+            date: crate::app::now_date(),
+            ..Default::default()
+        })
+    }
+
+    /// Write (insert or update) a document. Empty number gets the next
+    /// 8-digit number. Returns the assigned number.
+    pub fn save_document(
+        &mut self,
+        doc_type: &str,
+        mut doc: DocumentObject,
+    ) -> Result<String, DbError> {
+        self.check_kind(doc_type, ObjectKind::Document)?;
+        if let Some(o) = self.config.object(doc_type) {
+            let len = o.number_length.max(1) as usize;
+            if doc.number.is_empty() {
+                let n = *self.next_document_number.get(doc_type).unwrap_or(&1);
+                self.next_document_number.insert(doc_type.to_string(), n + 1);
+                doc.number = format!("{:0width$}", n, width = len);
+            }
+        }
+        doc.written = true;
+        let docs = self.documents.get_mut(doc_type).unwrap();
+        let number = doc.number.clone();
+        match docs.iter_mut().find(|d| d.number == number) {
+            Some(existing) => *existing = doc,
+            None => docs.push(doc),
+        }
+        Ok(number)
+    }
+
+    pub fn documents(&self, doc_type: &str) -> &[DocumentObject] {
+        self.documents.get(doc_type).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+
+    pub fn document(&self, doc_type: &str, number: &str) -> Option<&DocumentObject> {
+        self.documents.get(doc_type)?.iter().find(|d| d.number == number)
+    }
+
+    pub fn document_mut(&mut self, doc_type: &str, number: &str) -> Option<&mut DocumentObject> {
+        self.documents.get_mut(doc_type)?.iter_mut().find(|d| d.number == number)
+    }
+
+    pub fn add_posting_rule(&mut self, rule: PostingRule) {
+        self.posting_rules.push(rule);
+    }
+
+    /// Post a saved document: mark it posted and write register movements
+    /// according to the configured posting rules.
+    pub fn post_document(&mut self, doc_type: &str, number: &str) -> Result<(), DbError> {
+        self.check_kind(doc_type, ObjectKind::Document)?;
+        let doc = match self.document(doc_type, number) {
+            Some(d) => d.clone(),
+            None => return Err(DbError::ObjectNotFound(format!("{}.{}", doc_type, number))),
+        };
+        if !doc.written {
+            return Err(DbError::NotPosted(format!("{}.{}", doc_type, number)));
+        }
+        let registrar = Ref::new(doc_type, number);
+        // Clear previous movements of this registrar (re-posting is idempotent).
+        for movements in self.registers.values_mut() {
+            movements.retain(|m| m.registrar != registrar);
+        }
+        for rule in self.posting_rules.clone() {
+            if rule.document != doc_type {
+                continue;
+            }
+            let Some(register_meta) = self.config.object(&rule.register) else {
+                continue;
+            };
+            let rows = doc.tabular_rows(&rule.tabular_section);
+            let target = self.registers.entry(rule.register.clone()).or_default();
+            for row in rows {
+                let mut dims = BTreeMap::new();
+                for (reg_attr, doc_attr) in &rule.dim_map {
+                    let v = row.get(doc_attr).cloned().unwrap_or(Value::Undefined);
+                    dims.insert(reg_attr.clone(), v);
+                }
+                let mut resources = BTreeMap::new();
+                for (reg_attr, doc_attr) in &rule.resource_map {
+                    let v = row.get(doc_attr).and_then(|v| v.as_number()).unwrap_or(0.0);
+                    resources.insert(reg_attr.clone(), v);
+                }
+                // Only register attributes defined in metadata are kept.
+                dims.retain(|k, _| register_meta.attribute(k).is_some());
+                resources.retain(|k, _| register_meta.attribute(k).is_some());
+                target.push(Movement {
+                    registrar: registrar.clone(),
+                    dims,
+                    resources,
+                });
+            }
+        }
+        if let Some(d) = self.document_mut(doc_type, number) {
+            d.posted = true;
+        }
+        Ok(())
+    }
+
+    /// Unpost: mark unposted and remove its register movements.
+    pub fn unpost_document(&mut self, doc_type: &str, number: &str) -> Result<(), DbError> {
+        self.check_kind(doc_type, ObjectKind::Document)?;
+        let registrar = Ref::new(doc_type, number);
+        for movements in self.registers.values_mut() {
+            movements.retain(|m| m.registrar != registrar);
+        }
+        match self.document_mut(doc_type, number) {
+            Some(d) => {
+                d.posted = false;
+                Ok(())
+            }
+            None => Err(DbError::ObjectNotFound(format!("{}.{}", doc_type, number))),
+        }
+    }
+
+    // ---- Registers --------------------------------------------------------
+
+    pub fn register_movements(&self, register: &str) -> &[Movement] {
+        self.registers.get(register).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+
+    /// Balance of an accumulation register grouped by its dimension values.
+    /// Returns rows keyed by "dim1|dim2|..." in metadata attribute order, with
+    /// the summed resources in the same order as the metadata attributes.
+    pub fn register_balance(&self, register: &str) -> Result<Vec<(Vec<Value>, f64)>, DbError> {
+        let meta = match self.config.object(register) {
+            Some(m) => m,
+            None => return Err(DbError::ObjectNotFound(register.into())),
+        };
+        let dims: Vec<String> = meta
+            .attributes
+            .iter()
+            .filter(|a| !matches!(a.ty, TypeDef::Number { .. }))
+            .map(|a| a.name.clone())
+            .collect();
+        let resources: Vec<String> = meta
+            .attributes
+            .iter()
+            .filter(|a| matches!(a.ty, TypeDef::Number { .. }))
+            .map(|a| a.name.clone())
+            .collect();
+        let mut acc: BTreeMap<Vec<String>, (Vec<Value>, Vec<f64>)> = BTreeMap::new();
+        for m in self.register_movements(register) {
+            let key: Vec<String> = dims
+                .iter()
+                .map(|d| m.dims.get(d).map(|v| v.to_1c_string()).unwrap_or_default())
+                .collect();
+            let values: Vec<Value> = dims
+                .iter()
+                .map(|d| m.dims.get(d).cloned().unwrap_or(Value::Undefined))
+                .collect();
+            let entry = acc.entry(key).or_insert_with(|| (values, vec![0.0; resources.len()]));
+            for (i, r) in resources.iter().enumerate() {
+                *entry.1.get_mut(i).unwrap() += m.resources.get(r).copied().unwrap_or(0.0);
+            }
+        }
+        Ok(acc
+            .into_values()
+            .map(|(vals, sums)| (vals, sums.into_iter().sum()))
+            .collect())
+    }
+
+    // ---- Transactions -----------------------------------------------------
+
+    /// Run `f` against a snapshot of the database; commit by replacing `self`,
+    /// roll back by dropping the snapshot on error.
+    pub fn transaction<R, E>(
+        &mut self,
+        f: impl FnOnce(&mut Db) -> Result<R, E>,
+    ) -> Result<R, E>
+    where
+        E: From<DbError>,
+    {
+        let mut working = self.clone();
+        match f(&mut working) {
+            Ok(r) => {
+                *self = working;
+                Ok(r)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::meta::demo::demo_configuration;
+
+    fn demo_db() -> Db {
+        let mut db = Db::new(demo_configuration());
+        db.add_posting_rule(PostingRule {
+            document: "Заказы".into(),
+            tabular_section: "Товары".into(),
+            register: "ОстаткиТоваров".into(),
+            dim_map: vec![("Номенклатура".into(), "Номенклатура".into())],
+            resource_map: vec![("Количество".into(), "Количество".into())],
+        });
+        db
+    }
+
+    #[test]
+    fn catalog_auto_code() {
+        let mut db = Db::new(demo_configuration());
+        let r1 = db.create_catalog_item("Номенклатура", "", "Демо-товар").unwrap();
+        assert_eq!(r1.key, "000000001");
+        let r2 = db.create_catalog_item("Номенклатура", "", "ДТест-товар").unwrap();
+        assert_eq!(r2.key, "000000002");
+        assert_eq!(db.catalog_items("Номенклатура").len(), 2);
+        assert_eq!(db.catalog_item("Номенклатура", "000000001").unwrap().description, "Демо-товар");
+    }
+
+    #[test]
+    fn document_numbering_posting_and_balances() {
+        let mut db = demo_db();
+        let nom = db.create_catalog_item("Номенклатура", "", "Демо-товар").unwrap();
+        let mut doc = db.new_document("Заказы").unwrap();
+        doc.date = "15.12.2026 13:19:13".into();
+        let mut row = TabularRow::new();
+        row.insert("Номенклатура".into(), Value::Ref(nom.clone()));
+        row.insert("Цена".into(), Value::Number(100.0));
+        row.insert("Количество".into(), Value::Number(2.0));
+        doc.tabular_rows_mut("Товары").push(row);
+        let number = db.save_document("Заказы", doc).unwrap();
+        assert_eq!(number, "00000001");
+        assert_eq!(db.documents("Заказы").len(), 1);
+
+        db.post_document("Заказы", &number).unwrap();
+        assert!(db.document("Заказы", &number).unwrap().posted);
+        assert_eq!(db.register_movements("ОстаткиТоваров").len(), 1);
+        let bal = db.register_balance("ОстаткиТоваров").unwrap();
+        assert_eq!(bal.len(), 1);
+        assert_eq!(bal[0].1, 2.0);
+        assert_eq!(bal[0].0[0].to_1c_string(), "000000001");
+
+        // Re-posting must not duplicate movements.
+        db.post_document("Заказы", &number).unwrap();
+        assert_eq!(db.register_movements("ОстаткиТоваров").len(), 1);
+
+        db.unpost_document("Заказы", &number).unwrap();
+        assert!(!db.document("Заказы", &number).unwrap().posted);
+        assert_eq!(db.register_movements("ОстаткиТоваров").len(), 0);
+    }
+
+    #[test]
+    fn transaction_rolls_back_on_error() {
+        let mut db = Db::new(demo_configuration());
+        let res: Result<(), DbError> = db.transaction(|tx| {
+            tx.create_catalog_item("Номенклатура", "", "A")?;
+            Err(DbError::Transaction("boom".into()))
+        });
+        assert!(res.is_err());
+        assert_eq!(db.catalog_items("Номенклатура").len(), 0);
+
+        let res: Result<Ref, DbError> = db.transaction(|tx| tx.create_catalog_item("Номенклатура", "", "B"));
+        assert!(res.is_ok());
+        assert_eq!(db.catalog_items("Номенклатура").len(), 1);
+    }
+}
