@@ -4,9 +4,9 @@
 //! # Scope
 //!
 //! The model holds what the designer can currently edit: the configuration
-//! name/synonym and the catalogs and documents with their attributes and
-//! tabular sections. Other metadata object kinds (registers, reports,
-//! enumerations...) are not modeled yet.
+//! name/synonym and the catalogs and documents with their attributes, tabular
+//! sections, forms (and form elements) and object/form modules. Other metadata
+//! object kinds (registers, reports, enumerations...) are not modeled yet.
 //!
 //! # Text format
 //!
@@ -16,10 +16,19 @@
 //! synonym Клон 1С
 //! catalog Номенклатура
 //!   synonym Номенклатура
+//!   module &НаКлиенте\\nПроцедура Тест()\\nКонецПроцедуры
 //!   attribute Наименование
 //!     synonym Наименование
 //!     type string
 //!     required false
+//!   form ФормаСписка
+//!     synonym Форма списка
+//!     kind list
+//!     module &НаСервере\\n...
+//!     element Список
+//!       kind table
+//!       data_path Список
+//!       title Список
 //! document Заказы
 //!   synonym Заказы
 //!   posting true
@@ -32,10 +41,12 @@
 //! ```
 //!
 //! Indentation is cosmetic. The first content line is the header; every other
-//! line is `<keyword> <value>`. Names and synonyms keep the rest of the line
-//! verbatim (so spaces are fine) and use `\\`, `\n` and `\r` escapes. Blank
-//! lines and `#` comments are ignored. Order of objects, attributes and
-//! tabular sections is preserved.
+//! line is `<keyword> <value>`. Names, synonyms, modules, titles and data paths
+//! keep the rest of the line verbatim (so spaces are fine) and use `\\`, `\n`
+//! and `\r` escapes. Blank lines and `#` comments are ignored. Order of
+//! objects, attributes, tabular sections, forms and form elements is preserved.
+//! Files saved before forms and modules existed still load: those sections are
+//! simply absent and default to empty.
 
 use std::fmt;
 use std::path::Path;
@@ -95,13 +106,75 @@ impl TabularDef {
     }
 }
 
+/// Kind of a form in the editable model.
+///
+/// [`FormKind::Other`] keeps a kind the designer does not know yet, so a form
+/// imported from a future metadata source is not silently reclassified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormKind {
+    Item,
+    List,
+    Choice,
+    Other(String),
+}
+
+/// Element (control) of a form.
+///
+/// `kind` is a free-form string (`table`, `field`, `group`, ...) because the
+/// real layout metadata grows new control kinds. `data_path` and `title` are
+/// optional: the 1CD layout parser does not always find them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormElementDef {
+    pub name: String,
+    pub kind: String,
+    pub data_path: Option<String>,
+    pub title: Option<String>,
+}
+
+impl FormElementDef {
+    pub fn new(name: impl Into<String>, kind: impl Into<String>) -> Self {
+        FormElementDef {
+            name: name.into(),
+            kind: kind.into(),
+            data_path: None,
+            title: None,
+        }
+    }
+}
+
+/// Form of a catalog or document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormDef {
+    pub name: String,
+    pub synonym: String,
+    pub kind: FormKind,
+    /// Source text of the form module (empty if none).
+    pub module: String,
+    pub elements: Vec<FormElementDef>,
+}
+
+impl FormDef {
+    pub fn new(name: impl Into<String>, synonym: impl Into<String>, kind: FormKind) -> Self {
+        FormDef {
+            name: name.into(),
+            synonym: synonym.into(),
+            kind,
+            module: String::new(),
+            elements: Vec::new(),
+        }
+    }
+}
+
 /// Catalog definition in the editable model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogDef {
     pub name: String,
     pub synonym: String,
+    /// Source text of the object module (empty if none).
+    pub module: String,
     pub attributes: Vec<AttrDef>,
     pub tabular_sections: Vec<TabularDef>,
+    pub forms: Vec<FormDef>,
 }
 
 /// Document definition in the editable model.
@@ -109,8 +182,11 @@ pub struct CatalogDef {
 pub struct DocumentDef {
     pub name: String,
     pub synonym: String,
+    /// Source text of the object module (empty if none).
+    pub module: String,
     pub attributes: Vec<AttrDef>,
     pub tabular_sections: Vec<TabularDef>,
+    pub forms: Vec<FormDef>,
     /// Posting is allowed for this document.
     pub posting: bool,
 }
@@ -181,22 +257,30 @@ impl std::error::Error for ModelError {}
 // Editing API
 // ---------------------------------------------------------------------------
 
-/// Common attribute/tabular access shared by catalogs and documents.
+/// Common attribute/tabular/form access shared by catalogs and documents.
 trait ObjectDef {
     fn synonym_mut(&mut self) -> &mut String;
+    fn module_mut(&mut self) -> &mut String;
     fn attributes_mut(&mut self) -> &mut Vec<AttrDef>;
     fn tabular_sections_mut(&mut self) -> &mut Vec<TabularDef>;
+    fn forms_mut(&mut self) -> &mut Vec<FormDef>;
 }
 
 impl ObjectDef for CatalogDef {
     fn synonym_mut(&mut self) -> &mut String {
         &mut self.synonym
     }
+    fn module_mut(&mut self) -> &mut String {
+        &mut self.module
+    }
     fn attributes_mut(&mut self) -> &mut Vec<AttrDef> {
         &mut self.attributes
     }
     fn tabular_sections_mut(&mut self) -> &mut Vec<TabularDef> {
         &mut self.tabular_sections
+    }
+    fn forms_mut(&mut self) -> &mut Vec<FormDef> {
+        &mut self.forms
     }
 }
 
@@ -204,11 +288,17 @@ impl ObjectDef for DocumentDef {
     fn synonym_mut(&mut self) -> &mut String {
         &mut self.synonym
     }
+    fn module_mut(&mut self) -> &mut String {
+        &mut self.module
+    }
     fn attributes_mut(&mut self) -> &mut Vec<AttrDef> {
         &mut self.attributes
     }
     fn tabular_sections_mut(&mut self) -> &mut Vec<TabularDef> {
         &mut self.tabular_sections
+    }
+    fn forms_mut(&mut self) -> &mut Vec<FormDef> {
+        &mut self.forms
     }
 }
 
@@ -247,6 +337,26 @@ fn find_tabular_mut<'a>(
         .iter_mut()
         .find(|s| s.name == name)
         .ok_or_else(|| ModelError::not_found("tabular section", name))
+}
+
+fn find_form_mut<'a>(
+    forms: &'a mut [FormDef],
+    name: &str,
+) -> Result<&'a mut FormDef, ModelError> {
+    forms
+        .iter_mut()
+        .find(|f| f.name == name)
+        .ok_or_else(|| ModelError::not_found("form", name))
+}
+
+fn find_element_mut<'a>(
+    elements: &'a mut [FormElementDef],
+    name: &str,
+) -> Result<&'a mut FormElementDef, ModelError> {
+    elements
+        .iter_mut()
+        .find(|e| e.name == name)
+        .ok_or_else(|| ModelError::not_found("form element", name))
 }
 
 impl ConfigModel {
@@ -296,8 +406,10 @@ impl ConfigModel {
         self.catalogs.push(CatalogDef {
             name,
             synonym: synonym.into(),
+            module: String::new(),
             attributes: Vec::new(),
             tabular_sections: Vec::new(),
+            forms: Vec::new(),
         });
         Ok(())
     }
@@ -347,8 +459,10 @@ impl ConfigModel {
         self.documents.push(DocumentDef {
             name,
             synonym: synonym.into(),
+            module: String::new(),
             attributes: Vec::new(),
             tabular_sections: Vec::new(),
+            forms: Vec::new(),
             posting: false,
         });
         Ok(())
@@ -618,15 +732,174 @@ impl ConfigModel {
         Ok(())
     }
 
+    // -- modules and forms --------------------------------------------------
+
+    /// Set the object module source. An empty string means "no module".
+    pub fn set_module(
+        &mut self,
+        object: &ObjectRef,
+        module: impl Into<String>,
+    ) -> Result<(), ModelError> {
+        *self.object_mut(object)?.module_mut() = module.into();
+        Ok(())
+    }
+
+    /// Object module source (empty when the object has no module).
+    pub fn module(&self, object: &ObjectRef) -> Result<&str, ModelError> {
+        match object {
+            ObjectRef::Catalog(name) => self
+                .catalog(name)
+                .map(|c| c.module.as_str())
+                .ok_or_else(|| ModelError::not_found("catalog", name)),
+            ObjectRef::Document(name) => self
+                .document(name)
+                .map(|d| d.module.as_str())
+                .ok_or_else(|| ModelError::not_found("document", name)),
+        }
+    }
+
+    /// Add a form. Form names are unique per object; element names are unique
+    /// within the form.
+    pub fn add_form(&mut self, object: &ObjectRef, form: FormDef) -> Result<(), ModelError> {
+        check_name(&form.name)?;
+        for (index, element) in form.elements.iter().enumerate() {
+            check_name(&element.name)?;
+            ensure_unique(
+                form.elements[..index].iter().map(|e| e.name.as_str()),
+                &element.name,
+                "form element",
+            )?;
+        }
+        let forms = self.object_mut(object)?.forms_mut();
+        ensure_unique(forms.iter().map(|f| f.name.as_str()), &form.name, "form")?;
+        forms.push(form);
+        Ok(())
+    }
+
+    pub fn remove_form(&mut self, object: &ObjectRef, name: &str) -> Result<(), ModelError> {
+        let forms = self.object_mut(object)?.forms_mut();
+        let pos = forms
+            .iter()
+            .position(|f| f.name == name)
+            .ok_or_else(|| ModelError::not_found("form", name))?;
+        forms.remove(pos);
+        Ok(())
+    }
+
+    pub fn rename_form(
+        &mut self,
+        object: &ObjectRef,
+        old: &str,
+        new: &str,
+    ) -> Result<(), ModelError> {
+        check_name(new)?;
+        let forms = self.object_mut(object)?.forms_mut();
+        if old != new {
+            ensure_unique(forms.iter().map(|f| f.name.as_str()), new, "form")?;
+        }
+        find_form_mut(forms, old)?.name = new.to_string();
+        Ok(())
+    }
+
+    /// Set the form module source. An empty string means "no module".
+    pub fn set_form_module(
+        &mut self,
+        object: &ObjectRef,
+        form: &str,
+        module: impl Into<String>,
+    ) -> Result<(), ModelError> {
+        find_form_mut(self.object_mut(object)?.forms_mut(), form)?.module = module.into();
+        Ok(())
+    }
+
+    pub fn add_form_element(
+        &mut self,
+        object: &ObjectRef,
+        form: &str,
+        element: FormElementDef,
+    ) -> Result<(), ModelError> {
+        check_name(&element.name)?;
+        let form = find_form_mut(self.object_mut(object)?.forms_mut(), form)?;
+        ensure_unique(
+            form.elements.iter().map(|e| e.name.as_str()),
+            &element.name,
+            "form element",
+        )?;
+        form.elements.push(element);
+        Ok(())
+    }
+
+    pub fn remove_form_element(
+        &mut self,
+        object: &ObjectRef,
+        form: &str,
+        element: &str,
+    ) -> Result<(), ModelError> {
+        let form = find_form_mut(self.object_mut(object)?.forms_mut(), form)?;
+        let pos = form
+            .elements
+            .iter()
+            .position(|e| e.name == element)
+            .ok_or_else(|| ModelError::not_found("form element", element))?;
+        form.elements.remove(pos);
+        Ok(())
+    }
+
+    pub fn rename_form_element(
+        &mut self,
+        object: &ObjectRef,
+        form: &str,
+        old: &str,
+        new: &str,
+    ) -> Result<(), ModelError> {
+        check_name(new)?;
+        let form = find_form_mut(self.object_mut(object)?.forms_mut(), form)?;
+        if old != new {
+            ensure_unique(
+                form.elements.iter().map(|e| e.name.as_str()),
+                new,
+                "form element",
+            )?;
+        }
+        find_element_mut(&mut form.elements, old)?.name = new.to_string();
+        Ok(())
+    }
+
+    pub fn set_form_element_data_path(
+        &mut self,
+        object: &ObjectRef,
+        form: &str,
+        element: &str,
+        data_path: Option<String>,
+    ) -> Result<(), ModelError> {
+        let form = find_form_mut(self.object_mut(object)?.forms_mut(), form)?;
+        find_element_mut(&mut form.elements, element)?.data_path = data_path;
+        Ok(())
+    }
+
+    pub fn set_form_element_title(
+        &mut self,
+        object: &ObjectRef,
+        form: &str,
+        element: &str,
+        title: Option<String>,
+    ) -> Result<(), ModelError> {
+        let form = find_form_mut(self.object_mut(object)?.forms_mut(), form)?;
+        find_element_mut(&mut form.elements, element)?.title = title;
+        Ok(())
+    }
+
     // -- conversion ---------------------------------------------------------
 
     /// Import the real or demo configuration into the editable model.
     ///
     /// Only catalogs and documents are imported; other object kinds are
-    /// dropped. Within an object the following `meta` fields are dropped:
-    /// attribute `role`, `forms`, `module`, `number_length`, `number_auto`,
-    /// `periodic`, and string lengths / number lengths (see [`TypeDef`]).
-    /// The configuration `version` and `subsystems` are not modeled either.
+    /// dropped. Object modules and forms are imported. Within an object the
+    /// following `meta` fields are dropped: attribute `role`, `number_length`,
+    /// `number_auto`, `periodic`, and string lengths / number lengths (see
+    /// [`TypeDef`]). `meta::FormMeta` only carries a form name and kind, so an
+    /// imported form gets an empty synonym, module and element list; the
+    /// configuration `version` and `subsystems` are not modeled either.
     pub fn from_configuration(config: &meta::Configuration) -> ConfigModel {
         let mut model = ConfigModel::new(config.name.clone(), config.synonym.clone());
         for object in &config.objects {
@@ -636,18 +909,23 @@ impl ConfigModel {
                 .iter()
                 .map(tabular_from_meta)
                 .collect();
+            let forms = object.forms.iter().map(form_from_meta).collect();
             match object.kind {
                 ObjectKind::Catalog => model.catalogs.push(CatalogDef {
                     name: object.name.clone(),
                     synonym: object.synonym.clone(),
+                    module: object.module.clone(),
                     attributes,
                     tabular_sections,
+                    forms,
                 }),
                 ObjectKind::Document => model.documents.push(DocumentDef {
                     name: object.name.clone(),
                     synonym: object.synonym.clone(),
+                    module: object.module.clone(),
                     attributes,
                     tabular_sections,
+                    forms,
                     posting: object.posting,
                 }),
                 _ => {}
@@ -660,8 +938,11 @@ impl ConfigModel {
     ///
     /// Catalogs are emitted before documents, so the original interleaved
     /// object order of an imported configuration is not restored. `version`
-    /// and `subsystems` are empty, forms/modules are empty, and object flags
-    /// other than document `posting` are reset to their defaults.
+    /// and `subsystems` are empty, and object flags other than document
+    /// `posting` are reset to their defaults. Object modules and form names and
+    /// kinds are exported; a form's synonym, module and elements cannot
+    /// round-trip because `meta::FormMeta` has no fields for them, and
+    /// [`FormKind::Other`] is mapped to the closest standard kind by name.
     pub fn to_configuration(&self) -> meta::Configuration {
         let mut objects = Vec::with_capacity(self.catalogs.len() + self.documents.len());
         for catalog in &self.catalogs {
@@ -675,8 +956,8 @@ impl ConfigModel {
                     .iter()
                     .map(tabular_to_meta)
                     .collect(),
-                forms: Vec::new(),
-                module: String::new(),
+                forms: catalog.forms.iter().map(form_to_meta).collect(),
+                module: catalog.module.clone(),
                 posting: false,
                 number_length: 0,
                 number_auto: false,
@@ -694,8 +975,8 @@ impl ConfigModel {
                     .iter()
                     .map(tabular_to_meta)
                     .collect(),
-                forms: Vec::new(),
-                module: String::new(),
+                forms: document.forms.iter().map(form_to_meta).collect(),
+                module: document.module.clone(),
                 posting: document.posting,
                 number_length: 0,
                 number_auto: false,
@@ -723,22 +1004,30 @@ impl ConfigModel {
         for catalog in &self.catalogs {
             out.push_str(&format!("catalog {}\n", escape(&catalog.name)));
             out.push_str(&format!("  synonym {}\n", escape(&catalog.synonym)));
+            write_module(&mut out, "  ", &catalog.module);
             for attribute in &catalog.attributes {
                 write_attr(&mut out, "  ", attribute);
             }
             for section in &catalog.tabular_sections {
                 write_tabular(&mut out, "  ", section);
             }
+            for form in &catalog.forms {
+                write_form(&mut out, "  ", form);
+            }
         }
         for document in &self.documents {
             out.push_str(&format!("document {}\n", escape(&document.name)));
             out.push_str(&format!("  synonym {}\n", escape(&document.synonym)));
             out.push_str(&format!("  posting {}\n", document.posting));
+            write_module(&mut out, "  ", &document.module);
             for attribute in &document.attributes {
                 write_attr(&mut out, "  ", attribute);
             }
             for section in &document.tabular_sections {
                 write_tabular(&mut out, "  ", section);
+            }
+            for form in &document.forms {
+                write_form(&mut out, "  ", form);
             }
         }
         out
@@ -832,6 +1121,53 @@ fn tabular_to_meta(section: &TabularDef) -> meta::TabularSection {
     }
 }
 
+fn form_kind_from_meta(kind: meta::FormKind) -> FormKind {
+    match kind {
+        meta::FormKind::Item => FormKind::Item,
+        meta::FormKind::List => FormKind::List,
+        meta::FormKind::Choice => FormKind::Choice,
+    }
+}
+
+/// Best-effort mapping back to `meta::FormKind`.
+///
+/// `meta::FormKind` has no "other" variant, so an unknown designer kind is
+/// matched by its (localized) name and otherwise falls back to `Item`.
+fn form_kind_to_meta(kind: &FormKind) -> meta::FormKind {
+    match kind {
+        FormKind::Item => meta::FormKind::Item,
+        FormKind::List => meta::FormKind::List,
+        FormKind::Choice => meta::FormKind::Choice,
+        FormKind::Other(name) => {
+            let lower = name.to_lowercase();
+            if lower.contains("list") || lower.contains("списк") {
+                meta::FormKind::List
+            } else if lower.contains("choice") || lower.contains("выбор") {
+                meta::FormKind::Choice
+            } else {
+                meta::FormKind::Item
+            }
+        }
+    }
+}
+
+fn form_from_meta(form: &meta::FormMeta) -> FormDef {
+    FormDef {
+        name: form.name.clone(),
+        synonym: String::new(),
+        kind: form_kind_from_meta(form.kind),
+        module: String::new(),
+        elements: Vec::new(),
+    }
+}
+
+fn form_to_meta(form: &FormDef) -> meta::FormMeta {
+    meta::FormMeta {
+        name: form.name.clone(),
+        kind: form_kind_to_meta(&form.kind),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Text format
 // ---------------------------------------------------------------------------
@@ -889,6 +1225,53 @@ fn write_tabular(out: &mut String, indent: &str, section: &TabularDef) {
     out.push_str(&format!("{indent}  synonym {}\n", escape(&section.synonym)));
     for attribute in &section.attributes {
         write_attr(out, &format!("{indent}  "), attribute);
+    }
+}
+
+fn write_module(out: &mut String, indent: &str, module: &str) {
+    if !module.is_empty() {
+        out.push_str(&format!("{indent}module {}\n", escape(module)));
+    }
+}
+
+fn write_form(out: &mut String, indent: &str, form: &FormDef) {
+    out.push_str(&format!("{indent}form {}\n", escape(&form.name)));
+    out.push_str(&format!("{indent}  synonym {}\n", escape(&form.synonym)));
+    out.push_str(&format!(
+        "{indent}  kind {}\n",
+        form_kind_to_text(&form.kind)
+    ));
+    write_module(out, &format!("{indent}  "), &form.module);
+    for element in &form.elements {
+        out.push_str(&format!("{indent}  element {}\n", escape(&element.name)));
+        out.push_str(&format!("{indent}    kind {}\n", escape(&element.kind)));
+        if let Some(data_path) = &element.data_path {
+            out.push_str(&format!("{indent}    data_path {}\n", escape(data_path)));
+        }
+        if let Some(title) = &element.title {
+            out.push_str(&format!("{indent}    title {}\n", escape(title)));
+        }
+    }
+}
+
+fn form_kind_to_text(kind: &FormKind) -> String {
+    match kind {
+        FormKind::Item => "item".to_string(),
+        FormKind::List => "list".to_string(),
+        FormKind::Choice => "choice".to_string(),
+        FormKind::Other(name) => format!("other {}", escape(name)),
+    }
+}
+
+fn form_kind_from_text(text: &str, line: usize) -> Result<FormKind, String> {
+    match text {
+        "item" => Ok(FormKind::Item),
+        "list" => Ok(FormKind::List),
+        "choice" => Ok(FormKind::Choice),
+        _ => match text.strip_prefix("other ") {
+            Some(name) => Ok(FormKind::Other(unescape(name, line)?)),
+            None => Err(line_error(line, format!("unknown form kind '{}'", text))),
+        },
     }
 }
 
@@ -1000,6 +1383,17 @@ enum Ctx {
         section: usize,
         attr: usize,
     },
+    Form {
+        catalog: bool,
+        object: usize,
+        form: usize,
+    },
+    FormElement {
+        catalog: bool,
+        object: usize,
+        form: usize,
+        element: usize,
+    },
 }
 
 impl Ctx {
@@ -1009,7 +1403,9 @@ impl Ctx {
             Ctx::Object { catalog, object }
             | Ctx::ObjectAttr { catalog, object, .. }
             | Ctx::Tabular { catalog, object, .. }
-            | Ctx::TabularAttr { catalog, object, .. } => Some((catalog, object)),
+            | Ctx::TabularAttr { catalog, object, .. }
+            | Ctx::Form { catalog, object, .. }
+            | Ctx::FormElement { catalog, object, .. } => Some((catalog, object)),
             Ctx::Root => None,
         }
     }
@@ -1028,6 +1424,24 @@ impl Ctx {
                 section,
                 ..
             } => Some((catalog, object, section)),
+            _ => None,
+        }
+    }
+
+    /// The form the current line belongs to, if any.
+    fn current_form(&self) -> Option<(bool, usize, usize)> {
+        match *self {
+            Ctx::Form {
+                catalog,
+                object,
+                form,
+            }
+            | Ctx::FormElement {
+                catalog,
+                object,
+                form,
+                ..
+            } => Some((catalog, object, form)),
             _ => None,
         }
     }
@@ -1087,8 +1501,14 @@ impl Parser {
             "catalog" => self.push_object(value, line, true)?,
             "document" => self.push_object(value, line, false)?,
             "posting" => self.set_posting(value, line)?,
+            "module" => self.set_module(value, line)?,
             "attribute" => self.push_attribute(value, line)?,
             "tabular" => self.push_tabular(value, line)?,
+            "form" => self.push_form(value, line)?,
+            "element" => self.push_element(value, line)?,
+            "kind" => self.set_kind(value, line)?,
+            "data_path" => self.set_data_path(value, line)?,
+            "title" => self.set_title(value, line)?,
             "type" => self.set_type(value, line)?,
             "required" => self.set_required(value, line)?,
             other => {
@@ -1125,6 +1545,17 @@ impl Parser {
             } => {
                 attr_at(&mut self.model, catalog, object, Some(section), attr).synonym = synonym;
             }
+            Ctx::Form {
+                catalog,
+                object,
+                form,
+            } => form_at(&mut self.model, catalog, object, form).synonym = synonym,
+            Ctx::FormElement { .. } => {
+                return Err(line_error(
+                    line,
+                    "'synonym' is not allowed inside a form element",
+                ));
+            }
         }
         Ok(())
     }
@@ -1137,8 +1568,10 @@ impl Parser {
             self.model.catalogs.push(CatalogDef {
                 name,
                 synonym: String::new(),
+                module: String::new(),
                 attributes: Vec::new(),
                 tabular_sections: Vec::new(),
+                forms: Vec::new(),
             });
             self.model.catalogs.len() - 1
         } else {
@@ -1151,8 +1584,10 @@ impl Parser {
             self.model.documents.push(DocumentDef {
                 name,
                 synonym: String::new(),
+                module: String::new(),
                 attributes: Vec::new(),
                 tabular_sections: Vec::new(),
+                forms: Vec::new(),
                 posting: false,
             });
             self.model.documents.len() - 1
@@ -1245,6 +1680,151 @@ impl Parser {
         }
     }
 
+    fn set_module(&mut self, value: &str, line: usize) -> Result<(), String> {
+        let module = unescape(value, line)?;
+        match self.ctx {
+            Ctx::Form {
+                catalog,
+                object,
+                form,
+            } => form_at(&mut self.model, catalog, object, form).module = module,
+            Ctx::FormElement { .. } => {
+                return Err(line_error(
+                    line,
+                    "'module' is not allowed inside a form element",
+                ));
+            }
+            _ => match self.ctx.current_object() {
+                Some((catalog, object)) => {
+                    *object_at(&mut self.model, catalog, object).module_mut() = module;
+                }
+                None => {
+                    return Err(line_error(
+                        line,
+                        "'module' is only allowed inside an object or form",
+                    ));
+                }
+            },
+        }
+        Ok(())
+    }
+
+    fn push_form(&mut self, value: &str, line: usize) -> Result<(), String> {
+        let name = parse_name(value, line, "form")?;
+        match self.ctx.current_object() {
+            Some((catalog, object)) => {
+                let forms = object_at(&mut self.model, catalog, object).forms_mut();
+                parse_unique(forms.iter().map(|f| f.name.as_str()), &name, "form", line)?;
+                forms.push(FormDef::new(name, "", FormKind::Item));
+                let form = forms.len() - 1;
+                self.ctx = Ctx::Form {
+                    catalog,
+                    object,
+                    form,
+                };
+                Ok(())
+            }
+            None => Err(line_error(line, "'form' is only allowed inside an object")),
+        }
+    }
+
+    fn push_element(&mut self, value: &str, line: usize) -> Result<(), String> {
+        let name = parse_name(value, line, "form element")?;
+        match self.ctx.current_form() {
+            Some((catalog, object, form_index)) => {
+                let form = form_at(&mut self.model, catalog, object, form_index);
+                parse_unique(
+                    form.elements.iter().map(|e| e.name.as_str()),
+                    &name,
+                    "form element",
+                    line,
+                )?;
+                form.elements.push(FormElementDef::new(name, ""));
+                let element = form.elements.len() - 1;
+                self.ctx = Ctx::FormElement {
+                    catalog,
+                    object,
+                    form: form_index,
+                    element,
+                };
+                Ok(())
+            }
+            None => Err(line_error(line, "'element' is only allowed inside a form")),
+        }
+    }
+
+    fn set_kind(&mut self, value: &str, line: usize) -> Result<(), String> {
+        match self.ctx {
+            Ctx::Form {
+                catalog,
+                object,
+                form,
+            } => {
+                form_at(&mut self.model, catalog, object, form).kind =
+                    form_kind_from_text(value, line)?;
+            }
+            Ctx::FormElement {
+                catalog,
+                object,
+                form,
+                element,
+            } => {
+                element_at(&mut self.model, catalog, object, form, element).kind =
+                    unescape(value, line)?;
+            }
+            _ => {
+                return Err(line_error(
+                    line,
+                    "'kind' is only allowed inside a form or form element",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn set_data_path(&mut self, value: &str, line: usize) -> Result<(), String> {
+        let data_path = unescape(value, line)?;
+        match self.ctx {
+            Ctx::FormElement {
+                catalog,
+                object,
+                form,
+                element,
+            } => {
+                element_at(&mut self.model, catalog, object, form, element).data_path =
+                    Some(data_path);
+            }
+            _ => {
+                return Err(line_error(
+                    line,
+                    "'data_path' is only allowed inside a form element",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn set_title(&mut self, value: &str, line: usize) -> Result<(), String> {
+        let title = unescape(value, line)?;
+        match self.ctx {
+            Ctx::FormElement {
+                catalog,
+                object,
+                form,
+                element,
+            } => {
+                element_at(&mut self.model, catalog, object, form, element).title = Some(title);
+            }
+            _ => {
+                return Err(line_error(
+                    line,
+                    "'title' is only allowed inside a form element",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn set_type(&mut self, value: &str, line: usize) -> Result<(), String> {
         let ty = type_from_text(value, line)?;
         match self.ctx {
@@ -1331,6 +1911,28 @@ fn attr_at(
         (false, Some(section)) => {
             &mut model.documents[object].tabular_sections[section].attributes[attr]
         }
+    }
+}
+
+fn form_at(model: &mut ConfigModel, catalog: bool, object: usize, form: usize) -> &mut FormDef {
+    if catalog {
+        &mut model.catalogs[object].forms[form]
+    } else {
+        &mut model.documents[object].forms[form]
+    }
+}
+
+fn element_at(
+    model: &mut ConfigModel,
+    catalog: bool,
+    object: usize,
+    form: usize,
+    element: usize,
+) -> &mut FormElementDef {
+    if catalog {
+        &mut model.catalogs[object].forms[form].elements[element]
+    } else {
+        &mut model.documents[object].forms[form].elements[element]
     }
 }
 
@@ -1739,7 +2341,10 @@ mod tests {
                 precision: 2
             }
         );
-        assert!(catalog.forms.is_empty());
+        assert_eq!(catalog.forms.len(), 2);
+        assert_eq!(catalog.forms[0].name, "ФормаСписка");
+        assert_eq!(catalog.forms[0].kind, meta::FormKind::List);
+        assert_eq!(catalog.forms[1].kind, meta::FormKind::Item);
 
         let document = config.object("Заказы").unwrap();
         assert_eq!(document.kind, ObjectKind::Document);
@@ -1769,8 +2374,11 @@ mod tests {
             document.tabular_section("Товары").unwrap().attributes.len(),
             5
         );
-        // Forms and modules are not modeled.
-        assert!(catalog.forms.is_empty());
+        // Forms round-trip by name/kind; form synonyms, modules and elements
+        // have no place in `meta::FormMeta` and are dropped.
+        assert_eq!(catalog.forms.len(), 2);
+        assert_eq!(catalog.forms[0].name, "ФормаСписка");
+        assert_eq!(catalog.forms[0].kind, meta::FormKind::List);
         assert!(document.module.is_empty());
     }
 
@@ -1928,5 +2536,316 @@ mod tests {
 
         let loaded = ConfigModel::load_from_str(&model.save_to_str()).unwrap();
         assert_eq!(loaded, model);
+    }
+
+    #[test]
+    fn form_add_remove_rename() {
+        let mut model = ConfigModel::default();
+        model.add_catalog("С", "").unwrap();
+        let object = ObjectRef::catalog("С");
+        model
+            .add_form(
+                &object,
+                FormDef::new("ФормаСписка", "Форма списка", FormKind::List),
+            )
+            .unwrap();
+        assert_eq!(model.catalog("С").unwrap().forms.len(), 1);
+        assert_eq!(model.catalog("С").unwrap().forms[0].synonym, "Форма списка");
+        assert!(matches!(
+            model.add_form(&object, FormDef::new("ФормаСписка", "", FormKind::Item)),
+            Err(ModelError::DuplicateName {
+                kind: "form",
+                ..
+            })
+        ));
+        model
+            .rename_form(&object, "ФормаСписка", "ФормаСписка2")
+            .unwrap();
+        assert_eq!(model.catalog("С").unwrap().forms[0].name, "ФормаСписка2");
+        // Renaming to the same name is a no-op, not a duplicate error.
+        model
+            .rename_form(&object, "ФормаСписка2", "ФормаСписка2")
+            .unwrap();
+        model.remove_form(&object, "ФормаСписка2").unwrap();
+        assert!(model.catalog("С").unwrap().forms.is_empty());
+        assert!(matches!(
+            model.remove_form(&object, "ФормаСписка2"),
+            Err(ModelError::NotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn form_element_editing() {
+        let mut model = ConfigModel::default();
+        model.add_document("Д", "").unwrap();
+        let object = ObjectRef::document("Д");
+        model
+            .add_form(&object, FormDef::new("Ф", "", FormKind::Item))
+            .unwrap();
+        model
+            .add_form_element(&object, "Ф", FormElementDef::new("Список", "table"))
+            .unwrap();
+        model
+            .add_form_element(&object, "Ф", FormElementDef::new("Код", "field"))
+            .unwrap();
+        assert!(matches!(
+            model.add_form_element(&object, "Ф", FormElementDef::new("Код", "field")),
+            Err(ModelError::DuplicateName {
+                kind: "form element",
+                ..
+            })
+        ));
+        model
+            .set_form_element_data_path(&object, "Ф", "Код", Some("Код".into()))
+            .unwrap();
+        model
+            .set_form_element_title(&object, "Ф", "Код", Some("Код товара".into()))
+            .unwrap();
+        model
+            .rename_form_element(&object, "Ф", "Список", "Таблица")
+            .unwrap();
+        let form = &model.document("Д").unwrap().forms[0];
+        assert_eq!(form.elements.len(), 2);
+        assert_eq!(form.elements[0].name, "Таблица");
+        assert_eq!(form.elements[1].data_path.as_deref(), Some("Код"));
+        assert_eq!(form.elements[1].title.as_deref(), Some("Код товара"));
+        model.remove_form_element(&object, "Ф", "Таблица").unwrap();
+        assert_eq!(model.document("Д").unwrap().forms[0].elements.len(), 1);
+        assert!(matches!(
+            model.remove_form_element(&object, "Ф", "Таблица"),
+            Err(ModelError::NotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn add_form_rejects_duplicate_elements() {
+        let mut model = ConfigModel::default();
+        model.add_catalog("С", "").unwrap();
+        let mut form = FormDef::new("Ф", "", FormKind::Item);
+        form.elements.push(FormElementDef::new("Э", "field"));
+        form.elements.push(FormElementDef::new("Э", "field"));
+        assert!(matches!(
+            model.add_form(&ObjectRef::catalog("С"), form),
+            Err(ModelError::DuplicateName {
+                kind: "form element",
+                ..
+            })
+        ));
+        assert!(model.catalog("С").unwrap().forms.is_empty());
+    }
+
+    #[test]
+    fn object_module_set_and_get() {
+        let mut model = ConfigModel::default();
+        model.add_catalog("С", "").unwrap();
+        model.add_document("Д", "").unwrap();
+        let catalog = ObjectRef::catalog("С");
+        let document = ObjectRef::document("Д");
+        assert_eq!(model.module(&catalog).unwrap(), "");
+        model
+            .set_module(&catalog, "Процедура А()\nКонецПроцедуры")
+            .unwrap();
+        assert_eq!(
+            model.module(&catalog).unwrap(),
+            "Процедура А()\nКонецПроцедуры"
+        );
+        model.set_module(&document, "&НаСервере").unwrap();
+        assert_eq!(model.module(&document).unwrap(), "&НаСервере");
+        // Empty string means "no module".
+        model.set_module(&catalog, "").unwrap();
+        assert_eq!(model.module(&catalog).unwrap(), "");
+        assert!(matches!(
+            model.set_module(&ObjectRef::catalog("Нет"), "x"),
+            Err(ModelError::NotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn form_module_set() {
+        let mut model = ConfigModel::default();
+        model.add_catalog("С", "").unwrap();
+        let object = ObjectRef::catalog("С");
+        model
+            .add_form(&object, FormDef::new("Ф", "", FormKind::Item))
+            .unwrap();
+        model
+            .set_form_module(&object, "Ф", "&НаКлиенте\nПроцедура Тест()\nКонецПроцедуры")
+            .unwrap();
+        assert_eq!(
+            model.catalog("С").unwrap().forms[0].module,
+            "&НаКлиенте\nПроцедура Тест()\nКонецПроцедуры"
+        );
+        assert!(matches!(
+            model.set_form_module(&object, "Нет", "x"),
+            Err(ModelError::NotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn forms_and_modules_save_load_round_trip() {
+        let mut model = ConfigModel::default();
+        model.add_catalog("С", "Син").unwrap();
+        let catalog = ObjectRef::catalog("С");
+        model
+            .set_module(&catalog, "Модуль \\ объекта\nстрока 2")
+            .unwrap();
+        let mut form = FormDef::new(
+            "Форма\nСписка",
+            "Спи\\сок",
+            FormKind::Other("Списковая".into()),
+        );
+        form.module = "&НаСервере\nПроцедура А()\nКонецПроцедуры".into();
+        form.elements.push(FormElementDef {
+            name: "Таблица".into(),
+            kind: "table".into(),
+            data_path: Some("Список".into()),
+            title: Some("Товары \"кавычки\"".into()),
+        });
+        model.add_form(&catalog, form).unwrap();
+        model.add_document("Д", "").unwrap();
+        let document = ObjectRef::document("Д");
+        model
+            .set_module(&document, "Модуль документа")
+            .unwrap();
+        model
+            .add_form(&document, FormDef::new("ФормаДокумента", "", FormKind::Item))
+            .unwrap();
+
+        let text = model.save_to_str();
+        let loaded = ConfigModel::load_from_str(&text).unwrap();
+        assert_eq!(loaded, model);
+        // Escapes keep multi-line values on one line.
+        assert!(
+            text.contains("module Модуль \\\\ объекта\\nстрока 2"),
+            "{}",
+            text
+        );
+        assert!(text.contains("kind other Списковая"), "{}", text);
+    }
+
+    #[test]
+    fn form_kind_other_round_trips() {
+        let kinds = [
+            FormKind::Item,
+            FormKind::List,
+            FormKind::Choice,
+            FormKind::Other("Списковая".into()),
+            FormKind::Other(String::new()),
+        ];
+        for kind in kinds {
+            let mut model = ConfigModel::default();
+            model.add_catalog("С", "").unwrap();
+            model
+                .add_form(&ObjectRef::catalog("С"), FormDef::new("Ф", "", kind))
+                .unwrap();
+            let loaded = ConfigModel::load_from_str(&model.save_to_str()).unwrap();
+            assert_eq!(loaded, model);
+        }
+    }
+
+    #[test]
+    fn old_format_without_forms_and_modules_still_loads() {
+        let text = "clone1c-config 1\nname Клон\nsynonym Клон\ncatalog А\n  synonym А\n  attribute Б\n    synonym Б\n    type string\n    required false\ndocument Д\n  synonym Д\n  posting true\n";
+        let model = ConfigModel::load_from_str(text).unwrap();
+        assert_eq!(model.name, "Клон");
+        assert_eq!(model.catalogs.len(), 1);
+        assert!(model.catalogs[0].module.is_empty());
+        assert!(model.catalogs[0].forms.is_empty());
+        assert!(model.documents[0].module.is_empty());
+        assert!(model.documents[0].forms.is_empty());
+    }
+
+    #[test]
+    fn load_rejects_malformed_form_lines_with_line_number() {
+        let err = ConfigModel::load_from_str("clone1c-config 1\ncatalog А\n  form \n").unwrap_err();
+        assert!(err.contains("line 3"), "{}", err);
+
+        let err =
+            ConfigModel::load_from_str("clone1c-config 1\ncatalog А\n  element Б\n").unwrap_err();
+        assert!(err.contains("line 3"), "{}", err);
+        assert!(err.contains("form"), "{}", err);
+
+        let err =
+            ConfigModel::load_from_str("clone1c-config 1\ncatalog А\n  form Ф\n  form Ф\n")
+                .unwrap_err();
+        assert!(err.contains("line 4"), "{}", err);
+        assert!(err.contains("duplicate form"), "{}", err);
+
+        let err = ConfigModel::load_from_str(
+            "clone1c-config 1\ncatalog А\n  form Ф\n    kind неведомый\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("line 4"), "{}", err);
+        assert!(err.contains("unknown form kind"), "{}", err);
+
+        let err = ConfigModel::load_from_str(
+            "clone1c-config 1\ncatalog А\n  form Ф\n    element Э\n    element Э\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("line 5"), "{}", err);
+        assert!(err.contains("duplicate form element"), "{}", err);
+
+        let err = ConfigModel::load_from_str(
+            "clone1c-config 1\ncatalog А\n  form Ф\n    element Э\n      data_path x\n      module y\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("line 6"), "{}", err);
+
+        let err =
+            ConfigModel::load_from_str("clone1c-config 1\ncatalog А\n  module bad\\q\n").unwrap_err();
+        assert!(err.contains("line 3"), "{}", err);
+        assert!(err.contains("invalid escape"), "{}", err);
+    }
+
+    #[test]
+    fn from_configuration_imports_forms_and_modules() {
+        let model = ConfigModel::from_configuration(&demo_configuration());
+        let catalog = model.catalog("Номенклатура").unwrap();
+        assert_eq!(catalog.forms.len(), 2);
+        assert_eq!(catalog.forms[0].name, "ФормаСписка");
+        assert_eq!(catalog.forms[0].kind, FormKind::List);
+        assert_eq!(catalog.forms[1].kind, FormKind::Item);
+        // meta::FormMeta carries no synonym/module/elements.
+        assert!(catalog.forms[0].synonym.is_empty());
+        assert!(catalog.forms[0].module.is_empty());
+        assert!(catalog.forms[0].elements.is_empty());
+        let document = model.document("Заказы").unwrap();
+        assert_eq!(document.forms.len(), 2);
+        assert_eq!(document.forms[1].name, "ФормаДокумента");
+        assert_eq!(document.forms[1].kind, FormKind::Item);
+    }
+
+    #[test]
+    fn to_configuration_exports_forms_modules_and_other_kind() {
+        let mut model = ConfigModel::default();
+        model.add_catalog("С", "").unwrap();
+        let catalog = ObjectRef::catalog("С");
+        model.set_module(&catalog, "Модуль объекта").unwrap();
+        model
+            .add_form(&catalog, FormDef::new("Ф1", "", FormKind::List))
+            .unwrap();
+        model
+            .add_form(&catalog, FormDef::new("Ф2", "", FormKind::Choice))
+            .unwrap();
+        model
+            .add_form(
+                &catalog,
+                FormDef::new("Ф3", "", FormKind::Other("Списковая форма".into())),
+            )
+            .unwrap();
+        model
+            .add_form(
+                &catalog,
+                FormDef::new("Ф4", "", FormKind::Other("что-то".into())),
+            )
+            .unwrap();
+        let config = model.to_configuration();
+        let object = config.object("С").unwrap();
+        assert_eq!(object.module, "Модуль объекта");
+        assert_eq!(object.forms.len(), 4);
+        assert_eq!(object.forms[0].kind, meta::FormKind::List);
+        assert_eq!(object.forms[1].kind, meta::FormKind::Choice);
+        assert_eq!(object.forms[2].kind, meta::FormKind::List);
+        assert_eq!(object.forms[3].kind, meta::FormKind::Item);
     }
 }
