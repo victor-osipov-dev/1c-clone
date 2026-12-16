@@ -899,6 +899,298 @@ pub fn save_database_copy(
     save_to_cd1(db, &source, target_path)
 }
 
+// ---------------------------------------------------------------------------
+// CONFIG stream write-back (slice 1)
+// ---------------------------------------------------------------------------
+//
+// `CONFIG` is not a single blob: it is a metadata table whose rows are named
+// files (`root`, `version`, `versions`, `<guid>`, `<guid>.0`, ...), each stored
+// as a raw-DEFLATE blob in the table's blob object (see `meta::loader`). To
+// edit the whole configuration as one text document, the files are wrapped in
+// a line-oriented bundle:
+//
+//     #CONFIG-BUNDLE 1
+//     #FILE root
+//     #DATA {2,5f302bc2-...}
+//     #FILE version
+//     #DATA {2,1234}
+//
+// `#DATA` escapes `\`, newline and carriage return (`\\`, `\n`, `\r`); every
+// other character is literal, so a file's text round-trips exactly. The UTF-8
+// BOM that prefixes the stored payload is stripped when reading and restored
+// when writing.
+
+const CONFIG_BUNDLE_BANNER: &str = "#CONFIG-BUNDLE 1";
+const CONFIG_FILE_PREFIX: &str = "#FILE ";
+const CONFIG_DATA_PREFIX: &str = "#DATA ";
+const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+
+fn escape_config_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn unescape_config_text(text: &str) -> Result<String, DbError> {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('\\') => out.push('\\'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some(other) => {
+                return Err(DbError::Storage(format!(
+                    "CONFIG bundle: unknown escape \\{}",
+                    other
+                )))
+            }
+            None => {
+                return Err(DbError::Storage(
+                    "CONFIG bundle: trailing backslash".to_string(),
+                ))
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn encode_config_bundle(files: &[(String, String)]) -> String {
+    let mut out = String::new();
+    out.push_str(CONFIG_BUNDLE_BANNER);
+    out.push('\n');
+    for (name, text) in files {
+        out.push_str(CONFIG_FILE_PREFIX);
+        out.push_str(name);
+        out.push('\n');
+        out.push_str(CONFIG_DATA_PREFIX);
+        out.push_str(&escape_config_text(text));
+        out.push('\n');
+    }
+    out
+}
+
+fn decode_config_bundle(bundle: &str) -> Result<Vec<(String, String)>, DbError> {
+    let mut lines = bundle.lines();
+    match lines.next() {
+        Some(line) if line.trim_end_matches('\r') == CONFIG_BUNDLE_BANNER => {}
+        _ => {
+            return Err(DbError::Storage(format!(
+                "CONFIG bundle: expected first line {:?}",
+                CONFIG_BUNDLE_BANNER
+            )))
+        }
+    }
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut pending: Option<String> = None;
+    for line in lines {
+        let line = line.trim_end_matches('\r');
+        if let Some(name) = line.strip_prefix(CONFIG_FILE_PREFIX) {
+            if pending.is_some() {
+                return Err(DbError::Storage(
+                    "CONFIG bundle: #FILE without a following #DATA".to_string(),
+                ));
+            }
+            pending = Some(name.to_string());
+        } else if let Some(data) = line.strip_prefix(CONFIG_DATA_PREFIX) {
+            let name = pending.take().ok_or_else(|| {
+                DbError::Storage("CONFIG bundle: #DATA without #FILE".to_string())
+            })?;
+            out.push((name, unescape_config_text(data)?));
+        } else if line.is_empty() {
+            continue;
+        } else {
+            return Err(DbError::Storage(format!(
+                "CONFIG bundle: unexpected line {:?}",
+                line
+            )));
+        }
+    }
+    if pending.is_some() {
+        return Err(DbError::Storage(
+            "CONFIG bundle: #FILE without a following #DATA".to_string(),
+        ));
+    }
+    Ok(out)
+}
+
+fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// Replace `target` with `tmp` (on Windows a rename cannot overwrite, so an
+/// existing target is removed and the rename retried).
+fn replace_file(tmp: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::rename(tmp, target) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            if target.exists() {
+                std::fs::remove_file(target)?;
+                std::fs::rename(tmp, target)
+            } else {
+                Err(first)
+            }
+        }
+    }
+}
+
+/// Decode every `CONFIG` metadata file of the infobase at `source` into one
+/// editable text bundle (format documented in this module's source).
+///
+/// Each payload is inflated with [`crate::storage::deflate::inflate_raw`], a
+/// leading UTF-8 BOM is stripped and the file text is escaped line by line.
+pub fn configuration_text_from_cd1(source: &std::path::Path) -> Result<String, DbError> {
+    let file = Cd1File::open(source).map_err(|e| storage_err("opening source 1CD", e))?;
+    let table = find_table(&file, "CONFIG")?;
+    let rows = non_empty_rows(&file, table)?;
+    let mut files = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let name = expect_text(
+            &read_field(&file, table, row, "FILENAME")?,
+            "CONFIG.FILENAME",
+        )?;
+        let blob = read_field(&file, table, row, "BINARYDATA")?;
+        let raw = match file.resolve_blob(table, &blob) {
+            Some(Ok(bytes)) => bytes,
+            Some(Err(e)) => return Err(storage_err(&format!("CONFIG {} BINARYDATA", name), e)),
+            None => Vec::new(),
+        };
+        if raw.is_empty() {
+            continue;
+        }
+        let decoded = match crate::storage::deflate::inflate_raw(&raw) {
+            Ok(inflated) => inflated,
+            Err(_) if raw.starts_with(UTF8_BOM) => raw,
+            Err(e) => {
+                return Err(DbError::Storage(format!(
+                    "CONFIG {}: raw DEFLATE: {}",
+                    name, e
+                )))
+            }
+        };
+        let text = String::from_utf8(decoded).map_err(|e| {
+            DbError::Storage(format!("CONFIG {}: payload is not UTF-8: {}", name, e))
+        })?;
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_string();
+        files.push((name, text));
+    }
+    if files.is_empty() {
+        return Err(DbError::Storage(
+            "CONFIG table has no metadata files".to_string(),
+        ));
+    }
+    Ok(encode_config_bundle(&files))
+}
+
+/// Write `config_text` (as produced by [`configuration_text_from_cd1`]) into a
+/// copy of `source`, saved as `target`.
+///
+/// Every `CONFIG` metadata file named in the bundle is re-encoded as
+/// `UTF-8 BOM + text`, compressed with raw DEFLATE stored blocks
+/// ([`crate::storage::deflate::encode`]), appended to the CONFIG blob object
+/// and referenced from its row (`BINARYDATA` offset/size, `DATASIZE`). The
+/// source file is only read; the result goes to a temporary file next to
+/// `target` and is renamed into place on success, so a failure leaves no
+/// partial target. `target` must not resolve to `source`.
+pub fn save_configuration_to_copy(
+    source: &std::path::Path,
+    target: &std::path::Path,
+    config_text: &str,
+) -> Result<(), DbError> {
+    if same_path(source, target) {
+        return Err(DbError::Storage(format!(
+            "refusing to overwrite the source infobase {}",
+            source.display()
+        )));
+    }
+    let edits = decode_config_bundle(config_text)?;
+    let file = Cd1File::open(source).map_err(|e| storage_err("opening source 1CD", e))?;
+    let table = find_table(&file, "CONFIG")?.clone();
+
+    // Rows are matched by FILENAME, exactly like `meta::loader` locates the
+    // CONFIG metadata files.
+    let source_rows = file
+        .table_rows(&table)
+        .map_err(|e| storage_err(&format!("table {}", table.name), e))?;
+    let mut live: Vec<(usize, String)> = Vec::new();
+    for (i, row) in source_rows.iter().enumerate() {
+        if row.is_empty() {
+            continue;
+        }
+        let name = expect_text(&read_field(&file, &table, row, "FILENAME")?, "CONFIG.FILENAME")?;
+        live.push((i, name));
+    }
+    for (name, _) in &edits {
+        if !live.iter().any(|(_, n)| n == name) {
+            return Err(DbError::Storage(format!(
+                "CONFIG file {:?} from the bundle is not present in {}",
+                name,
+                source.display()
+            )));
+        }
+    }
+
+    let mut writer = Cd1Writer::new(&file);
+    let mut rows = writer
+        .table_rows(&table)
+        .map_err(|e| storage_err(&format!("table {}", table.name), e))?;
+    for (idx, name) in &live {
+        let Some((_, text)) = edits.iter().find(|(n, _)| n == name) else {
+            continue;
+        };
+        let payload_text = format!("\u{feff}{}", text);
+        let payload = crate::storage::deflate::encode(payload_text.as_bytes());
+        let row = rows
+            .get_mut(*idx)
+            .ok_or_else(|| DbError::Storage(format!("CONFIG row {} disappeared", idx)))?;
+        writer
+            .rewrite_blob_field(&table, row, "BINARYDATA", &payload)
+            .map_err(|e| storage_err(&format!("CONFIG {} BINARYDATA", name), e))?;
+        if table.field("DATASIZE").is_some() {
+            writer
+                .set_row_value(&table, row, "DATASIZE", &Cd1Value::Number(payload.len() as f64))
+                .map_err(|e| storage_err(&format!("CONFIG {} DATASIZE", name), e))?;
+        }
+    }
+    writer
+        .write_table_rows(&table, &rows)
+        .map_err(|e| storage_err(&format!("table {}", table.name), e))?;
+
+    let target_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("target.1CD");
+    let tmp = target.with_file_name(format!(".{}.{}.tmp", target_name, std::process::id()));
+    let result = writer
+        .save(&tmp)
+        .map_err(|e| storage_err("writing temporary 1CD", e))
+        .and_then(|()| {
+            replace_file(&tmp, target)
+                .map_err(|e| DbError::Storage(format!("renaming temporary 1CD: {}", e)))
+        });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1191,5 +1483,175 @@ mod tests {
         let added = db2.document("Заказы", &new_number).expect("new document");
         assert_eq!(added.tabular_rows("Товары").len(), 1);
         assert!(db2.catalog_item("Номенклатура", &new_catalog.key).is_some());
+    }
+
+    // ---- CONFIG stream write-back -----------------------------------------
+
+    fn real_infobase() -> Option<std::path::PathBuf> {
+        let path = std::path::PathBuf::from(r"C:\Users\victor\Documents\InfoBaseClone\1Cv8.1CD");
+        path.exists().then_some(path)
+    }
+
+    fn bundle_section(bundle: &str, name: &str) -> String {
+        decode_config_bundle(bundle)
+            .unwrap()
+            .into_iter()
+            .find(|(n, _)| n == name)
+            .unwrap_or_else(|| panic!("bundle has no {:?} section", name))
+            .1
+    }
+
+    fn with_bundle_section(bundle: &str, name: &str, text: &str) -> String {
+        let mut found = false;
+        let files: Vec<(String, String)> = decode_config_bundle(bundle)
+            .unwrap()
+            .into_iter()
+            .map(|(n, t)| {
+                if n == name {
+                    found = true;
+                    (n, text.to_string())
+                } else {
+                    (n, t)
+                }
+            })
+            .collect();
+        assert!(found, "bundle has no {:?} section", name);
+        encode_config_bundle(&files)
+    }
+
+    fn copy_real_infobase(tag: &str) -> Option<(TempDir, std::path::PathBuf)> {
+        let real = real_infobase()?;
+        let dir = TempDir::new(tag);
+        let source = dir.0.join("source.1CD");
+        std::fs::copy(&real, &source).unwrap();
+        Some((dir, source))
+    }
+
+    #[test]
+    fn config_bundle_round_trips_text() {
+        let files = vec![
+            ("root".to_string(), "{2,guid,}".to_string()),
+            (
+                "weird".to_string(),
+                "line1\r\nline2\nback\\slash\u{feff}".to_string(),
+            ),
+            ("empty".to_string(), String::new()),
+        ];
+        let bundle = encode_config_bundle(&files);
+        assert_eq!(decode_config_bundle(&bundle).unwrap(), files);
+    }
+
+    #[test]
+    fn config_bundle_rejects_malformed_text() {
+        assert!(decode_config_bundle("").is_err());
+        assert!(decode_config_bundle("#CONFIG-BUNDLE 1\n#DATA x\n").is_err());
+        assert!(decode_config_bundle("#CONFIG-BUNDLE 1\n#FILE root\n").is_err());
+        assert!(decode_config_bundle("#CONFIG-BUNDLE 1\n#FILE root\n#DATA bad\\q\n").is_err());
+        assert!(decode_config_bundle("#CONFIG-BUNDLE 1\njunk\n").is_err());
+    }
+
+    #[test]
+    fn reads_config_bundle_from_real_infobase() {
+        let Some((_dir, source)) = copy_real_infobase("config-read") else {
+            return;
+        };
+        let text = configuration_text_from_cd1(&source).unwrap();
+        assert!(text.starts_with(CONFIG_BUNDLE_BANNER));
+        let files = decode_config_bundle(&text).unwrap();
+        assert!(files.len() >= 2);
+        assert!(files.iter().any(|(n, _)| n == "root"));
+        let version = bundle_section(&text, "version");
+        assert!(
+            version.trim_start().starts_with('{'),
+            "version text {:?}",
+            version
+        );
+    }
+
+    #[test]
+    fn saves_configuration_copy_with_identical_text() {
+        let Some((_dir, source)) = copy_real_infobase("config-same") else {
+            return;
+        };
+        let target = source.with_file_name("target.1CD");
+        let before = std::fs::read(&source).unwrap();
+        let text = configuration_text_from_cd1(&source).unwrap();
+        let config_before = load_configuration(&Cd1File::open(&source).unwrap()).unwrap();
+
+        save_configuration_to_copy(&source, &target, &text).unwrap();
+
+        assert_eq!(std::fs::read(&source).unwrap(), before, "source was modified");
+        let saved = Cd1File::open(&target).unwrap();
+        let config_after = load_configuration(&saved).unwrap();
+        assert_eq!(config_after.name, config_before.name);
+        assert_eq!(config_after.objects.len(), config_before.objects.len());
+        for obj in &config_before.objects {
+            let other = config_after
+                .object(&obj.name)
+                .unwrap_or_else(|| panic!("object {:?} disappeared", obj.name));
+            assert_eq!(other.attributes.len(), obj.attributes.len());
+            for attr in &obj.attributes {
+                assert_eq!(other.attribute(&attr.name), Some(attr));
+            }
+        }
+        assert_eq!(config_after, config_before);
+    }
+
+    #[test]
+    fn saves_changed_configuration_text_and_reload_shows_it() {
+        let Some((_dir, source)) = copy_real_infobase("config-changed") else {
+            return;
+        };
+        let target = source.with_file_name("target.1CD");
+        let text = configuration_text_from_cd1(&source).unwrap();
+        assert_ne!(bundle_section(&text, "version"), "{2,424242}");
+        let changed = with_bundle_section(&text, "version", "{2,424242}");
+
+        save_configuration_to_copy(&source, &target, &changed).unwrap();
+
+        let config = load_configuration(&Cd1File::open(&target).unwrap()).unwrap();
+        assert_eq!(config.version, "424242");
+    }
+
+    #[test]
+    fn refuses_to_write_configuration_over_source() {
+        let Some((dir, source)) = copy_real_infobase("config-refuse") else {
+            return;
+        };
+        let before = std::fs::read(&source).unwrap();
+        let text = configuration_text_from_cd1(&source).unwrap();
+        assert!(save_configuration_to_copy(&source, &source, &text).is_err());
+        // Same file through a non-normalized path is refused too.
+        let alias = dir.0.join(".").join("source.1CD");
+        assert!(save_configuration_to_copy(&source, &alias, &text).is_err());
+        assert_eq!(std::fs::read(&source).unwrap(), before);
+    }
+
+    #[test]
+    fn failed_configuration_save_leaves_no_partial_target() {
+        let Some((_dir, source)) = copy_real_infobase("config-partial") else {
+            return;
+        };
+        let target = source.with_file_name("target.1CD");
+        let text = configuration_text_from_cd1(&source).unwrap();
+        let unknown = format!("{}#FILE no-such-file\n#DATA x\n", text);
+        assert!(save_configuration_to_copy(&source, &target, &unknown).is_err());
+        assert!(!target.exists(), "target left behind after unknown file");
+        assert!(save_configuration_to_copy(&source, &target, "not a bundle").is_err());
+        assert!(!target.exists(), "target left behind after bad bundle");
+    }
+
+    #[test]
+    fn replaces_an_existing_target_file() {
+        let Some((_dir, source)) = copy_real_infobase("config-replace") else {
+            return;
+        };
+        let target = source.with_file_name("target.1CD");
+        std::fs::write(&target, b"old contents").unwrap();
+        let text = configuration_text_from_cd1(&source).unwrap();
+        save_configuration_to_copy(&source, &target, &text).unwrap();
+        assert_ne!(std::fs::read(&target).unwrap(), b"old contents");
+        let config = load_configuration(&Cd1File::open(&target).unwrap()).unwrap();
+        assert!(!config.objects.is_empty());
     }
 }

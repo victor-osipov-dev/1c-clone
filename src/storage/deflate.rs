@@ -7,6 +7,41 @@
 
 const MAX_OUTPUT: usize = 64 * 1024 * 1024;
 const MAX_BITS: usize = 15;
+/// Maximum payload of one stored block (LEN is a little-endian u16).
+const STORED_BLOCK_MAX: usize = 0xFFFF;
+
+/// Encode `bytes` as a raw DEFLATE stream (RFC 1951, no zlib/gzip wrapper).
+///
+/// Currently this always emits stored (uncompressed) blocks; the result is
+/// larger than the input by 5 bytes per 64 KiB block, but every conforming
+/// DEFLATE decoder accepts it, including [`inflate_raw`].
+pub fn encode(bytes: &[u8]) -> Vec<u8> {
+    encode_stored(bytes)
+}
+
+/// Encode `bytes` as stored DEFLATE blocks (`BFINAL`/`BTYPE=00` + `LEN`/`NLEN`).
+///
+/// Empty input becomes a single final empty block, so the output is always a
+/// complete stream.
+pub fn encode_stored(bytes: &[u8]) -> Vec<u8> {
+    let blocks = bytes.len().div_ceil(STORED_BLOCK_MAX).max(1);
+    let mut out = Vec::with_capacity(bytes.len() + blocks * 5);
+    if bytes.is_empty() {
+        out.extend_from_slice(&[0x01, 0x00, 0x00, 0xFF, 0xFF]);
+        return out;
+    }
+    let mut chunks = bytes.chunks(STORED_BLOCK_MAX).peekable();
+    while let Some(chunk) = chunks.next() {
+        // Bits are written LSB first: BFINAL in bit 0, BTYPE=00 in bits 1..3,
+        // the rest of the byte is padding up to the next byte boundary.
+        out.push(if chunks.peek().is_none() { 0x01 } else { 0x00 });
+        let len = chunk.len() as u16;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(chunk);
+    }
+    out
+}
 
 /// Inflate a raw DEFLATE stream (RFC 1951).
 pub fn inflate_raw(data: &[u8]) -> Result<Vec<u8>, String> {
@@ -369,5 +404,48 @@ mod tests {
         assert!(inflate_raw(&[]).is_err());
         assert!(inflate_raw(&[0x07]).is_err()); // BTYPE=3 invalid
         assert!(inflate_raw(&[0x01, 0x00]).is_err()); // truncated stored block
+    }
+
+    #[test]
+    fn stored_encoder_round_trips_edge_lengths() {
+        for len in [0usize, 1, 2, 250, 255, 256, 65534, 65535, 65536, 65537, 131_071] {
+            let data: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(31) ^ (i >> 3)) as u8).collect();
+            let encoded = encode_stored(&data);
+            assert_eq!(
+                inflate_raw(&encoded).unwrap(),
+                data,
+                "round-trip failed for {} bytes",
+                len
+            );
+            assert_eq!(encode(&data), encoded);
+        }
+    }
+
+    #[test]
+    fn stored_encoder_round_trips_random_ish_patterns() {
+        // xorshift-style deterministic pattern with runs and high bytes.
+        let mut state = 0x1234_5678_9ABC_DEF0u64;
+        let data: Vec<u8> = (0..70_000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 24) as u8
+            })
+            .collect();
+        assert_eq!(inflate_raw(&encode(&data)).unwrap(), data);
+    }
+
+    #[test]
+    fn stored_encoder_splits_large_input_into_blocks() {
+        let data = vec![0xABu8; 65535 * 2 + 10];
+        let encoded = encode_stored(&data);
+        // Two full blocks plus a short final one, each with a 5-byte header.
+        assert_eq!(encoded.len(), data.len() + 3 * 5);
+        // First byte of each block header: 0x00 except the final 0x01.
+        assert_eq!(encoded[0], 0x00);
+        assert_eq!(encoded[65535 + 5], 0x00);
+        assert_eq!(encoded[(65535 + 5) * 2], 0x01);
+        assert_eq!(inflate_raw(&encoded).unwrap(), data);
     }
 }
