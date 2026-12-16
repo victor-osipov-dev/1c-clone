@@ -19,7 +19,7 @@
 
 use super::Db;
 use crate::meta::{Configuration, MetadataObject, ObjectKind};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// What a migration would change (also returned as the report of an applied
@@ -36,6 +36,8 @@ pub struct MigrationPlan {
     pub added_attributes: Vec<(String, String)>,
     /// (object or `section.attribute`, attribute) removed by the target.
     pub removed_attributes: Vec<(String, String)>,
+    /// (object, stored values) of attributes no longer declared by the target.
+    pub stale_attribute_values: Vec<(String, usize)>,
     /// Posting rules that refer to removed documents/registers.
     pub dropped_posting_rules: usize,
 }
@@ -48,7 +50,13 @@ impl MigrationPlan {
             && self.kind_changes.is_empty()
             && self.added_attributes.is_empty()
             && self.removed_attributes.is_empty()
+            && self.stale_attribute_values.is_empty()
             && self.dropped_posting_rules == 0
+    }
+
+    /// Stored attribute values that would be dropped.
+    pub fn dropped_attribute_values(&self) -> usize {
+        self.stale_attribute_values.iter().map(|(_, n)| n).sum()
     }
 
     /// Rows that would be dropped (removed objects plus kind changes).
@@ -57,13 +65,15 @@ impl MigrationPlan {
             + self.kind_changes.iter().map(|(_, rows)| rows).sum::<usize>()
     }
 
-    /// `true` when applying the plan would lose rows, posting rules or
-    /// object-level data.
+    /// `true` when applying the plan would lose rows, stored attribute values,
+    /// posting rules or object-level data.
     pub fn has_data_loss(&self) -> bool {
-        self.data_loss_rows() > 0 || self.dropped_posting_rules > 0
+        self.data_loss_rows() > 0
+            || self.dropped_attribute_values() > 0
+            || self.dropped_posting_rules > 0
     }
 
-    /// Names of objects with rows that would be lost.
+    /// Names of objects with data that would be lost.
     pub fn data_loss_objects(&self) -> Vec<String> {
         let mut names: Vec<String> = self
             .removed_objects
@@ -71,8 +81,15 @@ impl MigrationPlan {
             .chain(self.kind_changes.iter())
             .filter(|(_, rows)| *rows > 0)
             .map(|(name, _)| name.clone())
+            .chain(
+                self.stale_attribute_values
+                    .iter()
+                    .filter(|(_, n)| *n > 0)
+                    .map(|(name, _)| name.clone()),
+            )
             .collect();
         names.sort();
+        names.dedup();
         names
     }
 }
@@ -108,7 +125,14 @@ pub fn plan(db: &Db, target: &Configuration) -> MigrationPlan {
             Some(old) if old.kind != object.kind => plan
                 .kind_changes
                 .push((object.name.clone(), rows_for_name(db, &object.name))),
-            Some(old) => diff_attributes(old, object, &mut plan),
+            Some(old) => {
+                diff_attributes(old, object, &mut plan);
+                let stale = stale_attribute_values(db, object);
+                if stale > 0 {
+                    plan.stale_attribute_values
+                        .push((object.name.clone(), stale));
+                }
+            }
         }
     }
     for old in &db.config.objects {
@@ -163,6 +187,143 @@ fn rows_for_name(db: &Db, name: &str) -> usize {
         + db.information_registers.get(name).map_or(0, Vec::len)
 }
 
+/// Attribute names of the target object (without tabular columns).
+fn attribute_set(object: &MetadataObject) -> BTreeSet<String> {
+    object.attributes.iter().map(|a| a.name.clone()).collect()
+}
+
+/// Column names per tabular section of the target object.
+fn section_columns(object: &MetadataObject) -> BTreeMap<String, BTreeSet<String>> {
+    object
+        .tabular_sections
+        .iter()
+        .map(|s| {
+            (
+                s.name.clone(),
+                s.attributes.iter().map(|c| c.name.clone()).collect(),
+            )
+        })
+        .collect()
+}
+
+fn count_stale<'a>(keys: impl Iterator<Item = &'a String>, known: &BTreeSet<String>) -> usize {
+    keys.filter(|key| !known.contains(*key)).count()
+}
+
+/// Stored values that the target metadata no longer declares: attributes of
+/// catalogs/documents/registers and rows of removed tabular sections.
+fn stale_attribute_values(db: &Db, object: &MetadataObject) -> usize {
+    let attrs = attribute_set(object);
+    let sections = section_columns(object);
+    match object.kind {
+        ObjectKind::Catalog => db
+            .catalogs
+            .get(&object.name)
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| count_stale(item.attrs.keys(), &attrs))
+                    .sum()
+            })
+            .unwrap_or(0),
+        ObjectKind::Document => db
+            .documents
+            .get(&object.name)
+            .map(|docs| {
+                docs.iter()
+                    .map(|doc| {
+                        count_stale(doc.attrs.keys(), &attrs)
+                            + doc
+                                .tabular
+                                .iter()
+                                .map(|(name, rows)| match sections.get(name) {
+                                    Some(columns) => rows
+                                        .iter()
+                                        .map(|row| count_stale(row.keys(), columns))
+                                        .sum::<usize>(),
+                                    None => rows.iter().map(|row| row.len()).sum::<usize>(),
+                                })
+                                .sum::<usize>()
+                    })
+                    .sum()
+            })
+            .unwrap_or(0),
+        ObjectKind::AccumulationRegister => db
+            .registers
+            .get(&object.name)
+            .map(|movements| {
+                movements
+                    .iter()
+                    .map(|m| {
+                        count_stale(m.dims.keys(), &attrs)
+                            + count_stale(m.resources.keys(), &attrs)
+                    })
+                    .sum()
+            })
+            .unwrap_or(0),
+        ObjectKind::InformationRegister => db
+            .information_registers
+            .get(&object.name)
+            .map(|records| {
+                records
+                    .iter()
+                    .map(|r| {
+                        count_stale(r.dims.keys(), &attrs)
+                            + count_stale(r.resources.keys(), &attrs)
+                    })
+                    .sum()
+            })
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Removes stored values that the target metadata no longer declares.
+fn clean_object(db: &mut Db, object: &MetadataObject) {
+    let attrs = attribute_set(object);
+    let sections = section_columns(object);
+    match object.kind {
+        ObjectKind::Catalog => {
+            if let Some(items) = db.catalogs.get_mut(&object.name) {
+                for item in items {
+                    item.attrs.retain(|key, _| attrs.contains(key));
+                }
+            }
+        }
+        ObjectKind::Document => {
+            if let Some(docs) = db.documents.get_mut(&object.name) {
+                for doc in docs {
+                    doc.attrs.retain(|key, _| attrs.contains(key));
+                    doc.tabular.retain(|name, _| sections.contains_key(name));
+                    for (name, rows) in doc.tabular.iter_mut() {
+                        let columns = &sections[name];
+                        for row in rows {
+                            row.retain(|key, _| columns.contains(key));
+                        }
+                    }
+                }
+            }
+        }
+        ObjectKind::AccumulationRegister => {
+            if let Some(movements) = db.registers.get_mut(&object.name) {
+                for movement in movements {
+                    movement.dims.retain(|key, _| attrs.contains(key));
+                    movement.resources.retain(|key, _| attrs.contains(key));
+                }
+            }
+        }
+        ObjectKind::InformationRegister => {
+            if let Some(records) = db.information_registers.get_mut(&object.name) {
+                for record in records {
+                    record.dims.retain(|key, _| attrs.contains(key));
+                    record.resources.retain(|key, _| attrs.contains(key));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn rule_is_valid(target: &Configuration, document: &str, register: &str) -> bool {
     matches!(target.object(document), Some(o) if o.kind == ObjectKind::Document)
         && matches!(target.object(register), Some(o) if o.kind == ObjectKind::AccumulationRegister)
@@ -202,6 +363,7 @@ fn apply_plan(db: &mut Db, target: &Configuration, plan: MigrationPlan) -> Migra
         .retain(|name, _| keep(name, ObjectKind::InformationRegister));
 
     for object in &target.objects {
+        clean_object(db, object);
         match object.kind {
             ObjectKind::Catalog => {
                 db.catalogs.entry(object.name.clone()).or_default();
@@ -358,6 +520,95 @@ mod tests {
         assert!(!db.catalogs.contains_key("Спорный"));
         assert!(db.documents.contains_key("Спорный"));
         db.new_document("Спорный").expect("document store exists");
+    }
+
+    #[test]
+    fn stale_attribute_values_require_force_and_are_cleaned() {
+        let mut source = demo_configuration();
+        let mut object = catalog("Валюты");
+        object.attributes.push(attr("Старый"));
+        object.attributes.push(attr("Новый"));
+        source.objects.push(object);
+
+        let mut target = demo_configuration();
+        let mut object = catalog("Валюты");
+        object.attributes.push(attr("Новый"));
+        target.objects.push(object);
+
+        let mut db = Db::new(source);
+        let reference = db.create_catalog_item("Валюты", "", "рубль").unwrap();
+        {
+            let item = db.catalog_item_mut("Валюты", &reference.key).unwrap();
+            item.attrs
+                .insert("Старый".into(), crate::core::Value::String("x".into()));
+            item.attrs
+                .insert("Новый".into(), crate::core::Value::Number(1.0));
+        }
+
+        let plan = plan(&db, &target);
+        assert_eq!(
+            plan.stale_attribute_values,
+            vec![("Валюты".to_string(), 1)]
+        );
+        assert_eq!(plan.dropped_attribute_values(), 1);
+        assert!(plan.has_data_loss());
+        assert!(plan.data_loss_objects().contains(&"Валюты".to_string()));
+
+        assert!(apply(&mut db, &target).is_err());
+        assert!(db
+            .catalog_item("Валюты", &reference.key)
+            .unwrap()
+            .attrs
+            .contains_key("Старый"));
+
+        let report = apply_forced(&mut db, &target);
+        assert_eq!(
+            report.stale_attribute_values,
+            vec![("Валюты".to_string(), 1)]
+        );
+        let item = db.catalog_item("Валюты", &reference.key).unwrap();
+        assert!(!item.attrs.contains_key("Старый"));
+        assert!(item.attrs.contains_key("Новый"));
+    }
+
+    #[test]
+    fn removed_tabular_section_rows_are_cleaned() {
+        let source = demo_configuration();
+        let mut target = demo_configuration();
+        target
+            .objects
+            .iter_mut()
+            .find(|o| o.name == "Заказы")
+            .unwrap()
+            .tabular_sections
+            .clear();
+
+        let mut db = Db::new(source);
+        {
+            let docs = db.documents.get_mut("Заказы").unwrap();
+            let mut row = std::collections::BTreeMap::new();
+            row.insert(
+                "Номенклатура".to_string(),
+                crate::core::Value::String("Товар".into()),
+            );
+            row.insert("Цена".to_string(), crate::core::Value::Number(10.0));
+            let mut tabular = std::collections::BTreeMap::new();
+            tabular.insert("Товары".to_string(), vec![row]);
+            docs.push(crate::core::DocumentObject {
+                number: "00000001".into(),
+                tabular,
+                ..Default::default()
+            });
+        }
+
+        let plan = plan(&db, &target);
+        assert_eq!(plan.stale_attribute_values, vec![("Заказы".to_string(), 2)]);
+        assert!(apply(&mut db, &target).is_err());
+
+        let report = apply_forced(&mut db, &target);
+        assert_eq!(report.stale_attribute_values, vec![("Заказы".to_string(), 2)]);
+        assert!(db.documents["Заказы"][0].tabular.is_empty());
+        assert_eq!(db.documents["Заказы"].len(), 1);
     }
 
     #[test]
