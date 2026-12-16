@@ -8,6 +8,7 @@
 //! [`model`] provides that editable model; [`project`] adds project lifecycle
 //! (open/save/revert, dirty tracking, recent projects).
 
+pub mod editor;
 pub mod model;
 pub mod project;
 
