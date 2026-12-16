@@ -12,7 +12,7 @@ use clone1c_rust::designer::Project;
 use clone1c_rust::jesc;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 fn pct_decode(s: &str) -> String {
@@ -192,7 +192,25 @@ fn respond(stream: &mut TcpStream, code: u16, body: &str) {
     let _ = stream.flush();
 }
 
-fn handle(mut stream: TcpStream, app: &Mutex<Option<Session>>, base: &Option<Db>) {
+/// Session over the server's base snapshot (or the demo), remembering the
+/// base file so configuration export/save and write-back can use it.
+fn base_session(base: &Option<Db>, base_source: &Option<PathBuf>) -> Session {
+    let mut session = match base {
+        Some(db) => Session::with_db(db.clone()),
+        None => Session::new(),
+    };
+    if let Some(source) = base_source {
+        session.set_source_base(source.clone());
+    }
+    session
+}
+
+fn handle(
+    mut stream: TcpStream,
+    app: &Mutex<Option<Session>>,
+    base: &Option<Db>,
+    base_source: &Option<PathBuf>,
+) {
     let req = read_request(&mut stream);
     let (head, body) = match req.split_once("\r\n\r\n") {
         Some((head, body)) => (head, body),
@@ -221,10 +239,7 @@ fn handle(mut stream: TcpStream, app: &Mutex<Option<Session>>, base: &Option<Db>
             let mut a = app.lock().unwrap();
             let (ok, detail) = if op == "enterprise.open" {
                 // Reset to a fresh session over the same base snapshot (or demo).
-                *a = Some(match base {
-                    Some(db) => Session::with_db(db.clone()),
-                    None => Session::new(),
-                });
+                *a = Some(base_session(base, base_source));
                 (true, "enterprise-opened".to_string())
             } else {
                 match a.as_mut() {
@@ -268,15 +283,74 @@ fn handle(mut stream: TcpStream, app: &Mutex<Option<Session>>, base: &Option<Db>
             if guard.is_none() {
                 // No enterprise session yet: apply to a fresh one (the base
                 // snapshot when CLONE1C_BASE is set, otherwise the demo).
-                *guard = Some(match base {
-                    Some(db) => Session::with_db(db.clone()),
-                    None => Session::new(),
-                });
+                *guard = Some(base_session(base, base_source));
             }
             let session = guard.as_mut().unwrap();
             match session.apply_configuration(&project.model) {
                 Ok(report) => respond(&mut stream, 200, &report_json(&report)),
                 Err(e) => respond(&mut stream, 200, &json_error(&e.to_string())),
+            }
+        }
+        "/designer/config/export" => {
+            if method != "POST" {
+                respond(
+                    &mut stream,
+                    405,
+                    "{\"ok\":false,\"error\":\"use POST /designer/config/export\"}",
+                );
+                return;
+            }
+            let mut guard = app.lock().unwrap();
+            if guard.is_none() {
+                *guard = Some(base_session(base, base_source));
+            }
+            let session = guard.as_mut().unwrap();
+            // A session created from the base snapshot (or by /designer/launch)
+            // may not know the source file yet; the server's base is it.
+            if session.source_base().is_none() {
+                if let Some(source) = base_source {
+                    session.set_source_base(source.clone());
+                }
+            }
+            match session.configuration_bundle() {
+                Ok(bundle) => respond(
+                    &mut stream,
+                    200,
+                    &format!("{{\"ok\":true,\"bundle\":{}}}", jesc(&bundle)),
+                ),
+                Err(e) => respond(&mut stream, 400, &json_error(&e)),
+            }
+        }
+        "/designer/config/save" => {
+            if method != "POST" {
+                respond(
+                    &mut stream,
+                    405,
+                    "{\"ok\":false,\"error\":\"use POST /designer/config/save\"}",
+                );
+                return;
+            }
+            let expected =
+                "expected a JSON body {\"path\": \"<target>\", \"bundle\": \"<text>\"}";
+            let (Some(target), Some(bundle)) =
+                (json_string(body, "path"), json_string(body, "bundle"))
+            else {
+                respond(&mut stream, 400, &json_error(expected));
+                return;
+            };
+            let mut guard = app.lock().unwrap();
+            if guard.is_none() {
+                *guard = Some(base_session(base, base_source));
+            }
+            let session = guard.as_mut().unwrap();
+            if session.source_base().is_none() {
+                if let Some(source) = base_source {
+                    session.set_source_base(source.clone());
+                }
+            }
+            match session.save_configuration_bundle(Path::new(&target), &bundle) {
+                Ok(()) => respond(&mut stream, 200, "{\"ok\":true}"),
+                Err(e) => respond(&mut stream, 400, &json_error(&e)),
             }
         }
         "/designer/launch" => {
@@ -337,26 +411,30 @@ fn main() {
     }
 
     // Optional real base snapshot for CLONE1C_BASE; fall back to demo on error.
-    let base: Option<Db> = match std::env::var("CLONE1C_BASE") {
-        Ok(p) if !p.trim().is_empty() => match Session::open_base(Path::new(p.trim())) {
-            Ok(session) => {
-                eprintln!("loaded base {} ({} catalogs, {} documents)", p.trim(), session.db.catalogs.len(), session.db.documents.len());
-                Some(session.db)
-            }
-            Err(e) => {
-                eprintln!("warning: failed to load CLONE1C_BASE={}: {}; using demo", p, e);
-                None
-            }
-        },
-        _ => None,
-    };
+    // The source file is kept next to the snapshot so sessions can export and
+    // write back the configuration.
+    let (base, base_source): (Option<Db>, Option<PathBuf>) =
+        match std::env::var("CLONE1C_BASE") {
+            Ok(p) if !p.trim().is_empty() => match Session::open_base(Path::new(p.trim())) {
+                Ok(session) => {
+                    eprintln!("loaded base {} ({} catalogs, {} documents)", p.trim(), session.db.catalogs.len(), session.db.documents.len());
+                    let source = session.source_base().map(|s| s.to_path_buf());
+                    (Some(session.db), source)
+                }
+                Err(e) => {
+                    eprintln!("warning: failed to load CLONE1C_BASE={}: {}; using demo", p, e);
+                    (None, None)
+                }
+            },
+            _ => (None, None),
+        };
 
     let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind failed");
     eprintln!("1c-clone-rust (headless) listening on 127.0.0.1:{}", port);
     let app: Mutex<Option<Session>> = Mutex::new(None);
     for stream in listener.incoming() {
         if let Ok(s) = stream {
-            handle(s, &app, &base);
+            handle(s, &app, &base, &base_source);
         }
     }
 }

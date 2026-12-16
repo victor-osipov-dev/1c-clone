@@ -176,6 +176,15 @@ impl Session {
         self.source_base.as_deref()
     }
 
+    /// Remember `path` as the source infobase of this session.
+    ///
+    /// Used by the headless server to attach the `CLONE1C_BASE` file to the
+    /// sessions it builds from a base snapshot, so configuration export and
+    /// write-back have something to read from and copy.
+    pub fn set_source_base(&mut self, path: impl Into<PathBuf>) {
+        self.source_base = Some(path.into());
+    }
+
     /// Write the current database into a copy of the source infobase at
     /// `target`, using the existing `core::persist` writer. Missing parent
     /// directories of `target` are created.
@@ -228,6 +237,55 @@ impl Session {
         let target = dir.join(name);
         self.save_to(&target)?;
         Ok(target)
+    }
+
+    /// Editable CONFIG metadata bundle of the source infobase, in the text
+    /// format of [`crate::core::persist::configuration_text_from_cd1`]
+    /// (`#CONFIG-BUNDLE 1` banner, one `#FILE`/`#DATA` pair per metadata file).
+    ///
+    /// A session opened without a real base (`Session::new` /
+    /// `Session::with_db`) has no CONFIG stream to export and returns an
+    /// error, like [`Session::save_to`].
+    pub fn configuration_bundle(&self) -> Result<String, String> {
+        let source = self.source_base.as_deref().ok_or_else(|| {
+            "no source infobase: open the session from a real base \
+             (Session::open_base / CLONE1C_BASE) before exporting the configuration"
+                .to_string()
+        })?;
+        crate::core::persist::configuration_text_from_cd1(source).map_err(|e| e.to_string())
+    }
+
+    /// Write an edited CONFIG bundle (as returned by
+    /// [`Session::configuration_bundle`]) into a copy of the source infobase
+    /// at `target`, using
+    /// [`crate::core::persist::save_configuration_to_copy`]. Missing parent
+    /// directories of `target` are created.
+    ///
+    /// Like [`Session::save_to`], the source infobase itself is never
+    /// modified: a `target` that resolves to the source file is refused, and a
+    /// session without a real base returns an error.
+    pub fn save_configuration_bundle(&self, target: &Path, text: &str) -> Result<(), String> {
+        let source = self.source_base.as_deref().ok_or_else(|| {
+            "no source infobase: open the session from a real base \
+             (Session::open_base / CLONE1C_BASE) before saving the configuration"
+                .to_string()
+        })?;
+        if let Some(parent) = target.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("creating {}: {}", parent.display(), e))?;
+            }
+        }
+        let target_resolved = resolve_target_path(target)?;
+        let source_resolved = resolve_target_path(source)?;
+        if same_path(&source_resolved, &target_resolved) {
+            return Err(format!(
+                "refusing to overwrite the source infobase {}: choose a copy target",
+                source.display()
+            ));
+        }
+        crate::core::persist::save_configuration_to_copy(source, target, text)
+            .map_err(|e| e.to_string())
     }
 
     /// Effective UI kind for the session (`""`, `docList`, `docItem`,
@@ -1186,5 +1244,126 @@ mod tests {
         assert_eq!(written, out.join("source.1CD"));
         let reloaded = Session::open_base(&written).unwrap();
         assert_eq!(reloaded.db.documents("Заказы").len(), 2);
+    }
+
+    // ---- CONFIG bundle through the session --------------------------------
+
+    /// Configuration decoded from the infobase at `path`.
+    fn config_for(path: &Path) -> crate::meta::Configuration {
+        let file = Cd1File::open(path).unwrap();
+        crate::meta::loader::load_configuration(&file).unwrap()
+    }
+
+    /// Replace the `#DATA` line of the `#FILE <name>` section of a bundle.
+    fn with_bundle_data(bundle: &str, name: &str, text: &str) -> String {
+        let mut out = String::new();
+        let mut replacing = false;
+        let mut found = false;
+        for line in bundle.lines() {
+            if replacing {
+                let escaped = text
+                    .replace('\\', "\\\\")
+                    .replace('\n', "\\n")
+                    .replace('\r', "\\r");
+                out.push_str("#DATA ");
+                out.push_str(&escaped);
+                out.push('\n');
+                replacing = false;
+            } else if line == format!("#FILE {}", name) {
+                out.push_str(line);
+                out.push('\n');
+                replacing = true;
+                found = true;
+            } else {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        assert!(found && !replacing, "bundle has no complete {:?} section", name);
+        out
+    }
+
+    #[test]
+    fn configuration_bundle_from_a_source_base_has_the_banner() {
+        let Some((_dir, _source, s)) = open_temp_copy("bundle-read") else {
+            return;
+        };
+        let bundle = s.configuration_bundle().unwrap();
+        assert!(bundle.starts_with("#CONFIG-BUNDLE 1"));
+        assert!(bundle.contains("#CONFIG-BUNDLE 1"));
+        assert!(bundle.contains("#FILE root"));
+    }
+
+    #[test]
+    fn saved_configuration_bundle_reloads_the_same_configuration() {
+        let Some((dir, source, s)) = open_temp_copy("bundle-save") else {
+            return;
+        };
+        let before_bytes = std::fs::read(&source).unwrap();
+        let before = config_for(&source);
+        let bundle = s.configuration_bundle().unwrap();
+        let target = dir.0.join("config-copy.1CD");
+
+        s.save_configuration_bundle(&target, &bundle).unwrap();
+
+        assert_eq!(std::fs::read(&source).unwrap(), before_bytes, "source was modified");
+        assert_eq!(config_for(&target), before);
+    }
+
+    #[test]
+    fn save_configuration_bundle_refuses_the_source_infobase() {
+        let Some((_dir, source, s)) = open_temp_copy("bundle-guard") else {
+            return;
+        };
+        let bundle = s.configuration_bundle().unwrap();
+        let before = std::fs::read(&source).unwrap();
+        let err = s
+            .save_configuration_bundle(&source, &bundle)
+            .unwrap_err();
+        assert!(err.contains("refusing"), "{}", err);
+        assert_eq!(std::fs::read(&source).unwrap(), before);
+    }
+
+    #[test]
+    fn configuration_bundle_without_a_source_base_is_an_error() {
+        let dir = TempDir::new("bundle-no-source");
+        let s = Session::new();
+        let err = s.configuration_bundle().unwrap_err();
+        assert!(err.contains("no source infobase"), "{}", err);
+        let target = dir.0.join("out.1CD");
+        let err = s
+            .save_configuration_bundle(&target, "#CONFIG-BUNDLE 1\n")
+            .unwrap_err();
+        assert!(err.contains("no source infobase"), "{}", err);
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn changed_version_in_a_bundle_reloads_the_changed_version() {
+        let Some((dir, source, s)) = open_temp_copy("bundle-version") else {
+            return;
+        };
+        let bundle = s.configuration_bundle().unwrap();
+        let changed = with_bundle_data(&bundle, "version", "{2,424242}");
+        let target = dir.0.join("version.1CD");
+
+        s.save_configuration_bundle(&target, &changed).unwrap();
+
+        let before = config_for(&source);
+        let after = config_for(&target);
+        assert_ne!(before.version, "424242");
+        assert_eq!(after.version, "424242");
+        assert_eq!(after.name, before.name);
+    }
+
+    #[test]
+    fn malformed_configuration_bundle_is_refused_without_a_target() {
+        let Some((dir, _source, s)) = open_temp_copy("bundle-bad") else {
+            return;
+        };
+        let target = dir.0.join("bad.1CD");
+        let err = s.save_configuration_bundle(&target, "not a bundle").unwrap_err();
+        assert!(err.contains("CONFIG bundle"), "{}", err);
+        assert!(!target.exists());
     }
 }
