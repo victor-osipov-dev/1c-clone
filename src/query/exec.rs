@@ -832,31 +832,48 @@ fn build_virtual_source(
     env: &EvalEnv,
     kind: VirtualTableKind,
 ) -> Result<SourceData, QueryError> {
-    let (balance_period, start_key, end_key) = match kind {
+    let (balance_period, start_key, end_key, periodicity) = match kind {
         VirtualTableKind::Balance => {
             if args.len() > 1 {
                 return Err(QueryError::Unsupported(
                     "virtual balance table accepts at most one period argument".into(),
                 ));
             }
-            (optional_period_arg(args, 0, env)?, None, None)
+            (optional_period_arg(args, 0, env)?, None, None, None)
         }
         VirtualTableKind::Turnover => {
-            if args.len() > 2 {
+            if args.len() > 3 {
                 return Err(QueryError::Unsupported(
-                    "virtual turnover table accepts at most two period arguments".into(),
+                    "virtual turnover table accepts at most three arguments (start, end, periodicity)"
+                        .into(),
                 ));
             }
+            let periodicity = match args.get(2) {
+                Some(Some(expr)) => Some(periodicity_from_expr(expr, env)?),
+                _ => None,
+            };
             (
                 None,
                 optional_period_arg(args, 0, env)?,
                 optional_period_arg(args, 1, env)?,
+                periodicity,
             )
         }
     };
 
     let (dim_names, resource_names) = register_layout(register);
-    let mut base_names = dim_names.clone();
+    let period_column: Option<&str> = match periodicity {
+        Some(Periodicity::Registrar) => Some("Регистратор"),
+        Some(_) => Some("Период"),
+        None => None,
+    };
+    let mut base_names = Vec::new();
+    if let Some(c) = period_column {
+        push_unique(&mut base_names, c);
+    }
+    for d in &dim_names {
+        push_unique(&mut base_names, d);
+    }
     for r in &resource_names {
         push_unique(&mut base_names, r);
     }
@@ -877,7 +894,13 @@ fn build_virtual_source(
     // Modeled: all groups with at least one movement are returned, even when
     // every summed resource is zero (1C itself hides zeros only via report
     // composition). Groups preserve first-seen movement order.
-    let mut groups: Vec<(Vec<Value>, Vec<f64>)> = Vec::new();
+    struct VirtualGroup {
+        period: Option<Value>,
+        registrar: Option<Value>,
+        dims: Vec<Value>,
+        sums: Vec<f64>,
+    }
+    let mut groups: Vec<VirtualGroup> = Vec::new();
     for movement in db.register_movements(&register.name) {
         match kind {
             VirtualTableKind::Balance => {
@@ -908,6 +931,22 @@ fn build_virtual_source(
                 }
             }
         }
+        let mut period_value = None;
+        let mut registrar_value = None;
+        match periodicity {
+            Some(Periodicity::Registrar) => {
+                registrar_value = Some(Value::Ref(movement.registrar.clone()));
+            }
+            Some(p) => {
+                let Some(doc_key) = movement_period_key(db, movement) else {
+                    continue;
+                };
+                period_value = Some(Value::Date(format_date_key(period_bucket_start(
+                    doc_key, p,
+                ))));
+            }
+            None => {}
+        }
         let dim_values: Vec<Value> = dim_names
             .iter()
             .map(|d| {
@@ -919,10 +958,17 @@ fn build_virtual_source(
                     .unwrap_or(Value::Undefined)
             })
             .collect();
-        let group_idx = match groups.iter().position(|(k, _)| *k == dim_values) {
+        let group_idx = match groups.iter().position(|g| {
+            g.period == period_value && g.registrar == registrar_value && g.dims == dim_values
+        }) {
             Some(i) => i,
             None => {
-                groups.push((dim_values, vec![0.0; resource_names.len()]));
+                groups.push(VirtualGroup {
+                    period: period_value,
+                    registrar: registrar_value,
+                    dims: dim_values,
+                    sums: vec![0.0; resource_names.len()],
+                });
                 groups.len() - 1
             }
         };
@@ -932,17 +978,25 @@ fn build_virtual_source(
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case(rname))
             {
-                groups[group_idx].1[i] += *value;
+                groups[group_idx].sums[i] += *value;
             }
         }
     }
 
-    for (dim_values, sums) in groups {
+    for group in groups {
         let mut fields = Vec::new();
-        for (name, value) in dim_names.iter().zip(dim_values.into_iter()) {
+        if let Some(c) = period_column {
+            let value = if c == "Регистратор" {
+                group.registrar.unwrap_or(Value::Undefined)
+            } else {
+                group.period.unwrap_or(Value::Undefined)
+            };
+            push_field(&mut fields, c, value);
+        }
+        for (name, value) in dim_names.iter().zip(group.dims.into_iter()) {
             push_field(&mut fields, name, value);
         }
-        for (name, sum) in resource_names.iter().zip(sums.into_iter()) {
+        for (name, sum) in resource_names.iter().zip(group.sums.into_iter()) {
             push_field(&mut fields, name, Value::Number(sum));
         }
         build_normal_row(&mut source, fields, &ns_names);
@@ -2028,6 +2082,139 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146097 + doe - 719468
+}
+
+/// Inverse of [`days_from_civil`]: (year, month, day) for days since 1970-01-01.
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let y = y + if m <= 2 { 1 } else { 0 };
+    (y, m, d)
+}
+
+/// Turnover periodicity (`Обороты(Начало, Конец, Периодичность)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Periodicity {
+    Second,
+    Minute,
+    Hour,
+    Day,
+    Week,
+    Decade,
+    Month,
+    Quarter,
+    HalfYear,
+    Year,
+    Registrar,
+}
+
+fn parse_periodicity(name: &str) -> Result<Periodicity, QueryError> {
+    match name.trim().to_lowercase().as_str() {
+        "секунда" | "second" => Ok(Periodicity::Second),
+        "минута" | "minute" => Ok(Periodicity::Minute),
+        "час" | "hour" => Ok(Periodicity::Hour),
+        "день" | "day" => Ok(Periodicity::Day),
+        "неделя" | "week" => Ok(Periodicity::Week),
+        "декада" | "decade" => Ok(Periodicity::Decade),
+        "месяц" | "month" => Ok(Periodicity::Month),
+        "квартал" | "quarter" => Ok(Periodicity::Quarter),
+        "полугодие" | "halfyear" | "half_year" | "half-year" => Ok(Periodicity::HalfYear),
+        "год" | "year" => Ok(Periodicity::Year),
+        "регистратор" | "recorder" => Ok(Periodicity::Registrar),
+        // Modeled: the model has no register periodicity metadata, so `Авто`
+        // groups by recorder (the finest standard periodicity).
+        "авто" | "auto" => Ok(Periodicity::Registrar),
+        other => Err(QueryError::Unsupported(format!(
+            "unknown turnover periodicity: {}",
+            other
+        ))),
+    }
+}
+
+fn periodicity_from_expr(expr: &Expr, env: &EvalEnv) -> Result<Periodicity, QueryError> {
+    let name = match expr {
+        Expr::Field(path) if path.len() == 1 => path[0].clone(),
+        Expr::Str(s) => s.clone(),
+        other => {
+            let empty = RowData::default();
+            match eval_expr(other, &empty, env)? {
+                Value::String(s) => s,
+                other => {
+                    return Err(QueryError::Unsupported(format!(
+                        "turnover periodicity must be a name or string, got {}",
+                        other
+                    )))
+                }
+            }
+        }
+    };
+    parse_periodicity(&name)
+}
+
+/// Start (in date-key seconds) of the calendar bucket containing `key`.
+/// Weeks start on Monday; decades split a month into 1-10, 11-20, 21-end.
+fn period_bucket_start(key: i64, p: Periodicity) -> i64 {
+    match p {
+        Periodicity::Minute => key - key.rem_euclid(60),
+        Periodicity::Hour => key - key.rem_euclid(3600),
+        Periodicity::Second | Periodicity::Registrar => key,
+        _ => {
+            let day = key.div_euclid(86400);
+            let (y, m, d) = civil_from_days(day);
+            let start_day = match p {
+                Periodicity::Day => day,
+                Periodicity::Week => day - (day + 3).rem_euclid(7),
+                Periodicity::Decade => {
+                    let sd = if d <= 10 {
+                        1
+                    } else if d <= 20 {
+                        11
+                    } else {
+                        21
+                    };
+                    days_from_civil(y, m, sd)
+                }
+                Periodicity::Month => days_from_civil(y, m, 1),
+                Periodicity::Quarter => {
+                    let sm = ((m - 1) / 3) * 3 + 1;
+                    days_from_civil(y, sm, 1)
+                }
+                Periodicity::HalfYear => {
+                    let sm = if m <= 6 { 1 } else { 7 };
+                    days_from_civil(y, sm, 1)
+                }
+                Periodicity::Year => days_from_civil(y, 1, 1),
+                Periodicity::Minute
+                | Periodicity::Hour
+                | Periodicity::Second
+                | Periodicity::Registrar => unreachable!(),
+            };
+            start_day * 86400
+        }
+    }
+}
+
+/// Format a date-key back into the 1C display form `DD.MM.YYYY H:MM:SS`.
+fn format_date_key(key: i64) -> String {
+    let day = key.div_euclid(86400);
+    let secs = key.rem_euclid(86400);
+    let (y, m, d) = civil_from_days(day);
+    format!(
+        "{:02}.{:02}.{:04} {:02}:{:02}:{:02}",
+        d,
+        m,
+        y,
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
 }
 
 fn collect_expr_subqueries(

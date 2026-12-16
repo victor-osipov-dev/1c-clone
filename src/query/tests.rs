@@ -1707,10 +1707,219 @@ fn turnover_virtual_table_period_bounds() {
     assert!(matches!(too_many_balance, Err(QueryError::Unsupported(_))));
     let too_many_turnover = execute(
         &db,
-        "ВЫБРАТЬ * ИЗ ОстаткиТоваров.Обороты('20270101', '20270131', \"Месяц\")",
+        "ВЫБРАТЬ * ИЗ ОстаткиТоваров.Обороты('20270101', '20270131', \"Месяц\", 0)",
         &params(&[]),
     );
     assert!(matches!(too_many_turnover, Err(QueryError::Unsupported(_))));
+}
+
+#[test]
+fn turnover_virtual_table_periodicity() {
+    let mut db = demo_db();
+    db.post_document("Заказы", "00000002").unwrap();
+
+    let nom1 = Value::Ref(Ref::new("Номенклатура", "000000001"));
+    let nom2 = Value::Ref(Ref::new("Номенклатура", "000000002"));
+    let doc1 = Value::Ref(Ref::new("Заказы", "00000001"));
+    let doc2 = Value::Ref(Ref::new("Заказы", "00000002"));
+
+    // Monthly buckets: doc1 (31.12.2026) and doc2 (02.01.2027) fall in
+    // different months; Период is the first day of the bucket at 00:00:00.
+    let monthly = execute(
+        &db,
+        "ВЫБРАТЬ Период, Номенклатура, Количество ИЗ ОстаткиТоваров.Обороты('20261201', '20270131', Месяц) УПОРЯДОЧИТЬ ПО Номенклатура, Период",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(monthly.columns, vec!["Период", "Номенклатура", "Количество"]);
+    assert_eq!(
+        monthly.rows,
+        vec![
+            vec![
+                Value::Date("01.12.2026 00:00:00".into()),
+                nom1.clone(),
+                Value::Number(2.0),
+            ],
+            vec![
+                Value::Date("01.01.2027 00:00:00".into()),
+                nom1.clone(),
+                Value::Number(2.0),
+            ],
+            vec![
+                Value::Date("01.01.2027 00:00:00".into()),
+                nom2.clone(),
+                Value::Number(4.0),
+            ],
+        ]
+    );
+
+    // Quarter and year bucket starts.
+    let quarterly = execute(
+        &db,
+        "ВЫБРАТЬ Период, Номенклатура, Количество ИЗ ОстаткиТоваров.Обороты('20261001', '20270331', Квартал) УПОРЯДОЧИТЬ ПО Номенклатура, Период",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        quarterly.rows,
+        vec![
+            vec![
+                Value::Date("01.10.2026 00:00:00".into()),
+                nom1.clone(),
+                Value::Number(2.0),
+            ],
+            vec![
+                Value::Date("01.01.2027 00:00:00".into()),
+                nom1.clone(),
+                Value::Number(2.0),
+            ],
+            vec![
+                Value::Date("01.01.2027 00:00:00".into()),
+                nom2.clone(),
+                Value::Number(4.0),
+            ],
+        ]
+    );
+    let yearly = execute(
+        &db,
+        "ВЫБРАТЬ Период, Номенклатура, Количество ИЗ ОстаткиТоваров.Обороты('20260101', '20271231', \"Год\") УПОРЯДОЧИТЬ ПО Номенклатура, Период",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        yearly.rows,
+        vec![
+            vec![
+                Value::Date("01.01.2026 00:00:00".into()),
+                nom1.clone(),
+                Value::Number(2.0),
+            ],
+            vec![
+                Value::Date("01.01.2027 00:00:00".into()),
+                nom1.clone(),
+                Value::Number(2.0),
+            ],
+            vec![
+                Value::Date("01.01.2027 00:00:00".into()),
+                nom2.clone(),
+                Value::Number(4.0),
+            ],
+        ]
+    );
+
+    // Daily buckets.
+    let daily = execute(
+        &db,
+        "ВЫБРАТЬ Период, Номенклатура, Количество ИЗ ОстаткиТоваров.Обороты(, , День) УПОРЯДОЧИТЬ ПО Номенклатура, Период",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        daily.rows,
+        vec![
+            vec![
+                Value::Date("31.12.2026 00:00:00".into()),
+                nom1.clone(),
+                Value::Number(2.0),
+            ],
+            vec![
+                Value::Date("02.01.2027 00:00:00".into()),
+                nom1.clone(),
+                Value::Number(2.0),
+            ],
+            vec![
+                Value::Date("02.01.2027 00:00:00".into()),
+                nom2.clone(),
+                Value::Number(4.0),
+            ],
+        ]
+    );
+
+    // Weekly buckets start on Monday: 31.12.2026 (Thu) and 02.01.2027 (Sat)
+    // share the week starting 28.12.2026, so their amounts are summed.
+    let weekly = execute(
+        &db,
+        "ВЫБРАТЬ Период, Номенклатура, Количество ИЗ ОстаткиТоваров.Обороты(, , Неделя) УПОРЯДОЧИТЬ ПО Номенклатура",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        weekly.rows,
+        vec![
+            vec![
+                Value::Date("28.12.2026 00:00:00".into()),
+                nom1.clone(),
+                Value::Number(4.0),
+            ],
+            vec![
+                Value::Date("28.12.2026 00:00:00".into()),
+                nom2.clone(),
+                Value::Number(4.0),
+            ],
+        ]
+    );
+
+    // English periodicity name and periodicity from a query parameter.
+    let p = params(&[("Период", Value::String("Месяц".into()))]);
+    let by_param = execute(
+        &db,
+        "ВЫБРАТЬ Период, Номенклатура, Количество ИЗ ОстаткиТоваров.Обороты('20261201', '20270131', &Период) УПОРЯДОЧИТЬ ПО Номенклатура, Период",
+        &p,
+    )
+    .unwrap();
+    assert_eq!(by_param.rows, monthly.rows);
+    let english = execute(
+        &db,
+        "ВЫБРАТЬ Период, Номенклатура, Количество ИЗ ОстаткиТоваров.Turnovers('20261201', '20270131', Month) УПОРЯДОЧИТЬ ПО Номенклатура, Период",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(english.rows, monthly.rows);
+
+    // Periodicity "Регистратор": rows are grouped per registrar and dimension,
+    // exposed via the `Регистратор` column instead of `Период`.
+    let by_registrar = execute(
+        &db,
+        "ВЫБРАТЬ Регистратор, Номенклатура, Количество ИЗ ОстаткиТоваров.Обороты(, , Регистратор) УПОРЯДОЧИТЬ ПО Номенклатура, Регистратор",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        by_registrar.columns,
+        vec!["Регистратор", "Номенклатура", "Количество"]
+    );
+    assert_eq!(
+        by_registrar.rows,
+        vec![
+            vec![doc1.clone(), nom1.clone(), Value::Number(2.0)],
+            vec![doc2.clone(), nom1.clone(), Value::Number(2.0)],
+            vec![doc2.clone(), nom2.clone(), Value::Number(4.0)],
+        ]
+    );
+
+    // `Авто` is modeled as `Регистратор`.
+    let auto = execute(
+        &db,
+        "ВЫБРАТЬ Регистратор, Номенклатура, Количество ИЗ ОстаткиТоваров.Обороты(, , Авто) УПОРЯДОЧИТЬ ПО Номенклатура, Регистратор",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(auto.columns, by_registrar.columns);
+    assert_eq!(auto.rows, by_registrar.rows);
+
+    // Unknown periodicity / non-string expression are modeled errors.
+    let unknown = execute(
+        &db,
+        "ВЫБРАТЬ * ИЗ ОстаткиТоваров.Обороты(, , Век)",
+        &params(&[]),
+    );
+    assert!(matches!(unknown, Err(QueryError::Unsupported(_))));
+    let numeric = execute(
+        &db,
+        "ВЫБРАТЬ * ИЗ ОстаткиТоваров.Обороты(, , 123)",
+        &params(&[]),
+    );
+    assert!(matches!(numeric, Err(QueryError::Unsupported(_))));
 }
 
 #[test]
