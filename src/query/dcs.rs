@@ -125,6 +125,27 @@ impl Aggregate {
     }
 }
 
+/// Calculated field: a column computed from the dataset fields with a small
+/// arithmetic expression (`"Цена * Количество"`, `"Наименование + \" (архив)\""`).
+///
+/// Supported: numbers, string literals in double quotes, field names
+/// (case-insensitive), `+ - * /`, unary minus and parentheses. `+` concatenates
+/// strings. An unknown field or a division by zero yields `Неопределено`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CalculatedField {
+    pub name: String,
+    pub expression: String,
+}
+
+impl CalculatedField {
+    pub fn new(name: impl Into<String>, expression: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            expression: expression.into(),
+        }
+    }
+}
+
 /// Composition settings applied to the dataset result.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Settings {
@@ -138,6 +159,8 @@ pub struct Settings {
     pub aggregates: Vec<Aggregate>,
     /// Append a grand-total row after the groups.
     pub include_totals: bool,
+    /// Columns computed before filtering/grouping; they can be used everywhere.
+    pub calculated_fields: Vec<CalculatedField>,
 }
 
 /// Composed report output.
@@ -187,6 +210,8 @@ impl CompositionSchema {
 
 /// Applies composition settings to an executed query result.
 pub fn compose(data: &QueryResult, settings: &Settings) -> CompositionResult {
+    let extended = extend(data, &settings.calculated_fields);
+    let data = &extended;
     let columns = &data.columns;
     let filtered: Vec<&Vec<Value>> = data
         .rows
@@ -426,6 +451,372 @@ fn presentation(value: &Value) -> String {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Calculated fields
+// ---------------------------------------------------------------------------
+
+/// Adds calculated columns to the dataset; later fields see earlier ones.
+fn extend(data: &QueryResult, calculated: &[CalculatedField]) -> QueryResult {
+    if calculated.is_empty() {
+        return data.clone();
+    }
+    let mut columns = data.columns.clone();
+    columns.extend(calculated.iter().map(|field| field.name.clone()));
+    let rows = data
+        .rows
+        .iter()
+        .map(|row| {
+            let mut values = row.clone();
+            let mut known = data.columns.clone();
+            for field in calculated {
+                let value =
+                    eval_expression(&field.expression, &known, &values).unwrap_or(Value::Undefined);
+                known.push(field.name.clone());
+                values.push(value);
+            }
+            values
+        })
+        .collect();
+    QueryResult { columns, rows }
+}
+
+fn eval_expression(expression: &str, columns: &[String], values: &[Value]) -> Option<Value> {
+    let mut parser = ExpressionParser {
+        chars: expression.chars().collect(),
+        pos: 0,
+        columns,
+        values,
+    };
+    let value = parser.parse_sum()?;
+    parser.skip_ws();
+    if parser.pos == parser.chars.len() {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+struct ExpressionParser<'a> {
+    chars: Vec<char>,
+    pos: usize,
+    columns: &'a [String],
+    values: &'a [Value],
+}
+
+impl ExpressionParser<'_> {
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let ch = self.peek();
+        if ch.is_some() {
+            self.pos += 1;
+        }
+        ch
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(c) if c.is_whitespace()) {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_sum(&mut self) -> Option<Value> {
+        let mut left = self.parse_product()?;
+        loop {
+            self.skip_ws();
+            match self.peek() {
+                Some('+') => {
+                    self.bump();
+                    left = add_values(&left, &self.parse_product()?)?;
+                }
+                Some('-') => {
+                    self.bump();
+                    left = subtract_values(&left, &self.parse_product()?)?;
+                }
+                _ => return Some(left),
+            }
+        }
+    }
+
+    fn parse_product(&mut self) -> Option<Value> {
+        let mut left = self.parse_unary()?;
+        loop {
+            self.skip_ws();
+            match self.peek() {
+                Some('*') => {
+                    self.bump();
+                    let right = self.parse_unary()?;
+                    left = Value::Number(as_number(&left)? * as_number(&right)?);
+                }
+                Some('/') => {
+                    self.bump();
+                    let right = self.parse_unary()?;
+                    let divisor = as_number(&right)?;
+                    if divisor == 0.0 {
+                        return None;
+                    }
+                    left = Value::Number(as_number(&left)? / divisor);
+                }
+                _ => return Some(left),
+            }
+        }
+    }
+
+    fn parse_unary(&mut self) -> Option<Value> {
+        self.skip_ws();
+        if self.peek() == Some('-') {
+            self.bump();
+            return Some(Value::Number(-as_number(&self.parse_unary()?)?));
+        }
+        self.parse_primary()
+    }
+
+    fn parse_primary(&mut self) -> Option<Value> {
+        self.skip_ws();
+        match self.peek()? {
+            '(' => {
+                self.bump();
+                let value = self.parse_sum()?;
+                self.skip_ws();
+                if self.bump()? != ')' {
+                    return None;
+                }
+                Some(value)
+            }
+            '"' => {
+                self.bump();
+                let mut text = String::new();
+                loop {
+                    match self.bump()? {
+                        '"' if self.peek() == Some('"') => {
+                            self.bump();
+                            text.push('"');
+                        }
+                        '"' => break,
+                        ch => text.push(ch),
+                    }
+                }
+                Some(Value::String(text))
+            }
+            ch if ch.is_ascii_digit() || ch == '.' => {
+                let mut text = String::new();
+                while matches!(self.peek(), Some(c) if c.is_ascii_digit() || c == '.') {
+                    text.push(self.bump().expect("peeked"));
+                }
+                text.parse::<f64>().ok().map(Value::Number)
+            }
+            ch if ch.is_alphabetic() || ch == '_' => {
+                let mut name = String::new();
+                while matches!(self.peek(), Some(c) if c.is_alphanumeric() || c == '_') {
+                    name.push(self.bump().expect("peeked"));
+                }
+                let index = field_index(self.columns, &name)?;
+                self.values.get(index).cloned()
+            }
+            _ => None,
+        }
+    }
+}
+
+fn add_values(a: &Value, b: &Value) -> Option<Value> {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => Some(Value::Number(x + y)),
+        (Value::String(x), other) => Some(Value::String(format!("{}{}", x, other.to_1c_string()))),
+        (other, Value::String(y)) => Some(Value::String(format!("{}{}", other.to_1c_string(), y))),
+        _ => None,
+    }
+}
+
+fn subtract_values(a: &Value, b: &Value) -> Option<Value> {
+    Some(Value::Number(as_number(a)? - as_number(b)?))
+}
+
+fn as_number(value: &Value) -> Option<f64> {
+    match value {
+        Value::Number(n) => Some(*n),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Nested groupings
+// ---------------------------------------------------------------------------
+
+/// One grouping level of a hierarchical report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupLevel {
+    pub fields: Vec<String>,
+    pub aggregates: Vec<Aggregate>,
+}
+
+impl GroupLevel {
+    pub fn new(fields: Vec<String>) -> Self {
+        Self {
+            fields,
+            aggregates: Vec::new(),
+        }
+    }
+
+    pub fn with_aggregates(mut self, aggregates: Vec<Aggregate>) -> Self {
+        self.aggregates = aggregates;
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HierarchyRowKind {
+    Detail,
+    Group,
+    Total,
+}
+
+/// One row of a hierarchical composition: a detail row, a group header with
+/// subtotals, or the grand-total row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HierarchyRow {
+    pub kind: HierarchyRowKind,
+    /// Grouping level (0 for detail and total rows).
+    pub level: usize,
+    /// Named values: dataset fields for details, group field values and
+    /// aggregate aliases for group/total rows.
+    pub cells: BTreeMap<String, Value>,
+}
+
+/// Hierarchical composition output (groups in pre-order, then their details).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HierarchyResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<HierarchyRow>,
+}
+
+impl HierarchyResult {
+    pub fn column_index(&self, name: &str) -> Option<usize> {
+        let wanted = name.to_lowercase();
+        self.columns
+            .iter()
+            .position(|c| c.to_lowercase() == wanted)
+    }
+
+    pub fn group_rows(&self) -> impl Iterator<Item = &HierarchyRow> {
+        self.rows
+            .iter()
+            .filter(|row| row.kind == HierarchyRowKind::Group)
+    }
+}
+
+/// Composes a hierarchical report: for every level, a group header with that
+/// level's aggregates followed by its nested groups/details. `include_totals`
+/// appends a grand-total row with the first level's aggregates.
+pub fn compose_hierarchy(
+    data: &QueryResult,
+    levels: &[GroupLevel],
+    order: &[OrderItem],
+    include_totals: bool,
+) -> HierarchyResult {
+    let records: Vec<&Vec<Value>> = data.rows.iter().collect();
+    let mut columns = data.columns.clone();
+    for level in levels {
+        for aggregate in &level.aggregates {
+            if !columns
+                .iter()
+                .any(|column| column.eq_ignore_ascii_case(&aggregate.alias))
+            {
+                columns.push(aggregate.alias.clone());
+            }
+        }
+    }
+
+    let mut rows = Vec::new();
+    walk_levels(&records, &data.columns, levels, order, 0, &[], &mut rows);
+
+    if include_totals {
+        if let Some(first) = levels.first() {
+            let mut cells = BTreeMap::new();
+            for aggregate in &first.aggregates {
+                cells.insert(
+                    aggregate.alias.clone(),
+                    aggregate_value(aggregate, &records, &data.columns),
+                );
+            }
+            rows.push(HierarchyRow {
+                kind: HierarchyRowKind::Total,
+                level: 0,
+                cells,
+            });
+        }
+    }
+
+    HierarchyResult { columns, rows }
+}
+
+fn walk_levels(
+    records: &[&Vec<Value>],
+    columns: &[String],
+    levels: &[GroupLevel],
+    order: &[OrderItem],
+    level: usize,
+    parent: &[(String, Value)],
+    out: &mut Vec<HierarchyRow>,
+) {
+    if level >= levels.len() {
+        let mut details: Vec<Vec<Value>> = records.iter().map(|row| (*row).clone()).collect();
+        details.sort_by(|a, b| compare_rows(a, b, columns, order));
+        for values in details {
+            out.push(HierarchyRow {
+                kind: HierarchyRowKind::Detail,
+                level,
+                cells: columns.iter().cloned().zip(values).collect(),
+            });
+        }
+        return;
+    }
+
+    let fields: Vec<(String, usize)> = levels[level]
+        .fields
+        .iter()
+        .filter_map(|name| field_index(columns, name).map(|index| (columns[index].clone(), index)))
+        .collect();
+    let mut groups: BTreeMap<Vec<String>, (Vec<(String, Value)>, Vec<&Vec<Value>>)> = BTreeMap::new();
+    for &record in records {
+        let mut values = parent.to_vec();
+        for (name, index) in &fields {
+            values.push((name.clone(), record[*index].clone()));
+        }
+        let key: Vec<String> = values.iter().map(|(_, value)| presentation(value)).collect();
+        groups
+            .entry(key)
+            .or_insert_with(|| (values, Vec::new()))
+            .1
+            .push(record);
+    }
+
+    for (_, (values, group_records)) in groups {
+        let mut cells: BTreeMap<String, Value> = values.iter().cloned().collect();
+        for aggregate in &levels[level].aggregates {
+            cells.insert(
+                aggregate.alias.clone(),
+                aggregate_value(aggregate, &group_records, columns),
+            );
+        }
+        out.push(HierarchyRow {
+            kind: HierarchyRowKind::Group,
+            level,
+            cells,
+        });
+        walk_levels(
+            &group_records,
+            columns,
+            levels,
+            order,
+            level + 1,
+            &values,
+            out,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -597,5 +988,94 @@ mod tests {
             ..Default::default()
         };
         assert!(compose(&data, &settings).rows.is_empty());
+    }
+
+    #[test]
+    fn calculated_fields_extend_the_dataset() {
+        let data = data(
+            &["Цена", "Количество"],
+            &[&[n(10.0), n(2.0)], &[n(5.0), n(3.0)]],
+        );
+        let settings = Settings {
+            calculated_fields: vec![
+                CalculatedField::new("Сумма", "Цена * Количество"),
+                CalculatedField::new("Подпись", "\"Итого: \" + Сумма"),
+            ],
+            filter: vec![FilterItem::new("Сумма", Comparison::Gt, n(10.0))],
+            fields: vec!["Подпись".into(), "Сумма".into()],
+            ..Default::default()
+        };
+        let result = compose(&data, &settings);
+        assert_eq!(result.columns, vec!["Подпись", "Сумма"]);
+        assert_eq!(
+            result.rows,
+            vec![
+                vec![s("Итого: 20"), n(20.0)],
+                vec![s("Итого: 15"), n(15.0)],
+            ]
+        );
+
+        let bad = Settings {
+            calculated_fields: vec![
+                CalculatedField::new("Плохо", "НетПоля + 1"),
+                CalculatedField::new("Деление", "1 / (Цена - Цена)"),
+            ],
+            ..Default::default()
+        };
+        let result = compose(&data, &bad);
+        assert_eq!(result.columns[2], "Плохо");
+        assert_eq!(result.rows[0][2], Value::Undefined);
+        assert_eq!(result.rows[0][3], Value::Undefined);
+    }
+
+    #[test]
+    fn hierarchy_groups_with_subtotals_and_totals() {
+        let data = data(
+            &["Склад", "Товар", "Сумма"],
+            &[
+                &[s("Основной"), s("А"), n(10.0)],
+                &[s("Розница"), s("Б"), n(5.0)],
+                &[s("Основной"), s("В"), n(20.0)],
+            ],
+        );
+        let levels = vec![
+            GroupLevel::new(vec!["Склад".into()]).with_aggregates(vec![Aggregate::new(
+                "Сумма",
+                AggregateOp::Sum,
+                "СкладИтог",
+            )]),
+            GroupLevel::new(vec!["Товар".into()]).with_aggregates(vec![Aggregate::new(
+                "Сумма",
+                AggregateOp::Sum,
+                "ТоварИтог",
+            )]),
+        ];
+        let result = compose_hierarchy(&data, &levels, &[], true);
+        assert_eq!(
+            result.columns,
+            vec!["Склад", "Товар", "Сумма", "СкладИтог", "ТоварИтог"]
+        );
+        let kinds: Vec<HierarchyRowKind> = result.rows.iter().map(|row| row.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                HierarchyRowKind::Group,
+                HierarchyRowKind::Group,
+                HierarchyRowKind::Detail,
+                HierarchyRowKind::Group,
+                HierarchyRowKind::Detail,
+                HierarchyRowKind::Group,
+                HierarchyRowKind::Group,
+                HierarchyRowKind::Detail,
+                HierarchyRowKind::Total,
+            ]
+        );
+        assert_eq!(result.rows[0].cells["СкладИтог"], n(30.0));
+        assert_eq!(result.rows[1].cells["ТоварИтог"], n(10.0));
+        assert_eq!(result.rows[2].cells["Товар"], s("А"));
+        assert_eq!(result.rows[8].kind, HierarchyRowKind::Total);
+        assert_eq!(result.rows[8].cells["СкладИтог"], n(35.0));
+        assert_eq!(result.group_rows().count(), 5);
+        assert_eq!(result.column_index("товаритог"), Some(4));
     }
 }
