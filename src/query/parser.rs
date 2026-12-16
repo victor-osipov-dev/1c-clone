@@ -23,8 +23,6 @@ pub struct SourceRef {
     pub path: Vec<String>,
     pub args: Vec<Expr>,
     pub alias: Option<String>,
-    /// Nested query source: `ИЗ (ВЫБРАТЬ ...) КАК П`. When set, `path` is empty.
-    pub subquery: Option<Box<Query>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,17 +30,13 @@ pub enum JoinKind {
     Inner,
     Left,
     Right,
-    Full,
-    /// Comma-separated source in FROM (`ИЗ А, Б`) = cartesian product.
-    Cross,
 }
 
 #[derive(Debug, Clone)]
 pub struct JoinClause {
     pub kind: JoinKind,
     pub source: SourceRef,
-    /// None only for `Cross` (comma) joins.
-    pub on: Option<Expr>,
+    pub on: Expr,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,8 +89,6 @@ pub enum Expr {
     Param(String),
     Aggregate { func: AggFunc, arg: Option<Box<Expr>> },
     InList { expr: Box<Expr>, list: Vec<Expr> },
-    /// `expr В (ВЫБРАТЬ ...)`; subquery must return one column.
-    InSubquery { expr: Box<Expr>, query: Box<Query> },
     Between { expr: Box<Expr>, low: Box<Expr>, high: Box<Expr> },
     Like { expr: Box<Expr>, pattern: Box<Expr> },
     IsNull { expr: Box<Expr>, negated: bool },
@@ -114,13 +106,6 @@ pub fn parse_query(src: &str) -> Result<Query, QueryError> {
     let tokens = tokenize(src)?;
     let mut p = Parser { tokens, pos: 0 };
     let q = p.parse()?;
-    while p.eat_tok(&Tok::Semicolon) {}
-    if !matches!(p.peek(), Tok::Eof) {
-        return Err(QueryError::Syntax(format!(
-            "unexpected token {:?}",
-            p.peek()
-        )));
-    }
     Ok(q)
 }
 
@@ -311,21 +296,10 @@ impl Parser {
 
         let mut joins = Vec::new();
         loop {
-            // Comma-separated source = cross join.
-            if self.eat_tok(&Tok::Comma) {
-                let join_source = self.parse_source_ref()?;
-                joins.push(JoinClause {
-                    kind: JoinKind::Cross,
-                    source: join_source,
-                    on: None,
-                });
-                continue;
+            if self.peek_word(&["полное", "full"]) {
+                return Err(QueryError::Unsupported("FULL JOIN is not supported".into()));
             }
-            let kind = if self.eat_word(&["полное", "full"]) {
-                let _ = self.eat_word(&["внешнее", "outer"]);
-                self.expect_word(&["соединение", "join"], "СОЕДИНЕНИЕ/JOIN")?;
-                JoinKind::Full
-            } else if self.eat_word(&["левое", "left"]) {
+            let kind = if self.eat_word(&["левое", "left"]) {
                 let _ = self.eat_word(&["внешнее", "outer"]);
                 self.expect_word(&["соединение", "join"], "СОЕДИНЕНИЕ/JOIN")?;
                 JoinKind::Left
@@ -347,8 +321,11 @@ impl Parser {
             joins.push(JoinClause {
                 kind,
                 source: join_source,
-                on: Some(on),
+                on,
             });
+            if matches!(self.peek(), Tok::Comma) {
+                return Err(QueryError::Unsupported("JOIN".into()));
+            }
         }
 
         let where_expr = if self.eat_word(&["где", "where"]) {
@@ -401,6 +378,13 @@ impl Parser {
             }
         }
 
+        while self.eat_tok(&Tok::Semicolon) {}
+        if !matches!(self.peek(), Tok::Eof) {
+            return Err(QueryError::Syntax(format!(
+                "unexpected token {:?}",
+                self.peek()
+            )));
+        }
         Ok(Query {
             distinct,
             top,
@@ -416,23 +400,6 @@ impl Parser {
     }
 
     fn parse_source_ref(&mut self) -> Result<SourceRef, QueryError> {
-        if self.eat_tok(&Tok::LParen) {
-            let sub = self.parse()?;
-            while self.eat_tok(&Tok::Semicolon) {}
-            if !self.eat_tok(&Tok::RParen) {
-                return Err(QueryError::Syntax(format!(
-                    "expected ')' after subquery, found {:?}",
-                    self.peek()
-                )));
-            }
-            let alias = self.parse_source_alias()?;
-            return Ok(SourceRef {
-                path: Vec::new(),
-                args: Vec::new(),
-                alias,
-                subquery: Some(Box::new(sub)),
-            });
-        }
         let mut path = vec![self.expect_ident("source table name")?];
         while self.eat_tok(&Tok::Dot) {
             path.push(self.expect_ident("name after '.'")?);
@@ -455,28 +422,22 @@ impl Parser {
                 }
             }
         }
-        let alias = self.parse_source_alias()?;
-        Ok(SourceRef {
-            path,
-            args,
-            alias,
-            subquery: None,
-        })
-    }
-
-    fn parse_source_alias(&mut self) -> Result<Option<String>, QueryError> {
-        if self.eat_word(&["как", "as"]) {
-            Ok(Some(self.parse_alias_name()?))
+        let alias = if self.eat_word(&["как", "as"]) {
+            Some(self.parse_alias_name()?)
         } else if let Tok::Ident(w) = self.peek().clone() {
             if !is_source_alias_stop(&w) {
                 self.advance();
-                Ok(Some(w))
+                Some(w)
             } else {
-                Ok(None)
+                None
             }
         } else {
-            Ok(None)
+            None
+        };
+        if matches!(self.peek(), Tok::Comma) {
+            return Err(QueryError::Unsupported("JOIN".into()));
         }
+        Ok(SourceRef { path, args, alias })
     }
 
     fn parse_alias_name(&mut self) -> Result<String, QueryError> {
@@ -566,40 +527,25 @@ impl Parser {
                                 self.peek()
                             )));
                         }
-                        let pred = if self.peek_word(&["выбрать", "select"]) {
-                            let sub = self.parse()?;
-                            while self.eat_tok(&Tok::Semicolon) {}
-                            if !self.eat_tok(&Tok::RParen) {
-                                return Err(QueryError::Syntax(format!(
-                                    "expected ')' after subquery in IN/В, found {:?}",
-                                    self.peek()
-                                )));
-                            }
-                            Expr::InSubquery {
-                                expr: Box::new(left),
-                                query: Box::new(sub),
-                            }
-                        } else {
-                            let mut list = Vec::new();
-                            if !self.eat_tok(&Tok::RParen) {
-                                loop {
-                                    list.push(self.parse_expr()?);
-                                    if self.eat_tok(&Tok::Comma) {
-                                        continue;
-                                    }
-                                    if !self.eat_tok(&Tok::RParen) {
-                                        return Err(QueryError::Syntax(format!(
-                                            "expected ')' in IN/В list, found {:?}",
-                                            self.peek()
-                                        )));
-                                    }
-                                    break;
+                        let mut list = Vec::new();
+                        if !self.eat_tok(&Tok::RParen) {
+                            loop {
+                                list.push(self.parse_expr()?);
+                                if self.eat_tok(&Tok::Comma) {
+                                    continue;
                                 }
+                                if !self.eat_tok(&Tok::RParen) {
+                                    return Err(QueryError::Syntax(format!(
+                                        "expected ')' in IN/В list, found {:?}",
+                                        self.peek()
+                                    )));
+                                }
+                                break;
                             }
-                            Expr::InList {
-                                expr: Box::new(left),
-                                list,
-                            }
+                        }
+                        let pred = Expr::InList {
+                            expr: Box::new(left),
+                            list,
                         };
                         left = maybe_negate(pred, negated);
                         continue;

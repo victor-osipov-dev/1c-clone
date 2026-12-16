@@ -1,23 +1,20 @@
-//! 1C query language engine.
+//! 1C query language engine (slice 3: negated predicates, register balance
+//! virtual tables, RIGHT JOIN).
 //!
 //! Self-contained lexer/parser/executor over `core::Db`. Sources: catalogs,
 //! documents, document tabular sections, registers, register balance virtual
 //! tables (`ОстаткиТоваров.Остатки[(Период)]`,
 //! `РегистрНакопления.ОстаткиТоваров.Остатки[(Период)]`) and INNER / LEFT /
-//! RIGHT / FULL joins (including chained joins) plus comma-separated
-//! (cross) sources. Supports `ВЫБРАТЬ`/`SELECT`, `РАЗЛИЧНЫЕ`/`DISTINCT`,
-//! `ПЕРВЫЕ`/`TOP`, arithmetic, aggregates (`СУММА`/`SUM`, `КОЛИЧЕСТВО`/`COUNT`,
-//! `МАКСИМУМ`/`MAX`, `МИНИМУМ`/`MIN`, `СРЕДНЕЕ`/`AVG`), `СГРУППИРОВАТЬ ПО`/
-//! `GROUP BY`, `ИМЕЮЩИЕ`/`HAVING`, `ГДЕ`/`WHERE` (with `В`/`IN`,
-//! `МЕЖДУ`/`BETWEEN`, `ПОДОБНО`/`LIKE`, `ЕСТЬ NULL`/`IS NULL`, negated infix
-//! forms), `УПОРЯДОЧИТЬ ПО`/`ORDER BY` and `АВТОУПОРЯДОЧИВАНИЕ`/`AUTOORDER`.
-//! Subqueries are supported as FROM/JOIN sources (`ИЗ (ВЫБРАТЬ ...) КАК П`,
-//! nested arbitrarily) and in `В`/`IN` predicates (`... В (ВЫБРАТЬ ...)`,
-//! including `НЕ В`); an IN subquery must return exactly one column.
-//! Subqueries execute independently of the outer row (no correlated field
-//! references; modeled restriction) but share query parameters.
+//! RIGHT joins (including chained joins). Supports `ВЫБРАТЬ`/`SELECT`,
+//! `РАЗЛИЧНЫЕ`/`DISTINCT`, `ПЕРВЫЕ`/`TOP`, arithmetic, aggregates
+//! (`СУММА`/`SUM`, `КОЛИЧЕСТВО`/`COUNT`, `МАКСИМУМ`/`MAX`,
+//! `МИНИМУМ`/`MIN`, `СРЕДНЕЕ`/`AVG`), `СГРУППИРОВАТЬ ПО`/`GROUP BY`,
+//! `ИМЕЮЩИЕ`/`HAVING`, `ГДЕ`/`WHERE` (with `В`/`IN`, `МЕЖДУ`/`BETWEEN`,
+//! `ПОДОБНО`/`LIKE`, `ЕСТЬ NULL`/`IS NULL`, negated infix forms),
+//! `УПОРЯДОЧИТЬ ПО`/`ORDER BY` and `АВТОУПОРЯДОЧИВАНИЕ`/`AUTOORDER`.
 //! Strings compare case-sensitively (modeled restriction); dates compare
 //! chronologically by parsed date key; LIKE is case-sensitive (modeled).
+//! FULL joins remain unsupported.
 
 mod lexer;
 mod parser;

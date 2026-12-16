@@ -316,13 +316,10 @@ fn query_errors_syntax_table_field_join() {
         execute(&db, "ВЫБРАТЬ Номер ИЗ Заказы ГДЕ НетПоля = 1", &params(&[])),
         Err(QueryError::UnknownField(_))
     ));
-    // Comma sources are a cross join now, not an error.
-    let cross = execute(&db, "ВЫБРАТЬ * ИЗ Заказы, Номенклатура", &params(&[])).unwrap();
-    assert_eq!(cross.rows.len(), 4);
-    assert!(matches!(
-        execute(&db, "ВЫБРАТЬ * ИЗ Заказы КАК Д ЛЕВОЕ СОЕДИНЕНИЕ Номенклатура КАК Н", &params(&[])),
-        Err(QueryError::Syntax(_))
-    ));
+    match execute(&db, "ВЫБРАТЬ * ИЗ Заказы, Номенклатура", &params(&[])) {
+        Err(QueryError::Unsupported(s)) => assert_eq!(s, "JOIN"),
+        other => panic!("expected Unsupported(JOIN), got {:?}", other),
+    }
 }
 
 #[test]
@@ -1271,7 +1268,7 @@ fn right_join_matched_and_unmatched_rows() {
 }
 
 #[test]
-fn right_join_english_all_unmatched_rows() {
+fn right_join_english_all_unmatched_and_full_unsupported() {
     let db = demo_db();
     let res = execute(
         &db,
@@ -1291,118 +1288,13 @@ fn right_join_english_all_unmatched_rows() {
             vec![Value::String("00000002".into()), Value::Undefined],
         ]
     );
-}
 
-#[test]
-fn full_join_emits_unmatched_rows_on_both_sides() {
-    let db = demo_db();
-    let res = execute(
+    let full = execute(
         &db,
-        r#"
-        ВЫБРАТЬ Д.Номер, Н.Код
-        ИЗ Номенклатура КАК Н
-        ПОЛНОЕ ВНЕШНЕЕ СОЕДИНЕНИЕ Заказы КАК Д
-            ПО Н.Наименование = "Демо-товар" И Д.Номер = "00000001"
-        УПОРЯДОЧИТЬ ПО Н.Код
-        "#,
+        "ВЫБРАТЬ * ИЗ Заказы КАК Д ПОЛНОЕ СОЕДИНЕНИЕ Номенклатура КАК Н ПО Д.Номер = Н.Код",
         &params(&[]),
-    )
-    .unwrap();
-    assert_eq!(res.columns, vec!["Номер", "Код"]);
-    assert_eq!(
-        res.rows,
-        vec![
-            // matched pair
-            vec![
-                Value::String("00000001".into()),
-                Value::String("000000001".into()),
-            ],
-            // unmatched left row (Номенклатура.000000002)
-            vec![Value::Undefined, Value::String("000000002".into())],
-            // unmatched right row (Заказы.00000002)
-            vec![Value::String("00000002".into()), Value::Undefined],
-        ]
     );
-
-    // English spelling with FULL JOIN and no OUTER.
-    let all = execute(
-        &db,
-        r#"
-        ВЫБРАТЬ Д.Номер, Н.Код
-        ИЗ Номенклатура КАК Н
-        FULL JOIN Заказы КАК Д ON Н.Код = Д.Номер
-        УПОРЯДОЧИТЬ ПО Д.Номер, Н.Код
-        "#,
-        &params(&[]),
-    )
-    .unwrap();
-    assert_eq!(all.rows.len(), 4);
-}
-
-#[test]
-fn comma_separated_sources_form_cross_join() {
-    let db = demo_db();
-    let res = execute(
-        &db,
-        "ВЫБРАТЬ Н.Код, Д.Номер ИЗ Номенклатура КАК Н, Заказы КАК Д УПОРЯДОЧИТЬ ПО Н.Код, Д.Номер",
-        &params(&[]),
-    )
-    .unwrap();
-    assert_eq!(
-        res.rows,
-        vec![
-            vec![
-                Value::String("000000001".into()),
-                Value::String("00000001".into())
-            ],
-            vec![
-                Value::String("000000001".into()),
-                Value::String("00000002".into())
-            ],
-            vec![
-                Value::String("000000002".into()),
-                Value::String("00000001".into())
-            ],
-            vec![
-                Value::String("000000002".into()),
-                Value::String("00000002".into())
-            ],
-        ]
-    );
-
-    let filtered = execute(
-        &db,
-        r#"
-        ВЫБРАТЬ Н.Код, Д.Номер
-        ИЗ Номенклатура КАК Н, Заказы КАК Д
-        ГДЕ Н.Код = "000000002" И Д.Номер = "00000002"
-        "#,
-        &params(&[]),
-    )
-    .unwrap();
-    assert_eq!(
-        filtered.rows,
-        vec![vec![
-            Value::String("000000002".into()),
-            Value::String("00000002".into())
-        ]]
-    );
-
-    // Comma source after an explicit JOIN: cross-join the joined result.
-    let chained = execute(
-        &db,
-        r#"
-        ВЫБРАТЬ Д.Номер, Н.Код
-        ИЗ Заказы КАК Д
-        ЛЕВОЕ СОЕДИНЕНИЕ Заказы.Товары КАК Т ПО Д.Номер = Т.Номер
-        , Номенклатура КАК Н
-        ГДЕ Д.Номер = "00000002" И Н.Код = "000000001"
-        УПОРЯДОЧИТЬ ПО Д.Номер
-        "#,
-        &params(&[]),
-    )
-    .unwrap();
-    assert_eq!(chained.rows.len(), 2);
+    assert!(matches!(full, Err(QueryError::Unsupported(_))));
 }
 
 #[test]
@@ -1450,147 +1342,4 @@ fn negated_predicates_work_in_having_and_on() {
             vec![Value::String("00000002".into()), Value::Number(100.0)],
         ]
     );
-}
-
-#[test]
-fn subquery_in_from_with_filter_and_expression() {
-    let db = demo_db();
-    let res = execute(
-        &db,
-        r#"
-        ВЫБРАТЬ Т.Код, Т.Цена * 2 КАК Удвоенная
-        ИЗ (ВЫБРАТЬ Код, Цена ИЗ Номенклатура ГДЕ Цена >= 200) КАК Т
-        УПОРЯДОЧИТЬ ПО Т.Код
-        "#,
-        &params(&[]),
-    )
-    .unwrap();
-    assert_eq!(res.columns, vec!["Код", "Удвоенная"]);
-    assert_eq!(
-        res.rows,
-        vec![vec![
-            Value::String("000000002".into()),
-            Value::Number(500.0)
-        ]]
-    );
-
-    // Nested subquery sources.
-    let nested = execute(
-        &db,
-        r#"
-        ВЫБРАТЬ В.Код
-        ИЗ (ВЫБРАТЬ Т.Код ИЗ (ВЫБРАТЬ Код, Цена ИЗ Номенклатура) КАК Т ГДЕ Т.Цена = 100) КАК В
-        "#,
-        &params(&[]),
-    )
-    .unwrap();
-    assert_eq!(nested.rows, vec![vec![Value::String("000000001".into())]]);
-}
-
-#[test]
-fn subquery_as_join_source_with_parameter() {
-    let db = demo_db();
-    let p = params(&[("Мин", Value::Number(200.0))]);
-    let res = execute(
-        &db,
-        r#"
-        ВЫБРАТЬ Д.Номер, Т.Цена
-        ИЗ Заказы КАК Д
-        ЛЕВОЕ СОЕДИНЕНИЕ (
-            ВЫБРАТЬ Номер, Цена ИЗ Заказы.Товары ГДЕ Цена >= &Мин
-        ) КАК Т ПО Д.Номер = Т.Номер
-        УПОРЯДОЧИТЬ ПО Д.Номер
-        "#,
-        &p,
-    )
-    .unwrap();
-    assert_eq!(
-        res.rows,
-        vec![
-            vec![Value::String("00000001".into()), Value::Undefined],
-            vec![
-                Value::String("00000002".into()),
-                Value::Number(250.0)
-            ],
-        ]
-    );
-}
-
-#[test]
-fn subquery_in_where_in_and_not_in() {
-    let db = demo_db();
-    let sql = r#"
-        ВЫБРАТЬ Наименование
-        ИЗ Номенклатура
-        ГДЕ Код В (
-            ВЫБРАТЬ Н.Код
-            ИЗ Заказы.Товары КАК Т
-            ВНУТРЕННЕЕ СОЕДИНЕНИЕ Номенклатура КАК Н
-                ПО Т.Номенклатура = Н.Ссылка
-            ГДЕ Т.Цена >= 200
-        )
-        УПОРЯДОЧИТЬ ПО Наименование
-    "#;
-    let res = execute(&db, sql, &params(&[])).unwrap();
-    assert_eq!(
-        res.rows,
-        vec![vec![Value::String("ДТест-товар".into())]]
-    );
-
-    let negated = execute(
-        &db,
-        r#"
-        ВЫБРАТЬ Наименование
-        ИЗ Номенклатура
-        ГДЕ Наименование НЕ В (
-            ВЫБРАТЬ Наименование ИЗ Номенклатура ГДЕ Цена >= 200
-        )
-        "#,
-        &params(&[]),
-    )
-    .unwrap();
-    assert_eq!(
-        negated.rows,
-        vec![vec![Value::String("Демо-товар".into())]]
-    );
-
-    // Empty subquery result: IN is false, NOT IN is true.
-    let empty_in = execute(
-        &db,
-        "ВЫБРАТЬ Код ИЗ Номенклатура ГДЕ Код В (ВЫБРАТЬ Код ИЗ Номенклатура ГДЕ Цена > 1000)",
-        &params(&[]),
-    )
-    .unwrap();
-    assert!(empty_in.rows.is_empty());
-    let empty_not_in = execute(
-        &db,
-        "ВЫБРАТЬ Код ИЗ Номенклатура ГДЕ Код НЕ В (ВЫБРАТЬ Код ИЗ Номенклатура ГДЕ Цена > 1000) УПОРЯДОЧИТЬ ПО Код",
-        &params(&[]),
-    )
-    .unwrap();
-    assert_eq!(empty_not_in.rows.len(), 2);
-}
-
-#[test]
-fn subquery_errors_propagate() {
-    let db = demo_db();
-    // IN subquery returning more than one column.
-    let multi = execute(
-        &db,
-        "ВЫБРАТЬ Код ИЗ Номенклатура ГДЕ Код В (ВЫБРАТЬ Код, Цена ИЗ Номенклатура)",
-        &params(&[]),
-    );
-    assert!(matches!(multi, Err(QueryError::Syntax(_))));
-
-    // Unknown field inside a FROM subquery.
-    let bad_field = execute(
-        &db,
-        "ВЫБРАТЬ * ИЗ (ВЫБРАТЬ НетПоля ИЗ Номенклатура) КАК Т",
-        &params(&[]),
-    );
-    assert!(matches!(bad_field, Err(QueryError::UnknownField(_))));
-
-    // Unclosed subquery paren.
-    let unclosed = execute(&db, "ВЫБРАТЬ * ИЗ (ВЫБРАТЬ Код ИЗ Номенклатура КАК Т", &params(&[]));
-    assert!(matches!(unclosed, Err(QueryError::Syntax(_))));
 }
