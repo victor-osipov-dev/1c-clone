@@ -49,12 +49,23 @@ impl TypeDef {
     }
 }
 
+/// Role of a register attribute. `Attribute` means "not specified" and
+/// registers with only such attributes are classified by type (non-numeric
+/// = dimension, numeric = resource) as a modeled fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttributeRole {
+    Attribute,
+    Dimension,
+    Resource,
+}
+
 #[derive(Debug, Clone)]
 pub struct Attribute {
     pub name: String,
     pub synonym: String,
     pub ty: TypeDef,
     pub required: bool,
+    pub role: AttributeRole,
 }
 
 #[derive(Debug, Clone)]
@@ -98,6 +109,9 @@ pub struct MetadataObject {
     /// Document numbering: length of the numeric part.
     pub number_length: u32,
     pub number_auto: bool,
+    /// Information registers only: the register is periodic and exposes the
+    /// standard `Период` field.
+    pub periodic: bool,
 }
 
 impl MetadataObject {

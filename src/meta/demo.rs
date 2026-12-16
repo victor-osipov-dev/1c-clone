@@ -7,11 +7,59 @@
 use super::*;
 
 fn attr(name: &str, synonym: &str, ty: TypeDef) -> Attribute {
+    role_attr(name, synonym, ty, AttributeRole::Attribute)
+}
+
+fn role_attr(name: &str, synonym: &str, ty: TypeDef, role: AttributeRole) -> Attribute {
     Attribute {
         name: name.into(),
         synonym: synonym.into(),
         ty,
         required: false,
+        role,
+    }
+}
+
+/// Modeled metadata of the periodic information register "КурсыВалют":
+/// dimension `Валюта`, resources `Курс` and `Кратность`, standard `Период`.
+pub fn demo_information_register() -> MetadataObject {
+    MetadataObject {
+        name: "КурсыВалют".into(),
+        synonym: "Курсы валют".into(),
+        kind: ObjectKind::InformationRegister,
+        attributes: vec![
+            role_attr(
+                "Валюта",
+                "Валюта",
+                TypeDef::String { length: 10 },
+                AttributeRole::Dimension,
+            ),
+            role_attr(
+                "Курс",
+                "Курс",
+                TypeDef::Number {
+                    length: 10,
+                    precision: 4,
+                },
+                AttributeRole::Resource,
+            ),
+            role_attr(
+                "Кратность",
+                "Кратность",
+                TypeDef::Number {
+                    length: 10,
+                    precision: 0,
+                },
+                AttributeRole::Resource,
+            ),
+        ],
+        tabular_sections: vec![],
+        forms: vec![],
+        module: String::new(),
+        posting: false,
+        number_length: 0,
+        number_auto: false,
+        periodic: true,
     }
 }
 
@@ -46,6 +94,7 @@ pub fn demo_configuration() -> Configuration {
         posting: false,
         number_length: 9,
         number_auto: true,
+        periodic: false,
     };
 
     let document = MetadataObject {
@@ -116,6 +165,7 @@ pub fn demo_configuration() -> Configuration {
         posting: true,
         number_length: 8,
         number_auto: true,
+        periodic: false,
     };
 
     let register = MetadataObject {
@@ -145,6 +195,7 @@ pub fn demo_configuration() -> Configuration {
         posting: false,
         number_length: 0,
         number_auto: false,
+        periodic: false,
     };
 
     let report = MetadataObject {
@@ -158,6 +209,7 @@ pub fn demo_configuration() -> Configuration {
         posting: false,
         number_length: 0,
         number_auto: false,
+        periodic: false,
     };
 
     Configuration {

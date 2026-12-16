@@ -1,7 +1,7 @@
-use super::{execute, QueryError};
-use crate::core::{Db, PostingRule, Ref, TabularRow, Value};
+﻿use super::{execute, QueryError};
+use crate::core::{Db, DbError, InformationRecord, PostingRule, Ref, TabularRow, Value};
 use crate::lang::run_module_with_db;
-use crate::meta::demo::demo_configuration;
+use crate::meta::demo::{demo_configuration, demo_information_register};
 use std::collections::BTreeMap;
 
 fn params(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
@@ -1854,4 +1854,408 @@ fn order_by_grouped_aggregate_aliases_in_expressions() {
             ],
         ]
     );
+}
+
+fn db_with_currency_register(periodic: bool) -> Db {
+    let mut config = demo_configuration();
+    let mut reg = demo_information_register();
+    reg.periodic = periodic;
+    config.objects.push(reg);
+    Db::new(config)
+}
+
+fn add_rate(
+    db: &mut Db,
+    period: Option<&str>,
+    currency: &str,
+    rate: f64,
+    multiplicity: f64,
+) {
+    let mut dims = BTreeMap::new();
+    dims.insert("Валюта".into(), Value::String(currency.into()));
+    let mut resources = BTreeMap::new();
+    resources.insert("Курс".into(), Value::Number(rate));
+    resources.insert("Кратность".into(), Value::Number(multiplicity));
+    db.write_information_record(
+        "КурсыВалют",
+        InformationRecord {
+            period: period.map(|s| s.to_string()),
+            dims,
+            resources,
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn information_register_direct_read_and_replacement() {
+    let mut db = db_with_currency_register(true);
+    add_rate(&mut db, Some("01.01.2027 00:00:00"), "USD", 70.0, 1.0);
+    add_rate(&mut db, Some("10.01.2027 00:00:00"), "USD", 72.0, 1.0);
+    add_rate(&mut db, Some("05.01.2027 00:00:00"), "EUR", 80.0, 10.0);
+    // Same period + dimensions replaces the existing record.
+    add_rate(&mut db, Some("10.01.2027 00:00:00"), "USD", 73.0, 1.0);
+    assert_eq!(db.information_records("КурсыВалют").len(), 3);
+
+    let all = execute(
+        &db,
+        "ВЫБРАТЬ Период, Валюта, Курс, Кратность ИЗ КурсыВалют УПОРЯДОЧИТЬ ПО Валюта, Период",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        all.columns,
+        vec![
+            "Период".to_string(),
+            "Валюта".to_string(),
+            "Курс".to_string(),
+            "Кратность".to_string()
+        ]
+    );
+    assert_eq!(
+        all.rows,
+        vec![
+            vec![
+                Value::Date("05.01.2027 00:00:00".into()),
+                Value::String("EUR".into()),
+                Value::Number(80.0),
+                Value::Number(10.0),
+            ],
+            vec![
+                Value::Date("01.01.2027 00:00:00".into()),
+                Value::String("USD".into()),
+                Value::Number(70.0),
+                Value::Number(1.0),
+            ],
+            vec![
+                Value::Date("10.01.2027 00:00:00".into()),
+                Value::String("USD".into()),
+                Value::Number(73.0),
+                Value::Number(1.0),
+            ],
+        ]
+    );
+
+    // Prefixed direct reads (`ИнформационныйРегистр.` / `InformationRegister.`).
+    let prefixed = execute(
+        &db,
+        "ВЫБРАТЬ Р.Курс КАК К2 ИЗ ИнформационныйРегистр.КурсыВалют КАК Р ГДЕ Р.Валюта = \"USD\" УПОРЯДОЧИТЬ ПО Р.Период УБЫВ",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        prefixed.rows,
+        vec![
+            vec![Value::Number(73.0)],
+            vec![Value::Number(70.0)],
+        ]
+    );
+    let english = execute(
+        &db,
+        "ВЫБРАТЬ К.Кратность ИЗ InformationRegister.КурсыВалют КАК К ГДЕ К.Валюта = \"EUR\"",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(english.rows, vec![vec![Value::Number(10.0)]]);
+
+    // Bare register name also works as a namespace.
+    let bare_ns = execute(
+        &db,
+        "ВЫБРАТЬ КурсыВалют.Курс ИЗ КурсыВалют ГДЕ Валюта = \"EUR\"",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(bare_ns.rows, vec![vec![Value::Number(80.0)]]);
+
+    // Unknown prefixed names and non-register slices remain unknown tables.
+    let unknown_reg = execute(
+        &db,
+        "ВЫБРАТЬ * ИЗ ИнформационныйРегистр.НетРегистра",
+        &params(&[]),
+    );
+    assert!(matches!(unknown_reg, Err(QueryError::UnknownTable(_))));
+    let unknown_slice = execute(
+        &db,
+        "ВЫБРАТЬ * ИЗ Номенклатура.СрезПоследних",
+        &params(&[]),
+    );
+    assert!(matches!(unknown_slice, Err(QueryError::UnknownTable(_))));
+
+    // Core write errors: missing object / not an information register.
+    let missing = db.write_information_record(
+        "НетРегистра",
+        InformationRecord {
+            period: None,
+            dims: BTreeMap::new(),
+            resources: BTreeMap::new(),
+        },
+    );
+    assert!(matches!(missing, Err(DbError::ObjectNotFound(_))));
+    let not_register = db.write_information_record(
+        "Номенклатура",
+        InformationRecord {
+            period: None,
+            dims: BTreeMap::new(),
+            resources: BTreeMap::new(),
+        },
+    );
+    assert!(matches!(not_register, Err(DbError::NotARegister(_))));
+}
+
+#[test]
+fn information_register_slices_last_first() {
+    let mut db = db_with_currency_register(true);
+    add_rate(&mut db, Some("01.01.2027 00:00:00"), "USD", 70.0, 1.0);
+    add_rate(&mut db, Some("10.01.2027 00:00:00"), "USD", 72.0, 1.0);
+    add_rate(&mut db, Some("20.01.2027 00:00:00"), "USD", 75.0, 1.0);
+    add_rate(&mut db, Some("05.01.2027 00:00:00"), "EUR", 80.0, 10.0);
+    add_rate(&mut db, Some("15.01.2027 00:00:00"), "EUR", 82.0, 10.0);
+
+    // СрезПоследних with an inclusive date bound: latest record <= bound per dimension.
+    let last_bound = execute(
+        &db,
+        "ВЫБРАТЬ Валюта, Курс, Период ИЗ КурсыВалют.СрезПоследних('20270112') УПОРЯДОЧИТЬ ПО Валюта",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        last_bound.rows,
+        vec![
+            vec![
+                Value::String("EUR".into()),
+                Value::Number(80.0),
+                Value::Date("05.01.2027 00:00:00".into()),
+            ],
+            vec![
+                Value::String("USD".into()),
+                Value::Number(72.0),
+                Value::Date("10.01.2027 00:00:00".into()),
+            ],
+        ]
+    );
+
+    // The bound itself is included (record exactly at the bound).
+    let last_exact = execute(
+        &db,
+        "ВЫБРАТЬ Валюта, Курс ИЗ КурсыВалют.СрезПоследних('20270110000000') УПОРЯДОЧИТЬ ПО Валюта",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        last_exact.rows,
+        vec![
+            vec![Value::String("EUR".into()), Value::Number(80.0)],
+            vec![Value::String("USD".into()), Value::Number(72.0)],
+        ]
+    );
+
+    // Bound before any record -> empty result.
+    let last_empty = execute(
+        &db,
+        "ВЫБРАТЬ * ИЗ КурсыВалют.СрезПоследних('20261231')",
+        &params(&[]),
+    )
+    .unwrap();
+    assert!(last_empty.rows.is_empty());
+
+    // No argument: latest record overall per dimension.
+    let last_all = execute(
+        &db,
+        "ВЫБРАТЬ Валюта, Курс ИЗ КурсыВалют.СрезПоследних() УПОРЯДОЧИТЬ ПО Валюта",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        last_all.rows,
+        vec![
+            vec![Value::String("EUR".into()), Value::Number(82.0)],
+            vec![Value::String("USD".into()), Value::Number(75.0)],
+        ]
+    );
+
+    // Bound from a query parameter.
+    let last_param = execute(
+        &db,
+        "ВЫБРАТЬ Валюта, Курс ИЗ КурсыВалют.СрезПоследних(&Дата) УПОРЯДОЧИТЬ ПО Валюта",
+        &params(&[("Дата", Value::Date("12.01.2027".into()))]),
+    )
+    .unwrap();
+    assert_eq!(
+        last_param.rows,
+        vec![
+            vec![Value::String("EUR".into()), Value::Number(80.0)],
+            vec![Value::String("USD".into()), Value::Number(72.0)],
+        ]
+    );
+
+    // СрезПервых: earliest record >= bound per dimension.
+    let first_bound = execute(
+        &db,
+        "ВЫБРАТЬ Валюта, Курс, Период ИЗ КурсыВалют.СрезПервых('20270111') УПОРЯДОЧИТЬ ПО Валюта",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        first_bound.rows,
+        vec![
+            vec![
+                Value::String("EUR".into()),
+                Value::Number(82.0),
+                Value::Date("15.01.2027 00:00:00".into()),
+            ],
+            vec![
+                Value::String("USD".into()),
+                Value::Number(75.0),
+                Value::Date("20.01.2027 00:00:00".into()),
+            ],
+        ]
+    );
+
+    // Inclusive lower bound.
+    let first_exact = execute(
+        &db,
+        "ВЫБРАТЬ Валюта, Курс ИЗ КурсыВалют.СрезПервых('20270110') УПОРЯДОЧИТЬ ПО Валюта",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        first_exact.rows,
+        vec![
+            vec![Value::String("EUR".into()), Value::Number(82.0)],
+            vec![Value::String("USD".into()), Value::Number(72.0)],
+        ]
+    );
+
+    // No argument: earliest record overall per dimension.
+    let first_all = execute(
+        &db,
+        "ВЫБРАТЬ Валюта, Курс ИЗ КурсыВалют.СрезПервых() УПОРЯДОЧИТЬ ПО Валюта",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        first_all.rows,
+        vec![
+            vec![Value::String("EUR".into()), Value::Number(80.0)],
+            vec![Value::String("USD".into()), Value::Number(70.0)],
+        ]
+    );
+
+    // Prefixed and English slice names.
+    let prefixed = execute(
+        &db,
+        "ВЫБРАТЬ К.Курс ИЗ ИнформационныйРегистр.КурсыВалют.СрезПоследних('20270112') КАК К ГДЕ К.Валюта = \"USD\"",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(prefixed.rows, vec![vec![Value::Number(72.0)]]);
+    let english = execute(
+        &db,
+        "ВЫБРАТЬ Курс ИЗ КурсыВалют.SliceLast('20270112') ГДЕ Валюта = \"EUR\"",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(english.rows, vec![vec![Value::Number(80.0)]]);
+
+    // Too many arguments, numeric periods and invalid dates are modeled errors.
+    let too_many = execute(
+        &db,
+        "ВЫБРАТЬ * ИЗ КурсыВалют.СрезПоследних('20270112', '20270113')",
+        &params(&[]),
+    );
+    assert!(matches!(too_many, Err(QueryError::Unsupported(_))));
+    let numeric_period = execute(
+        &db,
+        "ВЫБРАТЬ * ИЗ КурсыВалют.СрезПоследних(20270112)",
+        &params(&[]),
+    );
+    assert!(matches!(numeric_period, Err(QueryError::Unsupported(_))));
+    let invalid_period = execute(
+        &db,
+        "ВЫБРАТЬ * ИЗ КурсыВалют.СрезПоследних(\"не дата\")",
+        &params(&[]),
+    );
+    assert!(matches!(invalid_period, Err(QueryError::Unsupported(_))));
+}
+
+#[test]
+fn non_periodic_information_register() {
+    let mut db = db_with_currency_register(false);
+    add_rate(&mut db, Some("01.01.2027 00:00:00"), "USD", 70.0, 1.0);
+    // Non-periodic records ignore the supplied period and are keyed by dimensions.
+    add_rate(&mut db, Some("10.01.2027 00:00:00"), "USD", 71.0, 1.0);
+    add_rate(&mut db, None, "EUR", 80.0, 10.0);
+    assert_eq!(db.information_records("КурсыВалют").len(), 2);
+    assert!(db
+        .information_records("КурсыВалют")
+        .iter()
+        .all(|r| r.period.is_none()));
+
+    // No standard Период column for non-periodic registers.
+    let all = execute(
+        &db,
+        "ВЫБРАТЬ Валюта, Курс, Кратность ИЗ КурсыВалют",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        all.columns,
+        vec![
+            "Валюта".to_string(),
+            "Курс".to_string(),
+            "Кратность".to_string()
+        ]
+    );
+    assert_eq!(
+        all.rows,
+        vec![
+            vec![
+                Value::String("USD".into()),
+                Value::Number(71.0),
+                Value::Number(1.0),
+            ],
+            vec![
+                Value::String("EUR".into()),
+                Value::Number(80.0),
+                Value::Number(10.0),
+            ],
+        ]
+    );
+    let period_field = execute(
+        &db,
+        "ВЫБРАТЬ Период ИЗ КурсыВалют",
+        &params(&[]),
+    );
+    assert!(matches!(period_field, Err(QueryError::UnknownField(_))));
+
+    // Slice without an argument returns records in insertion order.
+    let slice = execute(
+        &db,
+        "ВЫБРАТЬ Валюта, Курс ИЗ КурсыВалют.СрезПоследних",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        slice.rows,
+        vec![
+            vec![Value::String("USD".into()), Value::Number(71.0)],
+            vec![Value::String("EUR".into()), Value::Number(80.0)],
+        ]
+    );
+
+    // A period argument is not supported for a non-periodic register.
+    let with_period = execute(
+        &db,
+        "ВЫБРАТЬ * ИЗ КурсыВалют.СрезПоследних('20270112')",
+        &params(&[]),
+    );
+    assert!(matches!(with_period, Err(QueryError::Unsupported(_))));
+
+    // Direct source arguments are rejected.
+    let direct_args = execute(
+        &db,
+        "ВЫБРАТЬ * ИЗ КурсыВалют('20270112')",
+        &params(&[]),
+    );
+    assert!(matches!(direct_args, Err(QueryError::Unsupported(_))));
 }

@@ -46,8 +46,8 @@
 use std::collections::HashMap;
 
 use crate::meta::{
-    Attribute, Configuration, FormKind, FormMeta, MetadataObject, ObjectKind, TabularSection,
-    TypeDef,
+    Attribute, AttributeRole, Configuration, FormKind, FormMeta, MetadataObject, ObjectKind,
+    TabularSection, TypeDef,
 };
 use crate::storage::deflate::inflate_raw;
 use crate::storage::{Cd1File, Cd1Table, Cd1Value, DateTime};
@@ -1354,6 +1354,7 @@ fn parse_attr_descriptor(
         synonym: desc.synonym,
         ty,
         required: false,
+        role: AttributeRole::Attribute,
     })
 }
 
@@ -1579,6 +1580,7 @@ fn build_configuration_from_files(
             posting: false,         // modeled: posting property not decoded yet
             number_length,          // from DBSCHEMA Number field when available
             number_auto: false,     // modeled: numbering mode not decoded yet
+            periodic: false,        // modeled: register periodicity not decoded yet
         };
         objects_by_guid.insert(draft.desc.guid.to_ascii_lowercase(), object);
     }
@@ -2618,6 +2620,7 @@ mod tests {
                     object: "Номенклатура".into(),
                 },
                 required: false,
+                role: AttributeRole::Attribute,
             },
             Attribute {
                 name: "Число".into(),
@@ -2627,6 +2630,7 @@ mod tests {
                     precision: 1,
                 },
                 required: false,
+                role: AttributeRole::Attribute,
             },
         ];
         let guids = vec![

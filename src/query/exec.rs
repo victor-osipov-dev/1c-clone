@@ -5,8 +5,8 @@ use super::parser::{
     AggFunc, BinOp, Expr, JoinClause, JoinKind, OrderItem, Query, SelectItem, SourceRef, UnOp,
 };
 use super::{QueryError, QueryResult};
-use crate::core::{Db, Movement, Ref, Value};
-use crate::meta::{MetadataObject, ObjectKind, TabularSection, TypeDef};
+use crate::core::{Db, InformationRecord, Movement, Ref, Value};
+use crate::meta::{AttributeRole, MetadataObject, ObjectKind, TabularSection, TypeDef};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 
@@ -176,6 +176,280 @@ fn register_names(obj: &MetadataObject) -> Vec<String> {
     }
     push_unique(&mut names, "Регистратор");
     names
+}
+
+/// Split register attributes into dimensions and resources. Explicit
+/// [`AttributeRole::Dimension`]/[`AttributeRole::Resource`] roles win; when
+/// none are specified (modeled loader/demo fallback) non-numeric attributes
+/// are dimensions and numeric ones are resources.
+fn register_layout(obj: &MetadataObject) -> (Vec<String>, Vec<String>) {
+    let explicit = obj
+        .attributes
+        .iter()
+        .any(|a| matches!(a.role, AttributeRole::Dimension | AttributeRole::Resource));
+    let mut dims = Vec::new();
+    let mut resources = Vec::new();
+    for a in &obj.attributes {
+        let is_resource = if explicit {
+            a.role == AttributeRole::Resource
+        } else {
+            matches!(a.ty, TypeDef::Number { .. })
+        };
+        if is_resource {
+            push_unique(&mut resources, &a.name);
+        } else {
+            push_unique(&mut dims, &a.name);
+        }
+    }
+    (dims, resources)
+}
+
+// ---- Information registers -----------------------------------------------
+
+fn is_info_register_prefix(name: &str) -> bool {
+    matches!(
+        name.to_lowercase().as_str(),
+        "информационныйрегистр" | "informationregister"
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InfoSliceKind {
+    Last,
+    First,
+}
+
+fn info_slice_kind(name: &str) -> Option<InfoSliceKind> {
+    match name.to_lowercase().as_str() {
+        "срезпоследних" | "slicelast" => Some(InfoSliceKind::Last),
+        "срезпервых" | "slicefirst" => Some(InfoSliceKind::First),
+        _ => None,
+    }
+}
+
+fn info_direct_namespaces(register_name: &str, alias: Option<&str>) -> Vec<String> {
+    let lower = register_name.to_lowercase();
+    let mut names = vec![
+        lower.clone(),
+        format!("информационныйрегистр.{}", lower),
+        format!("informationregister.{}", lower),
+    ];
+    if let Some(a) = alias {
+        let a_lower = a.to_lowercase();
+        if !names.contains(&a_lower) {
+            names.push(a_lower);
+        }
+    }
+    names
+}
+
+fn info_slice_namespaces(
+    register_name: &str,
+    alias: Option<&str>,
+    kind: InfoSliceKind,
+) -> Vec<String> {
+    let lower_reg = register_name.to_lowercase();
+    let (ru, en) = match kind {
+        InfoSliceKind::Last => ("срезпоследних", "slicelast"),
+        InfoSliceKind::First => ("срезпервых", "slicefirst"),
+    };
+    let mut names = vec![
+        lower_reg.clone(),
+        ru.to_string(),
+        en.to_string(),
+        format!("{}.{}", lower_reg, ru),
+        format!("{}.{}", lower_reg, en),
+        format!("информационныйрегистр.{}.{}", lower_reg, ru),
+        format!("informationregister.{}.{}", lower_reg, en),
+    ];
+    if let Some(a) = alias {
+        let lower = a.to_lowercase();
+        if !names.contains(&lower) {
+            names.push(lower);
+        }
+    }
+    names
+}
+
+/// Columns exposed by a direct information register read: the standard
+/// `Период` field first for periodic registers, then all attributes.
+fn info_register_columns(obj: &MetadataObject) -> Vec<String> {
+    let mut names = Vec::new();
+    if obj.periodic {
+        push_unique(&mut names, "Период");
+    }
+    for a in &obj.attributes {
+        push_unique(&mut names, &a.name);
+    }
+    names
+}
+
+fn info_record_fields(
+    obj: &MetadataObject,
+    rec: &InformationRecord,
+) -> Vec<(String, Value)> {
+    let mut out = Vec::new();
+    if obj.periodic {
+        push_field(
+            &mut out,
+            "Период",
+            Value::Date(rec.period.clone().unwrap_or_default()),
+        );
+    }
+    for a in &obj.attributes {
+        let value = if let Some((_, v)) = rec
+            .dims
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&a.name))
+        {
+            v.clone()
+        } else if let Some((_, v)) = rec
+            .resources
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&a.name))
+        {
+            v.clone()
+        } else {
+            a.ty.default_value()
+        };
+        push_field(&mut out, &a.name, value);
+    }
+    for (k, v) in &rec.dims {
+        if !out.iter().any(|(n, _)| n.eq_ignore_ascii_case(k)) {
+            out.push((k.clone(), v.clone()));
+        }
+    }
+    for (k, v) in &rec.resources {
+        if !out.iter().any(|(n, _)| n.eq_ignore_ascii_case(k)) {
+            out.push((k.clone(), v.clone()));
+        }
+    }
+    out
+}
+
+fn info_period_key(rec: &InformationRecord) -> i64 {
+    rec.period
+        .as_deref()
+        .and_then(parse_date_key)
+        .unwrap_or(i64::MIN / 2)
+}
+
+/// Modeled slice semantics: group periodic records by dimension values and
+/// pick, per group, the record with the maximum period `<= bound`
+/// (`СрезПоследних`) or the minimum period `>= bound` (`СрезПервых`);
+/// bounds are inclusive and optional. Non-periodic registers return their
+/// records (already unique by dimensions) in insertion order.
+fn select_info_slice<'a>(
+    obj: &MetadataObject,
+    records: &'a [InformationRecord],
+    bound: Option<i64>,
+    kind: InfoSliceKind,
+) -> Vec<&'a InformationRecord> {
+    if !obj.periodic {
+        return records.iter().collect();
+    }
+    let mut groups: Vec<(BTreeMap<String, Value>, &'a InformationRecord, i64)> = Vec::new();
+    for rec in records {
+        let key = info_period_key(rec);
+        let dims: BTreeMap<String, Value> = rec.dims.clone();
+        let ok = match bound {
+            Some(b) => match kind {
+                InfoSliceKind::Last => key <= b,
+                InfoSliceKind::First => key >= b,
+            },
+            None => true,
+        };
+        if !ok {
+            continue;
+        }
+        match groups.iter_mut().find(|(k, _, _)| *k == dims) {
+            Some((_, chosen, chosen_key)) => {
+                let better = match kind {
+                    InfoSliceKind::Last => key > *chosen_key,
+                    InfoSliceKind::First => key < *chosen_key,
+                };
+                if better {
+                    *chosen = rec;
+                    *chosen_key = key;
+                }
+            }
+            None => groups.push((dims, rec, key)),
+        }
+    }
+    groups.into_iter().map(|(_, rec, _)| rec).collect()
+}
+
+fn build_info_record_source(
+    db: &Db,
+    obj: &MetadataObject,
+    alias: Option<&str>,
+) -> SourceData {
+    let ns_names = info_direct_namespaces(&obj.name, alias);
+    let base_names = info_register_columns(obj);
+    let mut schema = SourceSchema::default();
+    for n in &base_names {
+        schema.add_bare_name(n);
+    }
+    for ns in &ns_names {
+        schema.add_ns_names(ns, &base_names);
+    }
+    let mut source = SourceData {
+        schema,
+        columns: base_names,
+        rows: Vec::new(),
+    };
+    for rec in db.information_records(&obj.name) {
+        let fields = info_record_fields(obj, rec);
+        build_normal_row(&mut source, fields, &ns_names);
+    }
+    source
+}
+
+fn build_info_slice_source(
+    db: &Db,
+    obj: &MetadataObject,
+    alias: Option<&str>,
+    args: &[Option<Expr>],
+    env: &EvalEnv,
+    kind: InfoSliceKind,
+) -> Result<SourceData, QueryError> {
+    if args.len() > 1 {
+        return Err(QueryError::Unsupported(
+            "virtual slice table accepts at most one period argument".into(),
+        ));
+    }
+    let bound = if obj.periodic {
+        optional_period_arg(args, 0, env)?
+    } else {
+        if matches!(args.first(), Some(Some(_))) {
+            return Err(QueryError::Unsupported(
+                "slice period argument is not supported for non-periodic information register"
+                    .into(),
+            ));
+        }
+        None
+    };
+
+    let ns_names = info_slice_namespaces(&obj.name, alias, kind);
+    let base_names = info_register_columns(obj);
+    let mut schema = SourceSchema::default();
+    for n in &base_names {
+        schema.add_bare_name(n);
+    }
+    for ns in &ns_names {
+        schema.add_ns_names(ns, &base_names);
+    }
+    let mut source = SourceData {
+        schema,
+        columns: base_names,
+        rows: Vec::new(),
+    };
+    let records = select_info_slice(obj, db.information_records(&obj.name), bound, kind);
+    for rec in records {
+        let fields = info_record_fields(obj, rec);
+        build_normal_row(&mut source, fields, &ns_names);
+    }
+    Ok(source)
 }
 
 fn tabular_names(ts: &TabularSection) -> Vec<String> {
@@ -581,18 +855,7 @@ fn build_virtual_source(
         }
     };
 
-    let dim_names: Vec<String> = register
-        .attributes
-        .iter()
-        .filter(|a| !matches!(a.ty, TypeDef::Number { .. }))
-        .map(|a| a.name.clone())
-        .collect();
-    let resource_names: Vec<String> = register
-        .attributes
-        .iter()
-        .filter(|a| matches!(a.ty, TypeDef::Number { .. }))
-        .map(|a| a.name.clone())
-        .collect();
+    let (dim_names, resource_names) = register_layout(register);
     let mut base_names = dim_names.clone();
     for r in &resource_names {
         push_unique(&mut base_names, r);
@@ -762,6 +1025,42 @@ fn build_source(env: &EvalEnv, src: &SourceRef) -> Result<SourceData, QueryError
             );
         }
     }
+    // Information register slices:
+    // `КурсыВалют.СрезПоследних[(Период)]` / `.СрезПервых[(Период)]` and
+    // `ИнформационныйРегистр.КурсыВалют.<slice>`.
+    if src.path.len() == 2 {
+        if let Some(kind) = info_slice_kind(&src.path[1]) {
+            if let Some(obj) = find_object(db, &src.path[0]) {
+                if obj.kind == ObjectKind::InformationRegister {
+                    return build_info_slice_source(
+                        db,
+                        obj,
+                        src.alias.as_deref(),
+                        &src.args,
+                        env,
+                        kind,
+                    );
+                }
+            }
+        }
+    }
+    if src.path.len() == 3 && is_info_register_prefix(&src.path[0]) {
+        if let Some(kind) = info_slice_kind(&src.path[2]) {
+            let obj = find_object(db, &src.path[1])
+                .ok_or_else(|| QueryError::UnknownTable(full.clone()))?;
+            if obj.kind != ObjectKind::InformationRegister {
+                return Err(QueryError::UnknownTable(full));
+            }
+            return build_info_slice_source(
+                db,
+                obj,
+                src.alias.as_deref(),
+                &src.args,
+                env,
+                kind,
+            );
+        }
+    }
     if !src.args.is_empty() {
         return Err(QueryError::Unsupported(format!(
             "arguments are not supported for source {}",
@@ -775,12 +1074,22 @@ fn build_source(env: &EvalEnv, src: &SourceRef) -> Result<SourceData, QueryError
         match obj.kind {
             ObjectKind::Catalog => Ok(build_catalog_source(db, obj, src.alias.as_deref())),
             ObjectKind::Document => Ok(build_document_source(db, obj, src.alias.as_deref())),
-            ObjectKind::AccumulationRegister | ObjectKind::InformationRegister => {
+            ObjectKind::AccumulationRegister => {
                 Ok(build_register_source(db, obj, src.alias.as_deref()))
+            }
+            ObjectKind::InformationRegister => {
+                Ok(build_info_record_source(db, obj, src.alias.as_deref()))
             }
             _ => Err(QueryError::UnknownTable(name.clone())),
         }
     } else if src.path.len() == 2 {
+        if is_info_register_prefix(&src.path[0]) {
+            if let Some(obj) = find_object(db, &src.path[1]) {
+                if obj.kind == ObjectKind::InformationRegister {
+                    return Ok(build_info_record_source(db, obj, src.alias.as_deref()));
+                }
+            }
+        }
         let doc = find_object(db, &src.path[0])
             .ok_or_else(|| QueryError::UnknownTable(full.clone()))?;
         if doc.kind != ObjectKind::Document {

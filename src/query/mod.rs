@@ -4,8 +4,18 @@
 //! documents, document tabular sections, registers, register virtual tables
 //! (`ОстаткиТоваров.Остатки[(Период)]` and
 //! `ОстаткиТоваров.Обороты[(Начало, Конец)]`, also prefixed with
-//! `РегистрНакопления.`/`AccumulationRegister.`) and INNER / LEFT / RIGHT /
-//! FULL joins (including chained joins) plus comma-separated (cross) sources.
+//! `РегистрНакопления.`/`AccumulationRegister.`) and information registers:
+//! direct reads (`КурсыВалют`, `ИнформационныйРегистр.КурсыВалют`,
+//! `InformationRegister.КурсыВалют`) and virtual slices
+//! `КурсыВалют.СрезПоследних[(Период)]` / `.СрезПервых[(Период)]` (also
+//! prefixed with `ИнформационныйРегистр.`/`InformationRegister.`, English
+//! `SliceLast`/`SliceFirst`). Periodic information registers expose the
+//! standard `Период` column first; a slice groups records by dimensions and
+//! picks the latest record `<= Период` (or earliest `>= Период`) per group
+//! with inclusive, optional bounds. Non-periodic registers have no `Период`
+//! column, store records keyed by dimensions and reject a slice period
+//! argument (modeled restriction). Supports INNER / LEFT / RIGHT / FULL joins
+//! (including chained joins) plus comma-separated (cross) sources.
 //! Turnover bounds are inclusive to the second and may be omitted
 //! (`Обороты(, Конец)`); a third "periodicity" argument is not supported
 //! (modeled restriction). Supports `ВЫБРАТЬ`/`SELECT`, `РАЗЛИЧНЫЕ`/`DISTINCT`,

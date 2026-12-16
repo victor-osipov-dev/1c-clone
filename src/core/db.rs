@@ -93,6 +93,15 @@ pub struct Movement {
     pub resources: BTreeMap<String, f64>,
 }
 
+/// Record of an information register. Periodic registers store `period`
+/// (the standard `Период` field); non-periodic records leave it `None`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InformationRecord {
+    pub period: Option<String>,
+    pub dims: BTreeMap<String, Value>,
+    pub resources: BTreeMap<String, Value>,
+}
+
 /// Data-driven posting rule: a document tabular section writes register
 /// movements. Field names map register attribute -> document tabular attribute.
 #[derive(Debug, Clone)]
@@ -110,6 +119,8 @@ pub struct Db {
     pub catalogs: BTreeMap<String, Vec<CatalogItem>>,
     pub documents: BTreeMap<String, Vec<DocumentObject>>,
     pub registers: BTreeMap<String, Vec<Movement>>,
+    /// Records of information registers (`РегистрыСведений`).
+    pub information_registers: BTreeMap<String, Vec<InformationRecord>>,
     pub posting_rules: Vec<PostingRule>,
     /// Object module source (1C built-in language) per document type.
     /// Attached programmatically via [`Db::set_document_module`]; the real
@@ -129,6 +140,7 @@ impl Db {
             catalogs: BTreeMap::new(),
             documents: BTreeMap::new(),
             registers: BTreeMap::new(),
+            information_registers: BTreeMap::new(),
             posting_rules: Vec::new(),
             document_modules: BTreeMap::new(),
             module_depth: 0,
@@ -145,8 +157,11 @@ impl Db {
                     db.documents.insert(o.name.clone(), Vec::new());
                     db.next_document_number.insert(o.name.clone(), 1);
                 }
-                ObjectKind::AccumulationRegister | ObjectKind::InformationRegister => {
+                ObjectKind::AccumulationRegister => {
                     db.registers.insert(o.name.clone(), Vec::new());
+                }
+                ObjectKind::InformationRegister => {
+                    db.information_registers.insert(o.name.clone(), Vec::new());
                 }
                 _ => {}
             }
@@ -509,6 +524,52 @@ impl Db {
 
     pub fn register_movements(&self, register: &str) -> &[Movement] {
         self.registers.get(register).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+
+    // ---- Information registers -------------------------------------------
+
+    /// Records of an information register (empty when none were written).
+    pub fn information_records(&self, register: &str) -> &[InformationRecord] {
+        self.information_registers
+            .get(register)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Write an information register record. For periodic registers the
+    /// period is part of the key; a record with the same period and dimension
+    /// values replaces the existing one. Non-periodic registers ignore the
+    /// supplied period and key records by dimensions. Returns
+    /// [`DbError::ObjectNotFound`] / [`DbError::NotARegister`] when the object
+    /// is missing or is not an information register.
+    pub fn write_information_record(
+        &mut self,
+        register: &str,
+        mut record: InformationRecord,
+    ) -> Result<(), DbError> {
+        let meta = match self.config.object(register) {
+            Some(m) => m.clone(),
+            None => return Err(DbError::ObjectNotFound(register.into())),
+        };
+        if meta.kind != ObjectKind::InformationRegister {
+            return Err(DbError::NotARegister(register.into()));
+        }
+        if !meta.periodic {
+            record.period = None;
+        }
+        let list = self
+            .information_registers
+            .entry(register.to_string())
+            .or_default();
+        if let Some(existing) = list
+            .iter_mut()
+            .find(|r| r.period == record.period && r.dims == record.dims)
+        {
+            *existing = record;
+        } else {
+            list.push(record);
+        }
+        Ok(())
     }
 
     /// Balance of an accumulation register grouped by its dimension values.
