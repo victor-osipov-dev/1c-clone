@@ -4,3 +4,4 @@
 
 pub mod skin;
 pub mod kit;
+pub mod designer_skin;

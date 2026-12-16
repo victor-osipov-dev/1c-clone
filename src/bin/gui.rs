@@ -13,6 +13,7 @@ use clone1c_rust::designer::model::{
 };
 use clone1c_rust::designer::project::{default_recent_path, Project, RecentProjects};
 use clone1c_rust::meta::{Attribute, AttributeRole, Configuration, FormKind, MetadataObject, ObjectKind, TypeDef};
+use clone1c_rust::ui::designer_skin::{self, TreeIcon};
 use clone1c_rust::ui::kit::*;
 use clone1c_rust::ui::skin::*;
 use clone1c_rust::{fmt_money, fmt_num};
@@ -46,7 +47,7 @@ struct DRow {
     key: String,
     label: String,
     level: u8,
-    icon: u8, // 0=yellow (configuration), 1=blue (objects), 2=gray (details)
+    icon: TreeIcon,
     expandable: bool,
     expanded: bool,
 }
@@ -253,15 +254,6 @@ fn path_dialog_cancel_rect(rect: egui::Rect) -> egui::Rect {
         egui::pos2(rect.right() - 98.0, rect.bottom() - 30.0),
         egui::vec2(88.0, 24.0),
     )
-}
-
-fn tree_text_x(level: u8) -> f32 {
-    match level {
-        0 => 48.0,
-        1 => 66.0,
-        2 => 91.0,
-        _ => 116.0 + (level as f32 - 3.0) * 20.0,
-    }
 }
 
 fn object_kind_label(k: &ObjectKind) -> &'static str {
@@ -493,7 +485,7 @@ fn push_object_rows(rows: &mut Vec<DRow>, obj: &MetadataObject, level: u8, ex: &
         key: key.clone(),
         label: obj.name.clone(),
         level,
-        icon: 1,
+        icon: TreeIcon::for_object(&obj.kind),
         expandable,
         expanded,
     });
@@ -507,7 +499,7 @@ fn push_object_rows(rows: &mut Vec<DRow>, obj: &MetadataObject, level: u8, ex: &
             key: gkey.clone(),
             label: "Реквизиты".into(),
             level: child,
-            icon: 2,
+            icon: TreeIcon::Attr,
             expandable: true,
             expanded: ex.contains(&gkey),
         });
@@ -517,7 +509,7 @@ fn push_object_rows(rows: &mut Vec<DRow>, obj: &MetadataObject, level: u8, ex: &
                     key: format!("{}:attr:{}", key, a.name),
                     label: a.name.clone(),
                     level: child + 1,
-                    icon: 2,
+                    icon: TreeIcon::Attr,
                     expandable: false,
                     expanded: false,
                 });
@@ -530,7 +522,7 @@ fn push_object_rows(rows: &mut Vec<DRow>, obj: &MetadataObject, level: u8, ex: &
             key: gkey.clone(),
             label: "Табличные части".into(),
             level: child,
-            icon: 2,
+            icon: TreeIcon::Tabs,
             expandable: true,
             expanded: ex.contains(&gkey),
         });
@@ -541,7 +533,7 @@ fn push_object_rows(rows: &mut Vec<DRow>, obj: &MetadataObject, level: u8, ex: &
                     key: tkey.clone(),
                     label: ts.name.clone(),
                     level: child + 1,
-                    icon: 2,
+                    icon: TreeIcon::Tabs,
                     expandable: !ts.attributes.is_empty(),
                     expanded: ex.contains(&tkey),
                 });
@@ -551,7 +543,7 @@ fn push_object_rows(rows: &mut Vec<DRow>, obj: &MetadataObject, level: u8, ex: &
                             key: format!("{}:attr:{}", tkey, a.name),
                             label: a.name.clone(),
                             level: child + 2,
-                            icon: 2,
+                            icon: TreeIcon::Attr,
                             expandable: false,
                             expanded: false,
                         });
@@ -566,7 +558,7 @@ fn push_object_rows(rows: &mut Vec<DRow>, obj: &MetadataObject, level: u8, ex: &
             key: gkey.clone(),
             label: "Формы".into(),
             level: child,
-            icon: 2,
+            icon: TreeIcon::Forms,
             expandable: true,
             expanded: ex.contains(&gkey),
         });
@@ -576,7 +568,7 @@ fn push_object_rows(rows: &mut Vec<DRow>, obj: &MetadataObject, level: u8, ex: &
                     key: format!("{}:form:{}", key, f.name),
                     label: f.name.clone(),
                     level: child + 1,
-                    icon: 2,
+                    icon: TreeIcon::Forms,
                     expandable: false,
                     expanded: false,
                 });
@@ -1228,6 +1220,32 @@ fn register_arial(cc: &eframe::CreationContext<'_>) {
             .entry(egui::FontFamily::Proportional)
             .or_default()
             .insert(0, "arial".to_owned());
+        // Configurator UI faces (ui::designer_skin): real 1C uses Tahoma 8pt
+        // (11px) for menus/tree and Tahoma Bold for panel captions.
+        if let Ok(tahoma) = std::fs::read(r"C:\Windows\Fonts\tahoma.ttf") {
+            fonts.font_data.insert(
+                "tahoma".to_owned(),
+                std::sync::Arc::new(egui::FontData::from_owned(tahoma)),
+            );
+            let fam = fonts
+                .families
+                .entry(egui::FontFamily::Name("ui".into()))
+                .or_default();
+            fam.insert(0, "tahoma".to_owned());
+            fam.push("arial".to_owned());
+        }
+        if let Ok(bold) = std::fs::read(r"C:\Windows\Fonts\tahomabd.ttf") {
+            fonts.font_data.insert(
+                "tahoma-bold".to_owned(),
+                std::sync::Arc::new(egui::FontData::from_owned(bold)),
+            );
+            let fam = fonts
+                .families
+                .entry(egui::FontFamily::Name("bold".into()))
+                .or_default();
+            fam.insert(0, "tahoma-bold".to_owned());
+            fam.push("arial".to_owned());
+        }
         cc.egui_ctx.set_fonts(fonts);
     }
 }
@@ -1814,7 +1832,7 @@ impl App {
             key: "root".into(),
             label: root_label,
             level: 0,
-            icon: 0,
+            icon: TreeIcon::Root,
             expandable: true,
             expanded: ex.contains("root"),
         });
@@ -1843,8 +1861,8 @@ impl App {
             rows.push(DRow {
                 key: fkey.clone(),
                 label: branch.into(),
-                level: 0,
-                icon: 1,
+                level: 1,
+                icon: TreeIcon::for_branch(kind),
                 expandable: true,
                 expanded: ex.contains(&fkey),
             });
@@ -1852,7 +1870,7 @@ impl App {
                 continue;
             }
             for obj in objs {
-                push_object_rows(&mut rows, obj, 1, ex);
+                push_object_rows(&mut rows, obj, 2, ex);
             }
         }
         rows
@@ -3576,35 +3594,26 @@ impl App {
     }
 
     fn draw_designer(&mut self, p: &egui::Painter, rect: egui::Rect, ctx: &egui::Context, pointer: Option<egui::Pos2>, clicked: bool, now: f64) {
-        // Configurator shell, measured live in agent-a VM (1024x768 guest, absolute px)
+        // Configurator shell: real 1C 8.3 look, measured on the VM capture
+        // (see ui::designer_skin for geometry, colours and the real icon atlas).
         let x = rect.left();
         let y = rect.top();
         let w = rect.width();
         let bottom = rect.bottom();
-        let client_bottom = bottom - 17.0;
-        let title_fill = egui::Color32::from_rgb(243, 243, 243);
-        let cream = egui::Color32::from_rgb(245, 242, 221);
-        let client_fill = egui::Color32::from_rgb(215, 211, 189);
-        let gray_border = egui::Color32::from_rgb(0xA0, 0xA0, 0xA0);
-        let gray_dark = egui::Color32::from_rgb(0x80, 0x80, 0x80);
+        let client_bottom = bottom - designer_skin::STATUS_H;
 
         // Project state: lazily built from the session configuration, then
         // driven by the «Файл» menu (no native file dialog, see path_dialog).
         self.ensure_project();
         self.handle_project_keys(ctx, now);
 
-        // title bar h23
-        p.rect_filled(egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, 23.0)), 0.0, title_fill);
-        let icon = egui::Rect::from_min_size(egui::pos2(x + 11.0, y + 5.0), egui::vec2(12.0, 12.0));
-        p.rect_filled(icon, 0.0, egui::Color32::from_rgb(0xCC, 0x00, 0x00));
-        p.text(icon.center(), egui::Align2::CENTER_CENTER, "1C", egui::FontId::proportional(6.0), egui::Color32::WHITE);
         let project_title = self
             .project
             .as_ref()
             .map(|project| project.title())
             .unwrap_or_default();
         let caption = format!("Конфигуратор (учебная версия) - {}", project_title);
-        text(p, x + 25.0, y + 4.0, &caption, 13.0, egui::Color32::BLACK);
+        designer_skin::draw_title(ctx, p, x, y, w, &caption);
         // Keep the OS window title in sync (it also carries the dirty marker).
         let window_title = format!("Конфигуратор - {}", project_title);
         if window_title != self.last_window_title {
@@ -3614,75 +3623,33 @@ impl App {
         let btn_min = egui::Rect::from_min_size(egui::pos2(x + w - 84.0, y), egui::vec2(28.0, 23.0));
         let btn_max = egui::Rect::from_min_size(egui::pos2(x + w - 56.0, y), egui::vec2(28.0, 23.0));
         let btn_close = egui::Rect::from_min_size(egui::pos2(x + w - 28.0, y), egui::vec2(28.0, 23.0));
-        for (r, g) in [(&btn_min, "−"), (&btn_max, "□"), (&btn_close, "✕")] {
-            p.text(r.center(), egui::Align2::CENTER_CENTER, g, egui::FontId::proportional(13.0), egui::Color32::BLACK);
-        }
 
-        // menu bar y23-45
-        p.rect_filled(egui::Rect::from_min_size(egui::pos2(x, y + 23.0), egui::vec2(w, 22.0)), 0.0, cream);
-        let file_menu_btn =
-            egui::Rect::from_min_size(egui::pos2(x + 10.0, y + 23.0), egui::vec2(44.0, 22.0));
-        if self.file_menu_open {
-            p.rect_filled(file_menu_btn, 0.0, SEL_FILL);
-        }
-        for (mx, label) in [
-            (16.0, "Файл"),
-            (58.0, "Правка"),
-            (107.0, "Конфигурация"),
-            (186.0, "Отладка"),
-            (237.0, "Администрирование"),
-            (350.0, "Сервис"),
-            (401.0, "Окна"),
-            (441.0, "Справка"),
-        ] {
-            text(p, x + mx, y + 27.0, label, 13.0, egui::Color32::BLACK);
-        }
+        // cream band: menu bar y23-45 + toolbar rows y45-98
+        p.rect_filled(
+            egui::Rect::from_min_size(egui::pos2(x, y + designer_skin::MENU_Y), egui::vec2(w, 75.0)),
+            0.0,
+            designer_skin::CREAM,
+        );
+        let file_menu_btn = designer_skin::draw_menu(p, x, y, w, self.file_menu_open);
+        designer_skin::draw_toolbar(ctx, p, x, y);
 
-        // toolbar rows y46-97 (cream background)
-        p.rect_filled(egui::Rect::from_min_size(egui::pos2(x, y + 45.0), egui::vec2(w, 53.0)), 0.0, cream);
-        p.line_segment([egui::pos2(x, y + 45.0), egui::pos2(x + w, y + 45.0)], egui::Stroke::new(1.0, egui::Color32::from_rgb(0xD8, 0xD2, 0xB8)));
-        p.line_segment([egui::pos2(x, y + 73.0), egui::pos2(x + w, y + 73.0)], egui::Stroke::new(1.0, egui::Color32::from_rgb(0xD8, 0xD2, 0xB8)));
-        for i in 0..10 {
-            let r = egui::Rect::from_min_size(egui::pos2(x + 12.0 + (i as f32) * 22.0, y + 52.0), egui::vec2(16.0, 16.0));
-            p.rect_stroke(r, 0.0, egui::Stroke::new(1.0, BTN_BORDER_A0), egui::StrokeKind::Inside);
-        }
-        let combo = egui::Rect::from_min_size(egui::pos2(x + 305.0, y + 50.0), egui::vec2(150.0, 18.0));
-        p.rect_filled(combo, 0.0, egui::Color32::WHITE);
-        p.rect_stroke(combo, 0.0, egui::Stroke::new(1.0, gray_border), egui::StrokeKind::Inside);
-        for i in 0..6 {
-            let r = egui::Rect::from_min_size(egui::pos2(x + 12.0 + (i as f32) * 22.0, y + 79.0), egui::vec2(16.0, 16.0));
-            p.rect_stroke(r, 0.0, egui::Stroke::new(1.0, BTN_BORDER_A0), egui::StrokeKind::Inside);
-        }
+        // beige client area with dividers, then the left tree panel chrome
+        designer_skin::draw_client(p, x, y, w, client_bottom);
+        designer_skin::draw_panel_chrome(ctx, p, x, y, client_bottom);
 
-        // client area y98..bottom-17
-        let client_h = (client_bottom - (y + 98.0)).max(0.0);
-        p.rect_filled(egui::Rect::from_min_size(egui::pos2(x, y + 98.0), egui::vec2(w, client_h)), 0.0, client_fill);
-
-        // tree panel header y99-115
-        p.rect_filled(egui::Rect::from_min_size(egui::pos2(x, y + 99.0), egui::vec2(250.0, 17.0)), 0.0, egui::Color32::from_rgb(0xCC, 0xCC, 0xCC));
-        // bold approximated by double-strike
-        text(p, x + 8.0, y + 101.0, "Конфигурация", 13.0, egui::Color32::BLACK);
-        text(p, x + 8.6, y + 101.0, "Конфигурация", 13.0, egui::Color32::BLACK);
-        text(p, x + 224.0, y + 101.0, "×", 13.0, egui::Color32::BLACK);
-        // sub-row + search (on client-fill background)
-        text(p, x + 8.0, y + 122.0, "Действия ▾", 13.0, egui::Color32::BLACK);
-        let tree_search = egui::Rect::from_min_size(egui::pos2(x + 2.0, y + 141.0), egui::vec2(246.0, 17.0));
-        p.rect_filled(tree_search, 0.0, egui::Color32::WHITE);
-        p.rect_stroke(tree_search, 0.0, egui::Stroke::new(1.0, gray_border), egui::StrokeKind::Inside);
-        text(p, x + 10.0, y + 143.0, "Поиск (Ctrl+Alt+M)", 13.0, egui::Color32::GRAY);
-
-        // tree body white y159..client_bottom
-        let tree_top = y + 159.0;
-        let tree_h = (client_bottom - tree_top).max(0.0);
-        let tree_body = egui::Rect::from_min_size(egui::pos2(x, tree_top), egui::vec2(250.0, tree_h));
-        p.rect_filled(tree_body, 0.0, egui::Color32::WHITE);
-
-        // Rows come from the running configuration; only expansion is kept.
+        // tree rows (clipped to the white list area inside the panel frame)
+        let tree_top = y + designer_skin::TREE_ROWS_Y;
+        let tree_h = (client_bottom - 1.0 - tree_top).max(0.0);
+        let list_rect = egui::Rect::from_min_max(
+            egui::pos2(x + 1.0, tree_top),
+            egui::pos2(x + 233.0, client_bottom - 1.0),
+        );
         let rows = self.designer_rows();
-        let content_h = rows.len() as f32 * TREE_ROW_H;
+        let content_h = rows.len() as f32 * designer_skin::TREE_ROW_H;
         let max_scroll = (content_h - tree_h).max(0.0);
         if let Some(pt) = pointer {
-            if tree_body.contains(pt) {
+            let over_panel = pt.x >= x && pt.x < x + 250.0 && pt.y >= tree_top && pt.y < client_bottom;
+            if over_panel {
                 let dy = ctx.input(|i| i.smooth_scroll_delta.y);
                 if dy != 0.0 {
                     self.designer_scroll -= dy;
@@ -3691,64 +3658,35 @@ impl App {
         }
         self.designer_scroll = self.designer_scroll.clamp(0.0, max_scroll);
 
-        let sel_fill = egui::Color32::from_rgb(111, 152, 207);
-        let tp = p.with_clip_rect(tree_body);
+        let tp = p.with_clip_rect(list_rect);
         for (i, row) in rows.iter().enumerate() {
-            let row_top = tree_top + (i as f32) * TREE_ROW_H - self.designer_scroll;
-            if row_top + TREE_ROW_H < tree_top || row_top > client_bottom {
+            let row_top = tree_top + (i as f32) * designer_skin::TREE_ROW_H - self.designer_scroll;
+            if row_top + designer_skin::TREE_ROW_H < tree_top || row_top > client_bottom - 1.0 {
                 continue;
             }
-            let row_rect = egui::Rect::from_min_size(egui::pos2(x, row_top), egui::vec2(250.0, TREE_ROW_H));
-            if row.key == self.designer_sel {
-                tp.rect_filled(row_rect, 0.0, sel_fill);
-            }
-            let text_x = x + tree_text_x(row.level);
-            if row.expandable {
-                let exp = egui::Rect::from_min_size(egui::pos2(text_x - 40.0, row_top + 4.0), egui::vec2(10.0, 10.0));
-                tp.rect_stroke(exp, 0.0, egui::Stroke::new(1.0, gray_dark), egui::StrokeKind::Inside);
-                tp.line_segment(
-                    [egui::pos2(exp.left() + 2.0, exp.center().y), egui::pos2(exp.right() - 2.0, exp.center().y)],
-                    egui::Stroke::new(1.0, gray_dark),
-                );
-                if !row.expanded {
-                    tp.line_segment(
-                        [egui::pos2(exp.center().x, exp.top() + 2.0), egui::pos2(exp.center().x, exp.bottom() - 2.0)],
-                        egui::Stroke::new(1.0, gray_dark),
-                    );
-                }
-            }
-            let icon_rect = egui::Rect::from_min_size(egui::pos2(text_x - 20.0, row_top + 1.0), egui::vec2(16.0, 16.0));
-            let (icon_fill, icon_border) = match row.icon {
-                0 => (egui::Color32::from_rgb(0xFF, 0xD7, 0x00), egui::Color32::from_rgb(0xB8, 0x96, 0x00)),
-                1 => (egui::Color32::from_rgb(0x5B, 0x8F, 0xD6), egui::Color32::from_rgb(0x2F, 0x5B, 0x94)),
-                _ => (egui::Color32::from_rgb(0xC8, 0xC8, 0xC8), gray_dark),
-            };
-            tp.rect_filled(icon_rect, 0.0, icon_fill);
-            tp.rect_stroke(icon_rect, 0.0, egui::Stroke::new(1.0, icon_border), egui::StrokeKind::Inside);
-            text(&tp, text_x, row_top + 3.0, &row.label, 13.0, egui::Color32::BLACK);
+            designer_skin::draw_tree_row(
+                ctx,
+                &tp,
+                x,
+                row_top,
+                row.level,
+                row.icon,
+                &row.label,
+                row.expandable,
+                row.expanded,
+                row.key == self.designer_sel,
+            );
         }
-        p.rect_stroke(tree_body, 0.0, egui::Stroke::new(1.0, BTN_BORDER_A0), egui::StrokeKind::Inside);
-
-        // vertical scrollbar x233-249 in tree body (thumb proportional)
-        let track = egui::Rect::from_min_size(egui::pos2(x + 233.0, tree_top), egui::vec2(16.0, tree_h));
-        p.rect_filled(track, 0.0, egui::Color32::from_rgb(0xF0, 0xF0, 0xF0));
-        let thumb_h = if max_scroll > 0.0 {
-            (tree_h * tree_h / content_h).clamp(24.0, tree_h)
-        } else {
-            tree_h
-        };
-        let thumb_y = tree_top
-            + if max_scroll > 0.0 {
-                (self.designer_scroll / max_scroll) * (tree_h - thumb_h)
-            } else {
-                0.0
-            };
-        let thumb = egui::Rect::from_min_size(egui::pos2(x + 233.0, thumb_y), egui::vec2(16.0, thumb_h));
-        p.rect_filled(thumb, 0.0, egui::Color32::from_rgb(0xB5, 0xB5, 0xB5));
-        p.rect_stroke(thumb, 0.0, egui::Stroke::new(1.0, gray_dark), egui::StrokeKind::Inside);
-
-        // splitter cream x250-253 full client height
-        p.rect_filled(egui::Rect::from_min_size(egui::pos2(x + 250.0, y + 98.0), egui::vec2(3.0, client_h)), 0.0, cream);
+        designer_skin::draw_tree_scrollbar(
+            p,
+            x,
+            y,
+            client_bottom,
+            self.designer_scroll,
+            max_scroll,
+            content_h,
+            tree_h,
+        );
 
         // ---- properties view of the selected configuration object ----------
         let work_rect = egui::Rect::from_min_max(
@@ -3781,14 +3719,8 @@ impl App {
             }
         };
 
-        // status bar y=bottom-17 h17
-        p.rect_filled(egui::Rect::from_min_size(egui::pos2(x, client_bottom), egui::vec2(w, 17.0)), 0.0, cream);
-        p.line_segment([egui::pos2(x, client_bottom), egui::pos2(x + w, client_bottom)], egui::Stroke::new(1.0, gray_border));
-        for (off, label) in [(70.0, "CAP"), (35.0, "NUM")] {
-            let cell = egui::Rect::from_min_size(egui::pos2(x + w - off, client_bottom + 1.0), egui::vec2(30.0, 14.0));
-            p.rect_stroke(cell, 0.0, egui::Stroke::new(1.0, gray_border), egui::StrokeKind::Inside);
-            p.text(cell.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(9.0), egui::Color32::BLACK);
-        }
+        // status bar (hint + CAP / NUM / ru panes)
+        designer_skin::draw_status_bar(p, x, w, client_bottom, bottom);
 
         // object editor window (modal-ish, centered 500x505, clamped)
         let ed_w = 500.0;
@@ -3946,9 +3878,8 @@ impl App {
                     let idx = ((pos.y - tree_top + self.designer_scroll) / TREE_ROW_H).floor() as i32;
                     if idx >= 0 && (idx as usize) < rows.len() {
                         let row = rows[idx as usize].clone();
-                        let text_x = x + tree_text_x(row.level);
-                        let row_top = tree_top + (idx as f32) * TREE_ROW_H - self.designer_scroll;
-                        let exp = egui::Rect::from_min_size(egui::pos2(text_x - 40.0, row_top + 4.0), egui::vec2(10.0, 10.0));
+                        let row_top = tree_top + (idx as f32) * designer_skin::TREE_ROW_H - self.designer_scroll;
+                        let exp = designer_skin::tree_expander_rect(x, row.level, row_top);
                         if row.expandable && exp.contains(pos) {
                             // expander triangle toggles children, keeps selection
                             if self.designer_expanded.contains(&row.key) {
