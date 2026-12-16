@@ -19,6 +19,7 @@ pub mod lang;
 pub mod query;
 pub mod forms;
 pub mod designer;
+pub mod apply_config;
 pub mod ui;
 pub mod app;
 pub mod api;
