@@ -1,1296 +1,1932 @@
-//! Editable configurator model and project file format.
+//! Editable in-memory configuration model with validation, conversion to and
+//! from [`crate::meta::Configuration`], and a line-based text format.
 //!
-//! The configurator works on a [`ConfigModel`], which wraps the logical
-//! [`Configuration`] tree (objects, attributes, tabular sections, forms,
-//! modules) and can be loaded from / saved to a standalone project file without
-//! losing information. The project format is line-oriented text:
+//! # Scope
+//!
+//! The model holds what the designer can currently edit: the configuration
+//! name/synonym and the catalogs and documents with their attributes and
+//! tabular sections. Other metadata object kinds (registers, reports,
+//! enumerations...) are not modeled yet.
+//!
+//! # Text format
 //!
 //! ```text
-//! CLONE1C-PROJECT 1
-//! config.name=...
-//! config.synonym=...
-//! config.version=...
-//! subsystem=...
-//! object Catalog Номенклатура
-//! synonym=Номенклатура
-//! posting=false
-//! number_length=9
-//! number_auto=true
-//! periodic=false
-//! module=...
-//! attribute Цена Цена Number(15,2) required=false role=Attribute
-//! form List ФормаСписка
-//! tabular Товары
-//! synonym=Товары
-//! column Количество Количество Number(15,0) required=true role=Attribute
-//! end
-//! end
+//! clone1c-config 1
+//! name Клон 1С
+//! synonym Клон 1С
+//! catalog Номенклатура
+//!   synonym Номенклатура
+//!   attribute Наименование
+//!     synonym Наименование
+//!     type string
+//!     required false
+//! document Заказы
+//!   synonym Заказы
+//!   posting true
+//!   tabular Товары
+//!     synonym Товары
+//!     attribute Номенклатура
+//!       synonym Номенклатура
+//!       type ref Номенклатура
+//!       required false
 //! ```
 //!
-//! Special characters in values are escaped: `\\`, `\n`, `\r`, `\t`, `\s`
-//! (space) and `\|`. Parse errors carry a 1-based line number; I/O and
-//! validation errors use line 0.
+//! Indentation is cosmetic. The first content line is the header; every other
+//! line is `<keyword> <value>`. Names and synonyms keep the rest of the line
+//! verbatim (so spaces are fine) and use `\\`, `\n` and `\r` escapes. Blank
+//! lines and `#` comments are ignored. Order of objects, attributes and
+//! tabular sections is preserved.
 
-use crate::meta::{
-    Attribute, AttributeRole, Configuration, FormKind, FormMeta, MetadataObject, ObjectKind,
-    TabularSection, TypeDef,
-};
-use std::collections::HashSet;
 use std::fmt;
 use std::path::Path;
 
-/// First line of every project file.
-pub const PROJECT_FORMAT_HEADER: &str = "CLONE1C-PROJECT 1";
+use crate::meta::{self, ObjectKind};
 
-/// Error produced while parsing, validating or storing a project.
+/// Small attribute type used by the editable model.
 ///
-/// `line` is 1-based for parser errors and 0 for I/O and validation errors.
+/// `Number { precision, scale }` follows the usual SQL meaning: `precision` is
+/// the total number of digits and `scale` the number of fractional digits
+/// (matching `meta::TypeDef::Number { length, precision }`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProjectError {
-    pub line: usize,
-    pub message: String,
+pub enum TypeDef {
+    String,
+    Number { precision: u32, scale: u32 },
+    Date,
+    Bool,
+    Ref { to: String },
+    Any,
 }
 
-impl ProjectError {
-    pub fn new(line: usize, message: impl Into<String>) -> Self {
-        Self {
-            line,
-            message: message.into(),
+/// Attribute of a catalog, document or tabular section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttrDef {
+    pub name: String,
+    pub synonym: String,
+    pub ty: TypeDef,
+    pub required: bool,
+}
+
+impl AttrDef {
+    pub fn new(name: impl Into<String>, synonym: impl Into<String>, ty: TypeDef) -> Self {
+        AttrDef {
+            name: name.into(),
+            synonym: synonym.into(),
+            ty,
+            required: false,
         }
     }
-
-    /// Parse error at a 1-based source line.
-    pub fn at(line: usize, message: impl Into<String>) -> Self {
-        Self::new(line, message)
-    }
 }
 
-impl fmt::Display for ProjectError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.line == 0 {
-            write!(f, "{}", self.message)
-        } else {
-            write!(f, "line {}: {}", self.line, self.message)
+/// Tabular section of a catalog or document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabularDef {
+    pub name: String,
+    pub synonym: String,
+    pub attributes: Vec<AttrDef>,
+}
+
+impl TabularDef {
+    pub fn new(name: impl Into<String>, synonym: impl Into<String>) -> Self {
+        TabularDef {
+            name: name.into(),
+            synonym: synonym.into(),
+            attributes: Vec::new(),
         }
     }
 }
 
-impl std::error::Error for ProjectError {}
+/// Catalog definition in the editable model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogDef {
+    pub name: String,
+    pub synonym: String,
+    pub attributes: Vec<AttrDef>,
+    pub tabular_sections: Vec<TabularDef>,
+}
 
-/// Editable configuration used by the configurator.
-#[derive(Debug, Clone, PartialEq)]
+/// Document definition in the editable model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentDef {
+    pub name: String,
+    pub synonym: String,
+    pub attributes: Vec<AttrDef>,
+    pub tabular_sections: Vec<TabularDef>,
+    /// Posting is allowed for this document.
+    pub posting: bool,
+}
+
+/// Editable configuration: name, synonym and the catalog/document collections.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConfigModel {
-    pub config: Configuration,
+    pub name: String,
+    pub synonym: String,
+    pub catalogs: Vec<CatalogDef>,
+    pub documents: Vec<DocumentDef>,
+}
+
+/// Which object an attribute-editing call addresses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ObjectRef {
+    Catalog(String),
+    Document(String),
+}
+
+impl ObjectRef {
+    pub fn catalog(name: impl Into<String>) -> Self {
+        ObjectRef::Catalog(name.into())
+    }
+    pub fn document(name: impl Into<String>) -> Self {
+        ObjectRef::Document(name.into())
+    }
+}
+
+/// Errors of the editing API.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelError {
+    EmptyName,
+    DuplicateName { kind: &'static str, name: String },
+    NotFound { kind: &'static str, name: String },
+}
+
+impl ModelError {
+    fn duplicate(kind: &'static str, name: &str) -> Self {
+        ModelError::DuplicateName {
+            kind,
+            name: name.to_string(),
+        }
+    }
+    fn not_found(kind: &'static str, name: &str) -> Self {
+        ModelError::NotFound {
+            kind,
+            name: name.to_string(),
+        }
+    }
+}
+
+impl fmt::Display for ModelError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ModelError::EmptyName => write!(f, "name must not be empty"),
+            ModelError::DuplicateName { kind, name } => {
+                write!(f, "duplicate {} name '{}'", kind, name)
+            }
+            ModelError::NotFound { kind, name } => write!(f, "{} '{}' not found", kind, name),
+        }
+    }
+}
+
+impl std::error::Error for ModelError {}
+
+// ---------------------------------------------------------------------------
+// Editing API
+// ---------------------------------------------------------------------------
+
+/// Common attribute/tabular access shared by catalogs and documents.
+trait ObjectDef {
+    fn synonym_mut(&mut self) -> &mut String;
+    fn attributes_mut(&mut self) -> &mut Vec<AttrDef>;
+    fn tabular_sections_mut(&mut self) -> &mut Vec<TabularDef>;
+}
+
+impl ObjectDef for CatalogDef {
+    fn synonym_mut(&mut self) -> &mut String {
+        &mut self.synonym
+    }
+    fn attributes_mut(&mut self) -> &mut Vec<AttrDef> {
+        &mut self.attributes
+    }
+    fn tabular_sections_mut(&mut self) -> &mut Vec<TabularDef> {
+        &mut self.tabular_sections
+    }
+}
+
+impl ObjectDef for DocumentDef {
+    fn synonym_mut(&mut self) -> &mut String {
+        &mut self.synonym
+    }
+    fn attributes_mut(&mut self) -> &mut Vec<AttrDef> {
+        &mut self.attributes
+    }
+    fn tabular_sections_mut(&mut self) -> &mut Vec<TabularDef> {
+        &mut self.tabular_sections
+    }
+}
+
+fn check_name(name: &str) -> Result<(), ModelError> {
+    if name.trim().is_empty() {
+        Err(ModelError::EmptyName)
+    } else {
+        Ok(())
+    }
+}
+
+fn ensure_unique<'a>(
+    names: impl Iterator<Item = &'a str>,
+    name: &str,
+    kind: &'static str,
+) -> Result<(), ModelError> {
+    if names.into_iter().any(|existing| existing == name) {
+        Err(ModelError::duplicate(kind, name))
+    } else {
+        Ok(())
+    }
+}
+
+fn find_attr_mut<'a>(attrs: &'a mut [AttrDef], name: &str) -> Result<&'a mut AttrDef, ModelError> {
+    attrs
+        .iter_mut()
+        .find(|a| a.name == name)
+        .ok_or_else(|| ModelError::not_found("attribute", name))
+}
+
+fn find_tabular_mut<'a>(
+    sections: &'a mut [TabularDef],
+    name: &str,
+) -> Result<&'a mut TabularDef, ModelError> {
+    sections
+        .iter_mut()
+        .find(|s| s.name == name)
+        .ok_or_else(|| ModelError::not_found("tabular section", name))
 }
 
 impl ConfigModel {
-    pub fn new(config: Configuration) -> Self {
-        Self { config }
-    }
-
-    pub fn from_configuration(config: Configuration) -> Self {
-        Self::new(config)
-    }
-
-    pub fn to_configuration(&self) -> Configuration {
-        self.config.clone()
-    }
-
-    pub fn object(&self, name: &str) -> Option<&MetadataObject> {
-        self.config.object(name)
-    }
-
-    pub fn object_mut(&mut self, name: &str) -> Option<&mut MetadataObject> {
-        self.config.objects.iter_mut().find(|o| o.name == name)
-    }
-
-    /// Adds a new metadata object, rejecting empty and duplicate
-    /// (case-insensitive) names.
-    pub fn add_object(&mut self, object: MetadataObject) -> Result<(), ProjectError> {
-        if object.name.trim().is_empty() {
-            return Err(ProjectError::new(
-                0,
-                "metadata object name must not be empty",
-            ));
+    pub fn new(name: impl Into<String>, synonym: impl Into<String>) -> Self {
+        ConfigModel {
+            name: name.into(),
+            synonym: synonym.into(),
+            ..ConfigModel::default()
         }
-        let key = object.name.to_lowercase();
-        if self
-            .config
-            .objects
+    }
+
+    pub fn catalog(&self, name: &str) -> Option<&CatalogDef> {
+        self.catalogs.iter().find(|c| c.name == name)
+    }
+
+    pub fn document(&self, name: &str) -> Option<&DocumentDef> {
+        self.documents.iter().find(|d| d.name == name)
+    }
+
+    fn object_mut(&mut self, object: &ObjectRef) -> Result<&mut dyn ObjectDef, ModelError> {
+        match object {
+            ObjectRef::Catalog(name) => self
+                .catalogs
+                .iter_mut()
+                .find(|c| &c.name == name)
+                .map(|c| c as &mut dyn ObjectDef)
+                .ok_or_else(|| ModelError::not_found("catalog", name)),
+            ObjectRef::Document(name) => self
+                .documents
+                .iter_mut()
+                .find(|d| &d.name == name)
+                .map(|d| d as &mut dyn ObjectDef)
+                .ok_or_else(|| ModelError::not_found("document", name)),
+        }
+    }
+
+    // -- objects ------------------------------------------------------------
+
+    pub fn add_catalog(
+        &mut self,
+        name: impl Into<String>,
+        synonym: impl Into<String>,
+    ) -> Result<(), ModelError> {
+        let name = name.into();
+        check_name(&name)?;
+        ensure_unique(self.catalogs.iter().map(|c| c.name.as_str()), &name, "catalog")?;
+        self.catalogs.push(CatalogDef {
+            name,
+            synonym: synonym.into(),
+            attributes: Vec::new(),
+            tabular_sections: Vec::new(),
+        });
+        Ok(())
+    }
+
+    pub fn remove_catalog(&mut self, name: &str) -> Result<(), ModelError> {
+        let pos = self
+            .catalogs
             .iter()
-            .any(|o| o.name.to_lowercase() == key)
-        {
-            return Err(ProjectError::new(
-                0,
-                format!("duplicate metadata object name `{}`", object.name),
-            ));
-        }
-        self.config.objects.push(object);
+            .position(|c| c.name == name)
+            .ok_or_else(|| ModelError::not_found("catalog", name))?;
+        self.catalogs.remove(pos);
         Ok(())
     }
 
-    /// Removes an object by exact name and returns it.
-    pub fn remove_object(&mut self, name: &str) -> Option<MetadataObject> {
-        let index = self.config.objects.iter().position(|o| o.name == name)?;
-        Some(self.config.objects.remove(index))
-    }
-
-    /// Checks that all object / attribute / column / tabular section / form
-    /// names are non-empty and unique (case-insensitively).
-    pub fn validate(&self) -> Result<(), ProjectError> {
-        let mut object_names = HashSet::new();
-        for object in &self.config.objects {
-            if object.name.trim().is_empty() {
-                return Err(ProjectError::new(
-                    0,
-                    "metadata object name must not be empty",
-                ));
-            }
-            if !object_names.insert(object.name.to_lowercase()) {
-                return Err(ProjectError::new(
-                    0,
-                    format!("duplicate metadata object name `{}`", object.name),
-                ));
-            }
-
-            let mut attribute_names = HashSet::new();
-            for attribute in &object.attributes {
-                if attribute.name.trim().is_empty() {
-                    return Err(ProjectError::new(
-                        0,
-                        format!("object `{}`: attribute name must not be empty", object.name),
-                    ));
-                }
-                if !attribute_names.insert(attribute.name.to_lowercase()) {
-                    return Err(ProjectError::new(
-                        0,
-                        format!(
-                            "object `{}`: duplicate attribute name `{}`",
-                            object.name, attribute.name
-                        ),
-                    ));
-                }
-            }
-
-            let mut section_names = HashSet::new();
-            for section in &object.tabular_sections {
-                if section.name.trim().is_empty() {
-                    return Err(ProjectError::new(
-                        0,
-                        format!(
-                            "object `{}`: tabular section name must not be empty",
-                            object.name
-                        ),
-                    ));
-                }
-                if !section_names.insert(section.name.to_lowercase()) {
-                    return Err(ProjectError::new(
-                        0,
-                        format!(
-                            "object `{}`: duplicate tabular section name `{}`",
-                            object.name, section.name
-                        ),
-                    ));
-                }
-
-                let mut column_names = HashSet::new();
-                for column in &section.attributes {
-                    if column.name.trim().is_empty() {
-                        return Err(ProjectError::new(
-                            0,
-                            format!(
-                                "object `{}`, tabular section `{}`: column name must not be empty",
-                                object.name, section.name
-                            ),
-                        ));
-                    }
-                    if !column_names.insert(column.name.to_lowercase()) {
-                        return Err(ProjectError::new(
-                            0,
-                            format!(
-                                "object `{}`, tabular section `{}`: duplicate column name `{}`",
-                                object.name, section.name, column.name
-                            ),
-                        ));
-                    }
-                }
-            }
-
-            let mut form_names = HashSet::new();
-            for form in &object.forms {
-                if form.name.trim().is_empty() {
-                    return Err(ProjectError::new(
-                        0,
-                        format!("object `{}`: form name must not be empty", object.name),
-                    ));
-                }
-                if !form_names.insert(form.name.to_lowercase()) {
-                    return Err(ProjectError::new(
-                        0,
-                        format!(
-                            "object `{}`: duplicate form name `{}`",
-                            object.name, form.name
-                        ),
-                    ));
-                }
-            }
+    /// Rename a catalog and update every `Ref` attribute pointing to it.
+    ///
+    /// Ref targets are updated rather than rejected: a configuration with a
+    /// dangling reference is not useful, and the new name is checked to be
+    /// unique within the catalog collection.
+    pub fn rename_catalog(&mut self, old: &str, new: &str) -> Result<(), ModelError> {
+        check_name(new)?;
+        let pos = self
+            .catalogs
+            .iter()
+            .position(|c| c.name == old)
+            .ok_or_else(|| ModelError::not_found("catalog", old))?;
+        if old != new {
+            ensure_unique(self.catalogs.iter().map(|c| c.name.as_str()), new, "catalog")?;
         }
+        self.catalogs[pos].name = new.to_string();
+        self.rename_refs(old, new);
         Ok(())
     }
 
-    /// Serializes the model into the line-oriented project format.
-    pub fn to_project_text(&self) -> String {
+    pub fn add_document(
+        &mut self,
+        name: impl Into<String>,
+        synonym: impl Into<String>,
+    ) -> Result<(), ModelError> {
+        let name = name.into();
+        check_name(&name)?;
+        ensure_unique(
+            self.documents.iter().map(|d| d.name.as_str()),
+            &name,
+            "document",
+        )?;
+        self.documents.push(DocumentDef {
+            name,
+            synonym: synonym.into(),
+            attributes: Vec::new(),
+            tabular_sections: Vec::new(),
+            posting: false,
+        });
+        Ok(())
+    }
+
+    pub fn remove_document(&mut self, name: &str) -> Result<(), ModelError> {
+        let pos = self
+            .documents
+            .iter()
+            .position(|d| d.name == name)
+            .ok_or_else(|| ModelError::not_found("document", name))?;
+        self.documents.remove(pos);
+        Ok(())
+    }
+
+    /// Rename a document and update every `Ref` attribute pointing to it.
+    pub fn rename_document(&mut self, old: &str, new: &str) -> Result<(), ModelError> {
+        check_name(new)?;
+        let pos = self
+            .documents
+            .iter()
+            .position(|d| d.name == old)
+            .ok_or_else(|| ModelError::not_found("document", old))?;
+        if old != new {
+            ensure_unique(
+                self.documents.iter().map(|d| d.name.as_str()),
+                new,
+                "document",
+            )?;
+        }
+        self.documents[pos].name = new.to_string();
+        self.rename_refs(old, new);
+        Ok(())
+    }
+
+    pub fn set_document_posting(&mut self, name: &str, posting: bool) -> Result<(), ModelError> {
+        let doc = self
+            .documents
+            .iter_mut()
+            .find(|d| d.name == name)
+            .ok_or_else(|| ModelError::not_found("document", name))?;
+        doc.posting = posting;
+        Ok(())
+    }
+
+    /// Rewrite `Ref { to: old }` to `new` in all attributes of all objects and
+    /// tabular sections.
+    fn rename_refs(&mut self, old: &str, new: &str) {
+        fn rewrite(attrs: &mut [AttrDef], old: &str, new: &str) {
+            for attr in attrs {
+                if let TypeDef::Ref { to } = &mut attr.ty {
+                    if to == old {
+                        *to = new.to_string();
+                    }
+                }
+            }
+        }
+        for catalog in &mut self.catalogs {
+            rewrite(&mut catalog.attributes, old, new);
+            for section in &mut catalog.tabular_sections {
+                rewrite(&mut section.attributes, old, new);
+            }
+        }
+        for document in &mut self.documents {
+            rewrite(&mut document.attributes, old, new);
+            for section in &mut document.tabular_sections {
+                rewrite(&mut section.attributes, old, new);
+            }
+        }
+    }
+
+    // -- attributes ---------------------------------------------------------
+
+    pub fn add_attribute(
+        &mut self,
+        object: &ObjectRef,
+        attribute: AttrDef,
+    ) -> Result<(), ModelError> {
+        check_name(&attribute.name)?;
+        let attrs = self.object_mut(object)?.attributes_mut();
+        ensure_unique(
+            attrs.iter().map(|a| a.name.as_str()),
+            &attribute.name,
+            "attribute",
+        )?;
+        attrs.push(attribute);
+        Ok(())
+    }
+
+    pub fn remove_attribute(&mut self, object: &ObjectRef, name: &str) -> Result<(), ModelError> {
+        let attrs = self.object_mut(object)?.attributes_mut();
+        let pos = attrs
+            .iter()
+            .position(|a| a.name == name)
+            .ok_or_else(|| ModelError::not_found("attribute", name))?;
+        attrs.remove(pos);
+        Ok(())
+    }
+
+    pub fn rename_attribute(
+        &mut self,
+        object: &ObjectRef,
+        old: &str,
+        new: &str,
+    ) -> Result<(), ModelError> {
+        check_name(new)?;
+        let attrs = self.object_mut(object)?.attributes_mut();
+        if old != new {
+            ensure_unique(attrs.iter().map(|a| a.name.as_str()), new, "attribute")?;
+        }
+        find_attr_mut(attrs, old)?.name = new.to_string();
+        Ok(())
+    }
+
+    pub fn set_attribute_type(
+        &mut self,
+        object: &ObjectRef,
+        attribute: &str,
+        ty: TypeDef,
+    ) -> Result<(), ModelError> {
+        find_attr_mut(self.object_mut(object)?.attributes_mut(), attribute)?.ty = ty;
+        Ok(())
+    }
+
+    pub fn set_attribute_required(
+        &mut self,
+        object: &ObjectRef,
+        attribute: &str,
+        required: bool,
+    ) -> Result<(), ModelError> {
+        find_attr_mut(self.object_mut(object)?.attributes_mut(), attribute)?.required = required;
+        Ok(())
+    }
+
+    // -- tabular sections ---------------------------------------------------
+
+    pub fn add_tabular_section(
+        &mut self,
+        object: &ObjectRef,
+        section: TabularDef,
+    ) -> Result<(), ModelError> {
+        check_name(&section.name)?;
+        let sections = self.object_mut(object)?.tabular_sections_mut();
+        ensure_unique(
+            sections.iter().map(|s| s.name.as_str()),
+            &section.name,
+            "tabular section",
+        )?;
+        sections.push(section);
+        Ok(())
+    }
+
+    pub fn remove_tabular_section(
+        &mut self,
+        object: &ObjectRef,
+        name: &str,
+    ) -> Result<(), ModelError> {
+        let sections = self.object_mut(object)?.tabular_sections_mut();
+        let pos = sections
+            .iter()
+            .position(|s| s.name == name)
+            .ok_or_else(|| ModelError::not_found("tabular section", name))?;
+        sections.remove(pos);
+        Ok(())
+    }
+
+    pub fn rename_tabular_section(
+        &mut self,
+        object: &ObjectRef,
+        old: &str,
+        new: &str,
+    ) -> Result<(), ModelError> {
+        check_name(new)?;
+        let sections = self.object_mut(object)?.tabular_sections_mut();
+        if old != new {
+            ensure_unique(
+                sections.iter().map(|s| s.name.as_str()),
+                new,
+                "tabular section",
+            )?;
+        }
+        find_tabular_mut(sections, old)?.name = new.to_string();
+        Ok(())
+    }
+
+    pub fn add_tabular_attribute(
+        &mut self,
+        object: &ObjectRef,
+        section: &str,
+        attribute: AttrDef,
+    ) -> Result<(), ModelError> {
+        check_name(&attribute.name)?;
+        let sections = self.object_mut(object)?.tabular_sections_mut();
+        let tabular = find_tabular_mut(sections, section)?;
+        ensure_unique(
+            tabular.attributes.iter().map(|a| a.name.as_str()),
+            &attribute.name,
+            "attribute",
+        )?;
+        tabular.attributes.push(attribute);
+        Ok(())
+    }
+
+    pub fn remove_tabular_attribute(
+        &mut self,
+        object: &ObjectRef,
+        section: &str,
+        attribute: &str,
+    ) -> Result<(), ModelError> {
+        let sections = self.object_mut(object)?.tabular_sections_mut();
+        let tabular = find_tabular_mut(sections, section)?;
+        let pos = tabular
+            .attributes
+            .iter()
+            .position(|a| a.name == attribute)
+            .ok_or_else(|| ModelError::not_found("attribute", attribute))?;
+        tabular.attributes.remove(pos);
+        Ok(())
+    }
+
+    pub fn rename_tabular_attribute(
+        &mut self,
+        object: &ObjectRef,
+        section: &str,
+        old: &str,
+        new: &str,
+    ) -> Result<(), ModelError> {
+        check_name(new)?;
+        let sections = self.object_mut(object)?.tabular_sections_mut();
+        let tabular = find_tabular_mut(sections, section)?;
+        if old != new {
+            ensure_unique(
+                tabular.attributes.iter().map(|a| a.name.as_str()),
+                new,
+                "attribute",
+            )?;
+        }
+        find_attr_mut(&mut tabular.attributes, old)?.name = new.to_string();
+        Ok(())
+    }
+
+    pub fn set_tabular_attribute_type(
+        &mut self,
+        object: &ObjectRef,
+        section: &str,
+        attribute: &str,
+        ty: TypeDef,
+    ) -> Result<(), ModelError> {
+        let sections = self.object_mut(object)?.tabular_sections_mut();
+        find_attr_mut(&mut find_tabular_mut(sections, section)?.attributes, attribute)?.ty = ty;
+        Ok(())
+    }
+
+    pub fn set_tabular_attribute_required(
+        &mut self,
+        object: &ObjectRef,
+        section: &str,
+        attribute: &str,
+        required: bool,
+    ) -> Result<(), ModelError> {
+        let sections = self.object_mut(object)?.tabular_sections_mut();
+        find_attr_mut(
+            &mut find_tabular_mut(sections, section)?.attributes,
+            attribute,
+        )?
+        .required = required;
+        Ok(())
+    }
+
+    // -- conversion ---------------------------------------------------------
+
+    /// Import the real or demo configuration into the editable model.
+    ///
+    /// Only catalogs and documents are imported; other object kinds are
+    /// dropped. Within an object the following `meta` fields are dropped:
+    /// attribute `role`, `forms`, `module`, `number_length`, `number_auto`,
+    /// `periodic`, and string lengths / number lengths (see [`TypeDef`]).
+    /// The configuration `version` and `subsystems` are not modeled either.
+    pub fn from_configuration(config: &meta::Configuration) -> ConfigModel {
+        let mut model = ConfigModel::new(config.name.clone(), config.synonym.clone());
+        for object in &config.objects {
+            let attributes = object.attributes.iter().map(attr_from_meta).collect();
+            let tabular_sections = object
+                .tabular_sections
+                .iter()
+                .map(tabular_from_meta)
+                .collect();
+            match object.kind {
+                ObjectKind::Catalog => model.catalogs.push(CatalogDef {
+                    name: object.name.clone(),
+                    synonym: object.synonym.clone(),
+                    attributes,
+                    tabular_sections,
+                }),
+                ObjectKind::Document => model.documents.push(DocumentDef {
+                    name: object.name.clone(),
+                    synonym: object.synonym.clone(),
+                    attributes,
+                    tabular_sections,
+                    posting: object.posting,
+                }),
+                _ => {}
+            }
+        }
+        model
+    }
+
+    /// Export the editable model to `meta::Configuration` (best effort).
+    ///
+    /// Catalogs are emitted before documents, so the original interleaved
+    /// object order of an imported configuration is not restored. `version`
+    /// and `subsystems` are empty, forms/modules are empty, and object flags
+    /// other than document `posting` are reset to their defaults.
+    pub fn to_configuration(&self) -> meta::Configuration {
+        let mut objects = Vec::with_capacity(self.catalogs.len() + self.documents.len());
+        for catalog in &self.catalogs {
+            objects.push(meta::MetadataObject {
+                name: catalog.name.clone(),
+                synonym: catalog.synonym.clone(),
+                kind: ObjectKind::Catalog,
+                attributes: catalog.attributes.iter().map(attr_to_meta).collect(),
+                tabular_sections: catalog
+                    .tabular_sections
+                    .iter()
+                    .map(tabular_to_meta)
+                    .collect(),
+                forms: Vec::new(),
+                module: String::new(),
+                posting: false,
+                number_length: 0,
+                number_auto: false,
+                periodic: false,
+            });
+        }
+        for document in &self.documents {
+            objects.push(meta::MetadataObject {
+                name: document.name.clone(),
+                synonym: document.synonym.clone(),
+                kind: ObjectKind::Document,
+                attributes: document.attributes.iter().map(attr_to_meta).collect(),
+                tabular_sections: document
+                    .tabular_sections
+                    .iter()
+                    .map(tabular_to_meta)
+                    .collect(),
+                forms: Vec::new(),
+                module: String::new(),
+                posting: document.posting,
+                number_length: 0,
+                number_auto: false,
+                periodic: false,
+            });
+        }
+        meta::Configuration {
+            name: self.name.clone(),
+            synonym: self.synonym.clone(),
+            version: String::new(),
+            objects,
+            subsystems: Vec::new(),
+        }
+    }
+
+    // -- persistence --------------------------------------------------------
+
+    /// Serialize to the line-based text format (see the module docs).
+    pub fn save_to_str(&self) -> String {
         let mut out = String::new();
-        out.push_str(PROJECT_FORMAT_HEADER);
+        out.push_str(FORMAT_HEADER);
         out.push('\n');
-        out.push_str(&format!("config.name={}\n", escape(&self.config.name)));
-        out.push_str(&format!(
-            "config.synonym={}\n",
-            escape(&self.config.synonym)
-        ));
-        out.push_str(&format!(
-            "config.version={}\n",
-            escape(&self.config.version)
-        ));
-        for subsystem in &self.config.subsystems {
-            out.push_str(&format!("subsystem={}\n", escape(subsystem)));
+        out.push_str(&format!("name {}\n", escape(&self.name)));
+        out.push_str(&format!("synonym {}\n", escape(&self.synonym)));
+        for catalog in &self.catalogs {
+            out.push_str(&format!("catalog {}\n", escape(&catalog.name)));
+            out.push_str(&format!("  synonym {}\n", escape(&catalog.synonym)));
+            for attribute in &catalog.attributes {
+                write_attr(&mut out, "  ", attribute);
+            }
+            for section in &catalog.tabular_sections {
+                write_tabular(&mut out, "  ", section);
+            }
         }
-        for object in &self.config.objects {
-            out.push_str(&format!(
-                "object {} {}\n",
-                object_kind_str(&object.kind),
-                escape(&object.name)
-            ));
-            out.push_str(&format!("synonym={}\n", escape(&object.synonym)));
-            out.push_str(&format!("posting={}\n", object.posting));
-            out.push_str(&format!("number_length={}\n", object.number_length));
-            out.push_str(&format!("number_auto={}\n", object.number_auto));
-            out.push_str(&format!("periodic={}\n", object.periodic));
-            out.push_str(&format!("module={}\n", escape(&object.module)));
-            for attribute in &object.attributes {
-                out.push_str(&format_attribute("attribute", attribute));
+        for document in &self.documents {
+            out.push_str(&format!("document {}\n", escape(&document.name)));
+            out.push_str(&format!("  synonym {}\n", escape(&document.synonym)));
+            out.push_str(&format!("  posting {}\n", document.posting));
+            for attribute in &document.attributes {
+                write_attr(&mut out, "  ", attribute);
             }
-            for form in &object.forms {
-                out.push_str(&format!(
-                    "form {} {}\n",
-                    form_kind_str(form.kind),
-                    escape(&form.name)
-                ));
+            for section in &document.tabular_sections {
+                write_tabular(&mut out, "  ", section);
             }
-            for section in &object.tabular_sections {
-                out.push_str(&format!("tabular {}\n", escape(&section.name)));
-                out.push_str(&format!("synonym={}\n", escape(&section.synonym)));
-                for column in &section.attributes {
-                    out.push_str(&format_attribute("column", column));
-                }
-                out.push_str("end\n");
-            }
-            out.push_str("end\n");
         }
         out
     }
 
-    /// Parses a project text and validates the resulting model.
-    pub fn from_project_text(text: &str) -> Result<Self, ProjectError> {
-        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-        let mut config = Configuration {
-            name: String::new(),
-            synonym: String::new(),
-            version: String::new(),
-            objects: Vec::new(),
-            subsystems: Vec::new(),
-        };
-        let mut seen_header = false;
-        let mut state = State::Top;
-        let mut current_object: Option<(MetadataObject, usize)> = None;
-        let mut current_tabular: Option<(TabularSection, usize)> = None;
-
-        for (index, raw_line) in text.lines().enumerate() {
-            let line_no = index + 1;
-            let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            if !seen_header {
-                if line != PROJECT_FORMAT_HEADER {
-                    return Err(ProjectError::at(
-                        line_no,
-                        format!("expected project format header `{}`", PROJECT_FORMAT_HEADER),
-                    ));
-                }
-                seen_header = true;
-                continue;
-            }
-
-            match state {
-                State::Top => {
-                    if let Some(value) = line.strip_prefix("config.name=") {
-                        config.name = unescape(value, line_no)?;
-                    } else if let Some(value) = line.strip_prefix("config.synonym=") {
-                        config.synonym = unescape(value, line_no)?;
-                    } else if let Some(value) = line.strip_prefix("config.version=") {
-                        config.version = unescape(value, line_no)?;
-                    } else if let Some(value) = line.strip_prefix("subsystem=") {
-                        config.subsystems.push(unescape(value, line_no)?);
-                    } else {
-                        let tokens: Vec<&str> = line.split_whitespace().collect();
-                        match tokens[0] {
-                            "object" => {
-                                if tokens.len() != 3 {
-                                    return Err(ProjectError::at(
-                                        line_no,
-                                        "object: expected `<kind> <name>`",
-                                    ));
-                                }
-                                let kind = parse_object_kind(tokens[1], line_no)?;
-                                let name = unescape(tokens[2], line_no)?;
-                                current_object = Some((
-                                    MetadataObject {
-                                        name,
-                                        synonym: String::new(),
-                                        kind,
-                                        attributes: Vec::new(),
-                                        tabular_sections: Vec::new(),
-                                        forms: Vec::new(),
-                                        module: String::new(),
-                                        posting: false,
-                                        number_length: 0,
-                                        number_auto: false,
-                                        periodic: false,
-                                    },
-                                    line_no,
-                                ));
-                                state = State::Object;
-                            }
-                            "end" => {
-                                return Err(ProjectError::at(
-                                    line_no,
-                                    "unexpected `end` outside of a block",
-                                ));
-                            }
-                            other => {
-                                return Err(ProjectError::at(
-                                    line_no,
-                                    format!("unknown directive `{}`", other),
-                                ));
-                            }
-                        }
-                    }
-                }
-                State::Object => {
-                    if line == "end" || line.starts_with("end ") || line.starts_with("end\t") {
-                        if line != "end" {
-                            return Err(ProjectError::at(
-                                line_no,
-                                "unexpected tokens after `end`",
-                            ));
-                        }
-                        let (object, _) = current_object.take().expect("object state");
-                        config.objects.push(object);
-                        state = State::Top;
-                        continue;
-                    }
-                    let object = &mut current_object.as_mut().expect("object state").0;
-                    if let Some(value) = line.strip_prefix("synonym=") {
-                        object.synonym = unescape(value, line_no)?;
-                    } else if let Some(value) = line.strip_prefix("posting=") {
-                        object.posting = parse_bool(value, line_no, "posting")?;
-                    } else if let Some(value) = line.strip_prefix("number_length=") {
-                        object.number_length = parse_u32(value, line_no, "number_length")?;
-                    } else if let Some(value) = line.strip_prefix("number_auto=") {
-                        object.number_auto = parse_bool(value, line_no, "number_auto")?;
-                    } else if let Some(value) = line.strip_prefix("periodic=") {
-                        object.periodic = parse_bool(value, line_no, "periodic")?;
-                    } else if let Some(value) = line.strip_prefix("module=") {
-                        object.module = unescape(value, line_no)?;
-                    } else {
-                        let tokens: Vec<&str> = line.split_whitespace().collect();
-                        match tokens[0] {
-                            "attribute" => {
-                                object
-                                    .attributes
-                                    .push(parse_field(&tokens, line_no, "attribute")?);
-                            }
-                            "form" => {
-                                if tokens.len() != 3 {
-                                    return Err(ProjectError::at(
-                                        line_no,
-                                        "form: expected `<kind> <name>`",
-                                    ));
-                                }
-                                let kind = parse_form_kind(tokens[1], line_no)?;
-                                let name = unescape(tokens[2], line_no)?;
-                                object.forms.push(FormMeta { name, kind });
-                            }
-                            "tabular" => {
-                                if tokens.len() != 2 {
-                                    return Err(ProjectError::at(
-                                        line_no,
-                                        "tabular: expected `<name>`",
-                                    ));
-                                }
-                                let name = unescape(tokens[1], line_no)?;
-                                current_tabular = Some((
-                                    TabularSection {
-                                        name,
-                                        synonym: String::new(),
-                                        attributes: Vec::new(),
-                                    },
-                                    line_no,
-                                ));
-                                state = State::Tabular;
-                            }
-                            other => {
-                                return Err(ProjectError::at(
-                                    line_no,
-                                    format!("unknown directive `{}` in object", other),
-                                ));
-                            }
-                        }
-                    }
-                }
-                State::Tabular => {
-                    if line == "end" || line.starts_with("end ") || line.starts_with("end\t") {
-                        if line != "end" {
-                            return Err(ProjectError::at(
-                                line_no,
-                                "unexpected tokens after `end`",
-                            ));
-                        }
-                        let (tabular, _) = current_tabular.take().expect("tabular state");
-                        current_object
-                            .as_mut()
-                            .expect("object state")
-                            .0
-                            .tabular_sections
-                            .push(tabular);
-                        state = State::Object;
-                        continue;
-                    }
-                    let tabular = &mut current_tabular.as_mut().expect("tabular state").0;
-                    if let Some(value) = line.strip_prefix("synonym=") {
-                        tabular.synonym = unescape(value, line_no)?;
-                    } else {
-                        let tokens: Vec<&str> = line.split_whitespace().collect();
-                        match tokens[0] {
-                            "column" => {
-                                tabular
-                                    .attributes
-                                    .push(parse_field(&tokens, line_no, "column")?);
-                            }
-                            other => {
-                                return Err(ProjectError::at(
-                                    line_no,
-                                    format!("unknown directive `{}` in tabular section", other),
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
+    /// Parse the line-based text format. Errors carry the 1-based line number.
+    pub fn load_from_str(text: &str) -> Result<ConfigModel, String> {
+        let mut parser = Parser::new();
+        for (index, raw) in text.lines().enumerate() {
+            parser.line(index + 1, raw)?;
         }
-
-        if !seen_header {
-            return Err(ProjectError::at(
-                1,
-                format!("missing project format header `{}`", PROJECT_FORMAT_HEADER),
-            ));
-        }
-        match state {
-            State::Top => {}
-            State::Object => {
-                let (_, open_line) = current_object.expect("object state");
-                return Err(ProjectError::at(
-                    open_line,
-                    "unterminated object block (missing `end`)",
-                ));
-            }
-            State::Tabular => {
-                let (_, open_line) = current_tabular.expect("tabular state");
-                return Err(ProjectError::at(
-                    open_line,
-                    "unterminated tabular section block (missing `end`)",
-                ));
-            }
-        }
-
-        let model = ConfigModel::new(config);
-        model.validate()?;
-        Ok(model)
+        parser.finish()
     }
 
-    /// Validates and saves the model to `path`.
-    pub fn save_to_path(&self, path: impl AsRef<Path>) -> Result<(), ProjectError> {
-        self.validate()?;
+    pub fn save_to_file(&self, path: impl AsRef<Path>) -> std::io::Result<()> {
+        std::fs::write(path, self.save_to_str())
+    }
+
+    pub fn load_from_file(path: impl AsRef<Path>) -> Result<ConfigModel, String> {
         let path = path.as_ref();
-        std::fs::write(path, self.to_project_text())
-            .map_err(|e| ProjectError::new(0, format!("failed to write `{}`: {}", path.display(), e)))
-    }
-
-    /// Loads and validates a model from `path`.
-    pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self, ProjectError> {
-        let path = path.as_ref();
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| ProjectError::new(0, format!("failed to read `{}`: {}", path.display(), e)))?;
-        Self::from_project_text(&text)
+        let text =
+            std::fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))?;
+        ConfigModel::load_from_str(&text)
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum State {
-    Top,
-    Object,
-    Tabular,
-}
+// ---------------------------------------------------------------------------
+// meta conversion helpers
+// ---------------------------------------------------------------------------
 
-fn format_attribute(keyword: &str, attribute: &Attribute) -> String {
-    format!(
-        "{} {} {} {} required={} role={}\n",
-        keyword,
-        escape(&attribute.name),
-        escape(&attribute.synonym),
-        type_to_text(&attribute.ty),
-        attribute.required,
-        role_str(attribute.role)
-    )
-}
-
-fn type_to_text(ty: &TypeDef) -> String {
+fn type_from_meta(ty: &meta::TypeDef) -> TypeDef {
     match ty {
-        TypeDef::String { length } => format!("String({})", length),
-        TypeDef::Number { length, precision } => format!("Number({},{})", length, precision),
-        TypeDef::Date => "Date".to_string(),
-        TypeDef::Boolean => "Boolean".to_string(),
-        TypeDef::Ref { object } => format!("Ref({})", escape(object)),
-        TypeDef::Any => "Any".to_string(),
+        meta::TypeDef::String { .. } => TypeDef::String,
+        meta::TypeDef::Number { length, precision } => TypeDef::Number {
+            precision: *length,
+            scale: *precision,
+        },
+        meta::TypeDef::Date => TypeDef::Date,
+        meta::TypeDef::Boolean => TypeDef::Bool,
+        meta::TypeDef::Ref { object } => TypeDef::Ref { to: object.clone() },
+        meta::TypeDef::Any => TypeDef::Any,
     }
 }
 
-fn escape(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
+fn type_to_meta(ty: &TypeDef) -> meta::TypeDef {
+    match ty {
+        TypeDef::String => meta::TypeDef::String { length: 0 },
+        TypeDef::Number { precision, scale } => meta::TypeDef::Number {
+            length: *precision,
+            precision: *scale,
+        },
+        TypeDef::Date => meta::TypeDef::Date,
+        TypeDef::Bool => meta::TypeDef::Boolean,
+        TypeDef::Ref { to } => meta::TypeDef::Ref { object: to.clone() },
+        TypeDef::Any => meta::TypeDef::Any,
+    }
+}
+
+fn attr_from_meta(attr: &meta::Attribute) -> AttrDef {
+    AttrDef {
+        name: attr.name.clone(),
+        synonym: attr.synonym.clone(),
+        ty: type_from_meta(&attr.ty),
+        required: attr.required,
+    }
+}
+
+fn attr_to_meta(attr: &AttrDef) -> meta::Attribute {
+    meta::Attribute {
+        name: attr.name.clone(),
+        synonym: attr.synonym.clone(),
+        ty: type_to_meta(&attr.ty),
+        required: attr.required,
+        role: meta::AttributeRole::Attribute,
+    }
+}
+
+fn tabular_from_meta(section: &meta::TabularSection) -> TabularDef {
+    TabularDef {
+        name: section.name.clone(),
+        synonym: section.synonym.clone(),
+        attributes: section.attributes.iter().map(attr_from_meta).collect(),
+    }
+}
+
+fn tabular_to_meta(section: &TabularDef) -> meta::TabularSection {
+    meta::TabularSection {
+        name: section.name.clone(),
+        synonym: section.synonym.clone(),
+        attributes: section.attributes.iter().map(attr_to_meta).collect(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Text format
+// ---------------------------------------------------------------------------
+
+/// Header of the designer text format.
+pub const FORMAT_HEADER: &str = "clone1c-config 1";
+
+fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
         match ch {
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            ' ' => out.push_str("\\s"),
-            '|' => out.push_str("\\|"),
-            other => out.push(other),
+            _ => out.push(ch),
         }
     }
     out
 }
 
-fn unescape(value: &str, line_no: usize) -> Result<String, ProjectError> {
-    let mut out = String::with_capacity(value.len());
-    let mut chars = value.chars();
+fn line_error(line: usize, message: impl fmt::Display) -> String {
+    format!("line {}: {}", line, message)
+}
+
+fn unescape(text: &str, line: usize) -> Result<String, String> {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
     while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            match chars.next() {
-                Some('\\') => out.push('\\'),
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('t') => out.push('\t'),
-                Some('s') => out.push(' '),
-                Some('|') => out.push('|'),
-                Some(other) => {
-                    return Err(ProjectError::at(
-                        line_no,
-                        format!("unknown escape sequence `\\{}`", other),
-                    ));
-                }
-                None => {
-                    return Err(ProjectError::at(
-                        line_no,
-                        "dangling escape at end of value",
-                    ));
-                }
-            }
-        } else {
+        if ch != '\\' {
             out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('\\') => out.push('\\'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some(other) => {
+                return Err(line_error(line, format!("invalid escape '\\{}'", other)));
+            }
+            None => return Err(line_error(line, "trailing backslash")),
         }
     }
     Ok(out)
 }
 
-fn parse_bool(value: &str, line_no: usize, field: &str) -> Result<bool, ProjectError> {
-    match value.trim() {
+fn write_attr(out: &mut String, indent: &str, attr: &AttrDef) {
+    out.push_str(&format!("{indent}attribute {}\n", escape(&attr.name)));
+    out.push_str(&format!("{indent}  synonym {}\n", escape(&attr.synonym)));
+    out.push_str(&format!("{indent}  type {}\n", type_to_text(&attr.ty)));
+    out.push_str(&format!("{indent}  required {}\n", attr.required));
+}
+
+fn write_tabular(out: &mut String, indent: &str, section: &TabularDef) {
+    out.push_str(&format!("{indent}tabular {}\n", escape(&section.name)));
+    out.push_str(&format!("{indent}  synonym {}\n", escape(&section.synonym)));
+    for attribute in &section.attributes {
+        write_attr(out, &format!("{indent}  "), attribute);
+    }
+}
+
+fn type_to_text(ty: &TypeDef) -> String {
+    match ty {
+        TypeDef::String => "string".to_string(),
+        TypeDef::Number { precision, scale } => format!("number {precision} {scale}"),
+        TypeDef::Date => "date".to_string(),
+        TypeDef::Bool => "bool".to_string(),
+        TypeDef::Ref { to } => format!("ref {}", escape(to)),
+        TypeDef::Any => "any".to_string(),
+    }
+}
+
+fn type_from_text(text: &str, line: usize) -> Result<TypeDef, String> {
+    match text {
+        "string" => Ok(TypeDef::String),
+        "date" => Ok(TypeDef::Date),
+        "bool" => Ok(TypeDef::Bool),
+        "any" => Ok(TypeDef::Any),
+        _ => {
+            if let Some(rest) = text.strip_prefix("number ") {
+                let mut parts = rest.split_whitespace();
+                let precision = parts
+                    .next()
+                    .ok_or_else(|| line_error(line, "number needs precision and scale"))?
+                    .parse::<u32>()
+                    .map_err(|_| line_error(line, "invalid number precision"))?;
+                let scale = parts
+                    .next()
+                    .ok_or_else(|| line_error(line, "number needs precision and scale"))?
+                    .parse::<u32>()
+                    .map_err(|_| line_error(line, "invalid number scale"))?;
+                if parts.next().is_some() {
+                    return Err(line_error(
+                        line,
+                        "number takes exactly precision and scale",
+                    ));
+                }
+                Ok(TypeDef::Number { precision, scale })
+            } else if let Some(rest) = text.strip_prefix("ref ") {
+                let target = unescape(rest, line)?;
+                if target.is_empty() {
+                    return Err(line_error(line, "ref needs an object name"));
+                }
+                Ok(TypeDef::Ref { to: target })
+            } else {
+                Err(line_error(line, format!("unknown type '{}'", text)))
+            }
+        }
+    }
+}
+
+fn parse_bool(text: &str, line: usize) -> Result<bool, String> {
+    match text {
         "true" => Ok(true),
         "false" => Ok(false),
-        other => Err(ProjectError::at(
-            line_no,
-            format!("invalid boolean for {}: `{}`", field, other),
+        _ => Err(line_error(
+            line,
+            format!("expected true or false, got '{}'", text),
         )),
     }
 }
 
-fn parse_u32(value: &str, line_no: usize, field: &str) -> Result<u32, ProjectError> {
-    let value = value.trim();
-    value.parse::<u32>().map_err(|_| {
-        ProjectError::at(
-            line_no,
-            format!("invalid integer for {}: `{}`", field, value),
-        )
-    })
+fn parse_name(text: &str, line: usize, kind: &str) -> Result<String, String> {
+    let name = unescape(text, line)?;
+    if name.trim().is_empty() {
+        return Err(line_error(line, format!("{} name must not be empty", kind)));
+    }
+    Ok(name)
 }
 
-fn parse_type(token: &str, line_no: usize) -> Result<TypeDef, ProjectError> {
-    match token {
-        "Date" => return Ok(TypeDef::Date),
-        "Boolean" => return Ok(TypeDef::Boolean),
-        "Any" => return Ok(TypeDef::Any),
-        _ => {}
+fn parse_unique<'a>(
+    names: impl Iterator<Item = &'a str>,
+    name: &str,
+    kind: &str,
+    line: usize,
+) -> Result<(), String> {
+    if names.into_iter().any(|existing| existing == name) {
+        Err(line_error(
+            line,
+            format!("duplicate {} name '{}'", kind, name),
+        ))
+    } else {
+        Ok(())
     }
-    if let Some(inner) = token
-        .strip_prefix("String(")
-        .and_then(|rest| rest.strip_suffix(')'))
-    {
-        let length = parse_u32(inner, line_no, "String length")?;
-        return Ok(TypeDef::String { length });
+}
+
+#[derive(Clone, Copy)]
+enum Ctx {
+    Root,
+    Object {
+        catalog: bool,
+        object: usize,
+    },
+    ObjectAttr {
+        catalog: bool,
+        object: usize,
+        attr: usize,
+    },
+    Tabular {
+        catalog: bool,
+        object: usize,
+        section: usize,
+    },
+    TabularAttr {
+        catalog: bool,
+        object: usize,
+        section: usize,
+        attr: usize,
+    },
+}
+
+impl Ctx {
+    /// The object the current line belongs to, if any.
+    fn current_object(&self) -> Option<(bool, usize)> {
+        match *self {
+            Ctx::Object { catalog, object }
+            | Ctx::ObjectAttr { catalog, object, .. }
+            | Ctx::Tabular { catalog, object, .. }
+            | Ctx::TabularAttr { catalog, object, .. } => Some((catalog, object)),
+            Ctx::Root => None,
+        }
     }
-    if let Some(inner) = token
-        .strip_prefix("Number(")
-        .and_then(|rest| rest.strip_suffix(')'))
-    {
-        let mut parts = inner.split(',');
-        let length_part = parts.next().unwrap_or("");
-        let precision_part = parts.next();
-        let extra = parts.next();
-        if precision_part.is_none() || extra.is_some() {
-            return Err(ProjectError::at(
-                line_no,
-                format!(
-                    "invalid Number type `{}`: expected `Number(length,precision)`",
-                    token
-                ),
+
+    /// The tabular section the current line belongs to, if any.
+    fn current_section(&self) -> Option<(bool, usize, usize)> {
+        match *self {
+            Ctx::Tabular {
+                catalog,
+                object,
+                section,
+            }
+            | Ctx::TabularAttr {
+                catalog,
+                object,
+                section,
+                ..
+            } => Some((catalog, object, section)),
+            _ => None,
+        }
+    }
+}
+
+struct Parser {
+    model: ConfigModel,
+    ctx: Ctx,
+    header_seen: bool,
+}
+
+impl Parser {
+    fn new() -> Self {
+        Parser {
+            model: ConfigModel::default(),
+            ctx: Ctx::Root,
+            header_seen: false,
+        }
+    }
+
+    fn finish(self) -> Result<ConfigModel, String> {
+        if !self.header_seen {
+            return Err(line_error(1, format!("expected header '{}'", FORMAT_HEADER)));
+        }
+        Ok(self.model)
+    }
+
+    fn line(&mut self, line: usize, raw: &str) -> Result<(), String> {
+        let trimmed = raw.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return Ok(());
+        }
+        if !self.header_seen {
+            if trimmed.trim_end() != FORMAT_HEADER {
+                return Err(line_error(
+                    line,
+                    format!("expected header '{}'", FORMAT_HEADER),
+                ));
+            }
+            self.header_seen = true;
+            return Ok(());
+        }
+
+        let (keyword, value) = match trimmed.find(' ') {
+            Some(pos) => (&trimmed[..pos], &trimmed[pos + 1..]),
+            None => (trimmed, ""),
+        };
+
+        match keyword {
+            "name" => {
+                if !self.model.catalogs.is_empty() || !self.model.documents.is_empty() {
+                    return Err(line_error(line, "'name' must appear before objects"));
+                }
+                self.model.name = unescape(value, line)?;
+            }
+            "synonym" => self.set_synonym(value, line)?,
+            "catalog" => self.push_object(value, line, true)?,
+            "document" => self.push_object(value, line, false)?,
+            "posting" => self.set_posting(value, line)?,
+            "attribute" => self.push_attribute(value, line)?,
+            "tabular" => self.push_tabular(value, line)?,
+            "type" => self.set_type(value, line)?,
+            "required" => self.set_required(value, line)?,
+            other => {
+                return Err(line_error(line, format!("unknown keyword '{}'", other)));
+            }
+        }
+        Ok(())
+    }
+
+    fn set_synonym(&mut self, value: &str, line: usize) -> Result<(), String> {
+        let synonym = unescape(value, line)?;
+        match self.ctx {
+            Ctx::Root => self.model.synonym = synonym,
+            Ctx::Object { catalog, object } => {
+                *object_at(&mut self.model, catalog, object).synonym_mut() = synonym;
+            }
+            Ctx::ObjectAttr {
+                catalog,
+                object,
+                attr,
+            } => attr_at(&mut self.model, catalog, object, None, attr).synonym = synonym,
+            Ctx::Tabular {
+                catalog,
+                object,
+                section,
+            } => {
+                tabular_at(&mut self.model, catalog, object, section).synonym = synonym;
+            }
+            Ctx::TabularAttr {
+                catalog,
+                object,
+                section,
+                attr,
+            } => {
+                attr_at(&mut self.model, catalog, object, Some(section), attr).synonym = synonym;
+            }
+        }
+        Ok(())
+    }
+
+    fn push_object(&mut self, value: &str, line: usize, catalog: bool) -> Result<(), String> {
+        let kind = if catalog { "catalog" } else { "document" };
+        let name = parse_name(value, line, kind)?;
+        let object = if catalog {
+            parse_unique(self.model.catalogs.iter().map(|c| c.name.as_str()), &name, kind, line)?;
+            self.model.catalogs.push(CatalogDef {
+                name,
+                synonym: String::new(),
+                attributes: Vec::new(),
+                tabular_sections: Vec::new(),
+            });
+            self.model.catalogs.len() - 1
+        } else {
+            parse_unique(
+                self.model.documents.iter().map(|d| d.name.as_str()),
+                &name,
+                kind,
+                line,
+            )?;
+            self.model.documents.push(DocumentDef {
+                name,
+                synonym: String::new(),
+                attributes: Vec::new(),
+                tabular_sections: Vec::new(),
+                posting: false,
+            });
+            self.model.documents.len() - 1
+        };
+        self.ctx = Ctx::Object { catalog, object };
+        Ok(())
+    }
+
+    fn set_posting(&mut self, value: &str, line: usize) -> Result<(), String> {
+        match self.ctx.current_object() {
+            Some((false, object)) if self.ctx.current_section().is_none() => {
+                self.model.documents[object].posting = parse_bool(value, line)?;
+                Ok(())
+            }
+            _ => Err(line_error(
+                line,
+                "'posting' is only allowed inside a document",
+            )),
+        }
+    }
+
+    fn push_attribute(&mut self, value: &str, line: usize) -> Result<(), String> {
+        let name = parse_name(value, line, "attribute")?;
+        if let Some((catalog, object, section)) = self.ctx.current_section() {
+            let tabular = tabular_at(&mut self.model, catalog, object, section);
+            parse_unique(
+                tabular.attributes.iter().map(|a| a.name.as_str()),
+                &name,
+                "attribute",
+                line,
+            )?;
+            tabular
+                .attributes
+                .push(AttrDef::new(name, "", TypeDef::String));
+            let attr = tabular.attributes.len() - 1;
+            self.ctx = Ctx::TabularAttr {
+                catalog,
+                object,
+                section,
+                attr,
+            };
+        } else if let Some((catalog, object)) = self.ctx.current_object() {
+            let attrs = object_at(&mut self.model, catalog, object).attributes_mut();
+            parse_unique(
+                attrs.iter().map(|a| a.name.as_str()),
+                &name,
+                "attribute",
+                line,
+            )?;
+            attrs.push(AttrDef::new(name, "", TypeDef::String));
+            let attr = attrs.len() - 1;
+            self.ctx = Ctx::ObjectAttr {
+                catalog,
+                object,
+                attr,
+            };
+        } else {
+            return Err(line_error(
+                line,
+                "'attribute' is only allowed inside an object or tabular section",
             ));
         }
-        let length = parse_u32(length_part, line_no, "Number length")?;
-        let precision = parse_u32(precision_part.unwrap(), line_no, "Number precision")?;
-        return Ok(TypeDef::Number { length, precision });
+        Ok(())
     }
-    if let Some(inner) = token
-        .strip_prefix("Ref(")
-        .and_then(|rest| rest.strip_suffix(')'))
-    {
-        let object = unescape(inner, line_no)?;
-        return Ok(TypeDef::Ref { object });
-    }
-    Err(ProjectError::at(
-        line_no,
-        format!("unknown type `{}`", token),
-    ))
-}
 
-fn parse_field(
-    tokens: &[&str],
-    line_no: usize,
-    keyword: &str,
-) -> Result<Attribute, ProjectError> {
-    if tokens.len() != 6 {
-        return Err(ProjectError::at(
-            line_no,
-            format!(
-                "{}: expected `<name> <synonym> <type> required=<bool> role=<role>`",
-                keyword
-            ),
-        ));
+    fn push_tabular(&mut self, value: &str, line: usize) -> Result<(), String> {
+        let name = parse_name(value, line, "tabular section")?;
+        match self.ctx.current_object() {
+            Some((catalog, object)) => {
+                let sections = object_at(&mut self.model, catalog, object).tabular_sections_mut();
+                parse_unique(
+                    sections.iter().map(|s| s.name.as_str()),
+                    &name,
+                    "tabular section",
+                    line,
+                )?;
+                sections.push(TabularDef::new(name, ""));
+                let section = sections.len() - 1;
+                self.ctx = Ctx::Tabular {
+                    catalog,
+                    object,
+                    section,
+                };
+                Ok(())
+            }
+            _ => Err(line_error(
+                line,
+                "'tabular' is only allowed inside an object",
+            )),
+        }
     }
-    let name = unescape(tokens[1], line_no)?;
-    let synonym = unescape(tokens[2], line_no)?;
-    let ty = parse_type(tokens[3], line_no)?;
-    let required_value = tokens[4].strip_prefix("required=").ok_or_else(|| {
-        ProjectError::at(
-            line_no,
-            format!(
-                "{}: expected `required=<bool>`, got `{}`",
-                keyword, tokens[4]
-            ),
-        )
-    })?;
-    let required = parse_bool(required_value, line_no, "required")?;
-    let role_value = tokens[5].strip_prefix("role=").ok_or_else(|| {
-        ProjectError::at(
-            line_no,
-            format!("{}: expected `role=<role>`, got `{}`", keyword, tokens[5]),
-        )
-    })?;
-    let role = parse_role(role_value, line_no)?;
-    Ok(Attribute {
-        name,
-        synonym,
-        ty,
-        required,
-        role,
-    })
-}
 
-fn parse_object_kind(token: &str, line_no: usize) -> Result<ObjectKind, ProjectError> {
-    match token {
-        "Catalog" => Ok(ObjectKind::Catalog),
-        "Document" => Ok(ObjectKind::Document),
-        "Enumeration" => Ok(ObjectKind::Enumeration),
-        "AccumulationRegister" => Ok(ObjectKind::AccumulationRegister),
-        "InformationRegister" => Ok(ObjectKind::InformationRegister),
-        "Report" => Ok(ObjectKind::Report),
-        "DataProcessor" => Ok(ObjectKind::DataProcessor),
-        "Constant" => Ok(ObjectKind::Constant),
-        other => Err(ProjectError::at(
-            line_no,
-            format!("unknown object kind `{}`", other),
-        )),
+    fn set_type(&mut self, value: &str, line: usize) -> Result<(), String> {
+        let ty = type_from_text(value, line)?;
+        match self.ctx {
+            Ctx::ObjectAttr {
+                catalog,
+                object,
+                attr,
+            } => attr_at(&mut self.model, catalog, object, None, attr).ty = ty,
+            Ctx::TabularAttr {
+                catalog,
+                object,
+                section,
+                attr,
+            } => attr_at(&mut self.model, catalog, object, Some(section), attr).ty = ty,
+            _ => {
+                return Err(line_error(
+                    line,
+                    "'type' is only allowed inside an attribute",
+                ));
+            }
+        }
+        Ok(())
     }
-}
 
-fn object_kind_str(kind: &ObjectKind) -> &'static str {
-    match kind {
-        ObjectKind::Catalog => "Catalog",
-        ObjectKind::Document => "Document",
-        ObjectKind::Enumeration => "Enumeration",
-        ObjectKind::AccumulationRegister => "AccumulationRegister",
-        ObjectKind::InformationRegister => "InformationRegister",
-        ObjectKind::Report => "Report",
-        ObjectKind::DataProcessor => "DataProcessor",
-        ObjectKind::Constant => "Constant",
+    fn set_required(&mut self, value: &str, line: usize) -> Result<(), String> {
+        let required = parse_bool(value, line)?;
+        match self.ctx {
+            Ctx::ObjectAttr {
+                catalog,
+                object,
+                attr,
+            } => attr_at(&mut self.model, catalog, object, None, attr).required = required,
+            Ctx::TabularAttr {
+                catalog,
+                object,
+                section,
+                attr,
+            } => {
+                attr_at(&mut self.model, catalog, object, Some(section), attr).required = required
+            }
+            _ => {
+                return Err(line_error(
+                    line,
+                    "'required' is only allowed inside an attribute",
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
-fn parse_form_kind(token: &str, line_no: usize) -> Result<FormKind, ProjectError> {
-    match token {
-        "List" => Ok(FormKind::List),
-        "Item" => Ok(FormKind::Item),
-        "Choice" => Ok(FormKind::Choice),
-        other => Err(ProjectError::at(
-            line_no,
-            format!("unknown form kind `{}`", other),
-        )),
+fn object_at(model: &mut ConfigModel, catalog: bool, index: usize) -> &mut dyn ObjectDef {
+    if catalog {
+        &mut model.catalogs[index]
+    } else {
+        &mut model.documents[index]
     }
 }
 
-fn form_kind_str(kind: FormKind) -> &'static str {
-    match kind {
-        FormKind::List => "List",
-        FormKind::Item => "Item",
-        FormKind::Choice => "Choice",
+fn tabular_at(
+    model: &mut ConfigModel,
+    catalog: bool,
+    object: usize,
+    section: usize,
+) -> &mut TabularDef {
+    if catalog {
+        &mut model.catalogs[object].tabular_sections[section]
+    } else {
+        &mut model.documents[object].tabular_sections[section]
     }
 }
 
-fn parse_role(token: &str, line_no: usize) -> Result<AttributeRole, ProjectError> {
-    match token {
-        "Attribute" => Ok(AttributeRole::Attribute),
-        "Dimension" => Ok(AttributeRole::Dimension),
-        "Resource" => Ok(AttributeRole::Resource),
-        other => Err(ProjectError::at(
-            line_no,
-            format!("unknown attribute role `{}`", other),
-        )),
+fn attr_at(
+    model: &mut ConfigModel,
+    catalog: bool,
+    object: usize,
+    section: Option<usize>,
+    attr: usize,
+) -> &mut AttrDef {
+    match (catalog, section) {
+        (true, None) => &mut model.catalogs[object].attributes[attr],
+        (false, None) => &mut model.documents[object].attributes[attr],
+        (true, Some(section)) => &mut model.catalogs[object].tabular_sections[section].attributes[attr],
+        (false, Some(section)) => {
+            &mut model.documents[object].tabular_sections[section].attributes[attr]
+        }
     }
 }
 
-fn role_str(role: AttributeRole) -> &'static str {
-    match role {
-        AttributeRole::Attribute => "Attribute",
-        AttributeRole::Dimension => "Dimension",
-        AttributeRole::Resource => "Resource",
-    }
-}
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::meta::demo::demo_configuration;
 
-    fn empty_object(name: &str) -> MetadataObject {
-        MetadataObject {
-            name: name.into(),
-            synonym: name.into(),
-            kind: ObjectKind::Catalog,
-            attributes: Vec::new(),
-            tabular_sections: Vec::new(),
-            forms: Vec::new(),
-            module: String::new(),
-            posting: false,
-            number_length: 0,
-            number_auto: false,
-            periodic: false,
-        }
-    }
-
-    fn any_attr(name: &str) -> Attribute {
-        Attribute {
-            name: name.into(),
-            synonym: name.into(),
-            ty: TypeDef::Any,
-            required: false,
-            role: AttributeRole::Attribute,
-        }
-    }
-
-    fn parse_err(text: &str) -> ProjectError {
-        ConfigModel::from_project_text(text).expect_err("expected a project parse error")
+    fn sample_model() -> ConfigModel {
+        let mut model = ConfigModel::new("Клон 1С", "Клон 1С");
+        model.add_catalog("Номенклатура", "Номенклатура").unwrap();
+        model
+            .add_attribute(
+                &ObjectRef::catalog("Номенклатура"),
+                AttrDef::new("Наименование", "Наименование", TypeDef::String),
+            )
+            .unwrap();
+        model
+            .add_attribute(
+                &ObjectRef::catalog("Номенклатура"),
+                AttrDef::new(
+                    "Цена",
+                    "Цена",
+                    TypeDef::Number {
+                        precision: 15,
+                        scale: 2,
+                    },
+                ),
+            )
+            .unwrap();
+        model.add_document("Заказы", "Заказы").unwrap();
+        model.set_document_posting("Заказы", true).unwrap();
+        model
+            .add_attribute(
+                &ObjectRef::document("Заказы"),
+                AttrDef::new("Комментарий", "Комментарий", TypeDef::String),
+            )
+            .unwrap();
+        model
+            .add_tabular_section(
+                &ObjectRef::document("Заказы"),
+                TabularDef::new("Товары", "Товары"),
+            )
+            .unwrap();
+        model
+            .add_tabular_attribute(
+                &ObjectRef::document("Заказы"),
+                "Товары",
+                AttrDef::new(
+                    "Номенклатура",
+                    "Номенклатура",
+                    TypeDef::Ref {
+                        to: "Номенклатура".into(),
+                    },
+                ),
+            )
+            .unwrap();
+        model
     }
 
     #[test]
-    fn demo_configuration_round_trip() {
-        let config = demo_configuration();
-        let model = ConfigModel::from_configuration(config.clone());
-        let text = model.to_project_text();
-        assert!(text.starts_with("CLONE1C-PROJECT 1\n"));
-        let parsed = ConfigModel::from_project_text(&text).expect("parse demo project");
-        assert_eq!(parsed, model);
-        assert_eq!(parsed.to_configuration(), config);
-        assert_eq!(parsed.to_project_text(), text);
+    fn add_and_remove_catalog() {
+        let mut model = ConfigModel::default();
+        model.add_catalog("Товары", "Товары").unwrap();
+        assert_eq!(model.catalogs.len(), 1);
+        assert!(model.catalog("Товары").is_some());
+        model.remove_catalog("Товары").unwrap();
+        assert!(model.catalogs.is_empty());
+        assert!(matches!(
+            model.remove_catalog("Товары"),
+            Err(ModelError::NotFound { .. })
+        ));
     }
 
     #[test]
-    fn round_trip_all_kinds_types_roles_and_special_chars() {
-        let module =
-            "Процедура Тест(Отказ)\n\tСообщить(\"a\\b | c = d\");\r\n\t// таб\tтут\nКонецПроцедуры";
-        let all_kinds = [
-            ObjectKind::Catalog,
-            ObjectKind::Document,
-            ObjectKind::Enumeration,
-            ObjectKind::AccumulationRegister,
-            ObjectKind::InformationRegister,
-            ObjectKind::Report,
-            ObjectKind::DataProcessor,
-            ObjectKind::Constant,
-        ];
-        let mut objects = Vec::new();
-        for (i, kind) in all_kinds.iter().enumerate() {
-            let mut object = empty_object(&format!("Объект {} | {}", i, object_kind_str(kind)));
-            object.kind = kind.clone();
-            object.synonym = "Синоним с пробелами | и \\ слэшем".into();
-            objects.push(object);
-        }
+    fn add_and_remove_document_with_posting() {
+        let mut model = ConfigModel::default();
+        model.add_document("Заказы", "Заказы").unwrap();
+        assert!(!model.document("Заказы").unwrap().posting);
+        model.set_document_posting("Заказы", true).unwrap();
+        assert!(model.document("Заказы").unwrap().posting);
+        model.remove_document("Заказы").unwrap();
+        assert!(model.documents.is_empty());
+        assert!(matches!(
+            model.set_document_posting("Заказы", true),
+            Err(ModelError::NotFound { .. })
+        ));
+    }
 
-        let rich = &mut objects[0];
-        rich.name = "Справочник с пробелами".into();
-        rich.attributes = vec![
-            Attribute {
-                name: "Строка".into(),
-                synonym: "Строка | слэш \\ и =\nперенос".into(),
-                ty: TypeDef::String { length: 150 },
-                required: true,
-                role: AttributeRole::Attribute,
-            },
-            Attribute {
-                name: "Число".into(),
-                synonym: "Число".into(),
-                ty: TypeDef::Number {
-                    length: 15,
-                    precision: 2,
-                },
-                required: false,
-                role: AttributeRole::Dimension,
-            },
-            Attribute {
-                name: "Дата".into(),
-                synonym: "Дата".into(),
-                ty: TypeDef::Date,
-                required: false,
-                role: AttributeRole::Resource,
-            },
-            Attribute {
-                name: "Флаг".into(),
-                synonym: "Флаг".into(),
-                ty: TypeDef::Boolean,
-                required: true,
-                role: AttributeRole::Attribute,
-            },
-            Attribute {
-                name: "Ссылка".into(),
-                synonym: "Ссылка".into(),
-                ty: TypeDef::Ref {
-                    object: "Объект (с) | пробелами\\и=знаком".into(),
-                },
-                required: false,
-                role: AttributeRole::Attribute,
-            },
-            Attribute {
-                name: "Любой".into(),
-                synonym: "Любой".into(),
-                ty: TypeDef::Any,
-                required: false,
-                role: AttributeRole::Attribute,
-            },
-        ];
-        rich.forms = vec![
-            FormMeta {
-                name: "Форма списка | 1".into(),
-                kind: FormKind::List,
-            },
-            FormMeta {
-                name: "Форма элемента".into(),
-                kind: FormKind::Item,
-            },
-            FormMeta {
-                name: "Форма выбора\\2".into(),
-                kind: FormKind::Choice,
-            },
-        ];
-        rich.tabular_sections = vec![
-            TabularSection {
-                name: "Секция с пробелом".into(),
-                synonym: "Табличная часть | \\ =".into(),
-                attributes: vec![
-                    Attribute {
-                        name: "Колонка".into(),
-                        synonym: "Колонка".into(),
-                        ty: TypeDef::String { length: 20 },
-                        required: true,
-                        role: AttributeRole::Attribute,
-                    },
-                    Attribute {
-                        name: "Сумма".into(),
-                        synonym: "Сумма".into(),
-                        ty: TypeDef::Number {
-                            length: 10,
-                            precision: 2,
-                        },
-                        required: false,
-                        role: AttributeRole::Attribute,
-                    },
-                ],
-            },
-            TabularSection {
-                name: "ПустаяСекция".into(),
-                synonym: "Пустая".into(),
-                attributes: Vec::new(),
-            },
-        ];
-        rich.module = module.into();
-        rich.posting = true;
-        rich.number_length = 12;
-        rich.number_auto = true;
-        rich.periodic = true;
+    #[test]
+    fn duplicate_and_empty_names_are_rejected() {
+        let mut model = ConfigModel::default();
+        model.add_catalog("А", "").unwrap();
+        assert!(matches!(
+            model.add_catalog("А", ""),
+            Err(ModelError::DuplicateName {
+                kind: "catalog",
+                ..
+            })
+        ));
+        assert!(matches!(
+            model.add_catalog("   ", ""),
+            Err(ModelError::EmptyName)
+        ));
 
-        let config = Configuration {
-            name: "Конфигурация | тест".into(),
-            synonym: "Синоним\nконфигурации".into(),
-            version: "1.2.3".into(),
-            objects,
-            subsystems: vec!["Раздел 1".into(), "Раздел | 2 \\".into()],
-        };
-        let model = ConfigModel::new(config.clone());
-        assert!(model.validate().is_ok());
+        // Catalogs and documents are separate collections, so the same name is
+        // allowed in each (1C keeps names unique per metadata class).
+        model.add_document("А", "").unwrap();
+        assert!(matches!(
+            model.add_document("А", ""),
+            Err(ModelError::DuplicateName {
+                kind: "document",
+                ..
+            })
+        ));
 
-        let text = model.to_project_text();
-        let parsed = ConfigModel::from_project_text(&text).expect("parse rich project");
-        assert_eq!(parsed, model);
-        assert_eq!(parsed.to_configuration(), config);
-        let parsed_object = parsed.object("Справочник с пробелами").unwrap();
-        assert_eq!(parsed_object.module, module);
+        model
+            .add_attribute(
+                &ObjectRef::catalog("А"),
+                AttrDef::new("Реквизит", "", TypeDef::String),
+            )
+            .unwrap();
+        assert!(matches!(
+            model.add_attribute(
+                &ObjectRef::catalog("А"),
+                AttrDef::new("Реквизит", "", TypeDef::String)
+            ),
+            Err(ModelError::DuplicateName {
+                kind: "attribute",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn rename_catalog_updates_ref_types() {
+        let mut model = sample_model();
         assert_eq!(
-            parsed_object.attributes[0].synonym,
-            "Строка | слэш \\ и =\nперенос"
-        );
-        assert_eq!(
-            parsed_object.attributes[4].ty,
+            model.document("Заказы").unwrap().tabular_sections[0].attributes[0].ty,
             TypeDef::Ref {
-                object: "Объект (с) | пробелами\\и=знаком".into()
+                to: "Номенклатура".into()
             }
         );
-        assert_eq!(parsed_object.tabular_sections[0].name, "Секция с пробелом");
-        assert_eq!(parsed.to_project_text(), text);
-    }
-
-    #[test]
-    fn project_file_save_and_load_round_trip() {
-        let model = ConfigModel::new(demo_configuration());
-        let path = std::env::temp_dir().join(format!(
-            "clone1c_project_test_{}.1cproj",
-            std::process::id()
-        ));
-        model.save_to_path(&path).expect("save project");
-        let loaded = ConfigModel::load_from_path(&path).expect("load project");
-        assert_eq!(loaded, model);
-        std::fs::remove_file(&path).ok();
-
-        let missing = std::env::temp_dir().join(format!(
-            "clone1c_project_missing_{}.1cproj",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&missing);
-        let err = ConfigModel::load_from_path(&missing).unwrap_err();
-        assert_eq!(err.line, 0);
-        assert!(err.message.contains("failed to read"), "{}", err.message);
-        assert!(!err.to_string().starts_with("line "));
-
-        let invalid = ConfigModel::new(Configuration {
-            name: "x".into(),
-            synonym: String::new(),
-            version: "1".into(),
-            objects: vec![empty_object("")],
-            subsystems: Vec::new(),
-        });
-        let invalid_path = std::env::temp_dir().join(format!(
-            "clone1c_project_invalid_{}.1cproj",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&invalid_path);
-        let err = invalid.save_to_path(&invalid_path).unwrap_err();
-        assert_eq!(err.line, 0);
-        assert!(err.message.contains("empty"), "{}", err.message);
-        assert!(!invalid_path.exists());
-        let _ = std::fs::remove_file(&invalid_path);
-    }
-
-    #[test]
-    fn parser_errors_have_line_numbers() {
-        let err = parse_err("not a project\n");
-        assert_eq!(err.line, 1);
-        assert!(err.message.contains("header"), "{}", err.message);
-        assert!(err.to_string().starts_with("line 1:"));
-
-        let err = parse_err("CLONE1C-PROJECT 1\nobject Catalog A\nsynonym=A\n");
-        assert_eq!(err.line, 2);
-        assert!(err.message.contains("unterminated object"), "{}", err.message);
-
-        let err = parse_err("CLONE1C-PROJECT 1\nobject Catalog A\ntabular T\nsynonym=T\n");
-        assert_eq!(err.line, 3);
-        assert!(
-            err.message.contains("unterminated tabular"),
-            "{}",
-            err.message
-        );
-
-        let err = parse_err("CLONE1C-PROJECT 1\nconfig.name=X\n\n# comment\nmystery value\n");
-        assert_eq!(err.line, 5);
-        assert_eq!(err.to_string(), "line 5: unknown directive `mystery`");
-
-        let err = parse_err("CLONE1C-PROJECT 1\n\nobject Widget X\n");
-        assert_eq!(err.line, 3);
-        assert!(err.message.contains("unknown object kind"), "{}", err.message);
-
-        let err = parse_err(
-            "CLONE1C-PROJECT 1\nobject Catalog A\nattribute Поле Поле Money required=false role=Attribute\n",
-        );
-        assert_eq!(err.line, 3);
-        assert!(err.message.contains("unknown type"), "{}", err.message);
-
-        let err = parse_err("CLONE1C-PROJECT 1\nobject Catalog A\nposting=yes\n");
-        assert_eq!(err.line, 3);
-        assert!(err.message.contains("invalid boolean"), "{}", err.message);
-
-        let err = parse_err("CLONE1C-PROJECT 1\nobject Catalog A\nnumber_length=abc\n");
-        assert_eq!(err.line, 3);
-        assert!(err.message.contains("invalid integer"), "{}", err.message);
-
-        let err = parse_err("CLONE1C-PROJECT 1\nobject Catalog A\nsynonym=bad\\q\n");
-        assert_eq!(err.line, 3);
-        assert!(err.message.contains("escape"), "{}", err.message);
-
-        let err = parse_err(
-            "CLONE1C-PROJECT 1\nobject Catalog A\nattribute Поле Поле String(10) required=false role=Secret\n",
-        );
-        assert_eq!(err.line, 3);
-        assert!(
-            err.message.contains("unknown attribute role"),
-            "{}",
-            err.message
-        );
-
-        let err = parse_err("CLONE1C-PROJECT 1\nobject Catalog A\nform Grid Ф\n");
-        assert_eq!(err.line, 3);
-        assert!(err.message.contains("unknown form kind"), "{}", err.message);
-
-        let err = parse_err("CLONE1C-PROJECT 1\nend\n");
-        assert_eq!(err.line, 2);
-        assert!(err.message.contains("unexpected `end`"), "{}", err.message);
-
-        let err = parse_err(
-            "CLONE1C-PROJECT 1\nobject Catalog A\nattribute Поле Поле String(10) optional=true role=Attribute\n",
-        );
-        assert_eq!(err.line, 3);
-        assert!(
-            err.message.contains("expected `required=<bool>`"),
-            "{}",
-            err.message
-        );
-
-        let err = parse_err(
-            "CLONE1C-PROJECT 1\nobject Catalog A\nend\nobject Catalog a\nend\n",
-        );
-        assert_eq!(err.line, 0);
-        assert!(
-            err.message.contains("duplicate metadata object"),
-            "{}",
-            err.message
-        );
-    }
-
-    #[test]
-    fn validate_and_edit_model() {
-        let mut model = ConfigModel::new(demo_configuration());
-        assert!(model.validate().is_ok());
-
-        {
-            let orders = model.object_mut("Заказы").expect("orders object");
-            orders.synonym = "Заказы покупателей".into();
-            orders.attributes.push(any_attr("Сумма"));
-        }
-        assert_eq!(model.object("Заказы").unwrap().attributes.len(), 2);
-
-        let new_object = empty_object("Валюты");
-        model.add_object(new_object.clone()).expect("add object");
-        assert!(model.object("Валюты").is_some());
-
-        let mut duplicate = new_object.clone();
-        duplicate.name = "валюты".into();
-        let err = model.add_object(duplicate.clone()).unwrap_err();
-        assert_eq!(err.line, 0);
-        assert!(err.message.contains("duplicate"), "{}", err.message);
-
-        let empty = empty_object("");
-        let err = model.add_object(empty).unwrap_err();
-        assert_eq!(err.line, 0);
-        assert!(err.message.contains("empty"), "{}", err.message);
-
-        let removed = model.remove_object("Валюты");
-        assert_eq!(removed.map(|o| o.name), Some("Валюты".into()));
-        assert!(model.object("Валюты").is_none());
-        assert!(model.remove_object("НетТакого").is_none());
-        assert!(model.validate().is_ok());
-
-        let mut bad = model.clone();
-        bad.config.objects.push(empty_object("номенклатура"));
-        let err = bad.validate().unwrap_err();
-        assert_eq!(err.line, 0);
-        assert!(
-            err.message.contains("duplicate metadata object"),
-            "{}",
-            err.message
-        );
-
-        let mut bad = model.clone();
-        bad.object_mut("Номенклатура")
-            .unwrap()
-            .attributes
-            .push(any_attr("цена"));
-        let err = bad.validate().unwrap_err();
-        assert_eq!(err.line, 0);
-        assert!(
-            err.message.contains("duplicate attribute"),
-            "{}",
-            err.message
-        );
-        assert!(err.message.contains("Номенклатура"), "{}", err.message);
-
-        let mut bad = model.clone();
-        bad.object_mut("Номенклатура")
-            .unwrap()
-            .attributes
-            .push(Attribute {
-                name: "   ".into(),
-                synonym: String::new(),
-                ty: TypeDef::Any,
-                required: false,
-                role: AttributeRole::Attribute,
-            });
-        let err = bad.validate().unwrap_err();
-        assert_eq!(err.line, 0);
-        assert!(err.message.contains("empty"), "{}", err.message);
-
-        let mut bad = model.clone();
-        bad.object_mut("Заказы").unwrap().tabular_sections[0]
-            .attributes
-            .push(any_attr("сумма"));
-        let err = bad.validate().unwrap_err();
-        assert_eq!(err.line, 0);
-        assert!(err.message.contains("duplicate column"), "{}", err.message);
-
-        let mut bad = model.clone();
-        let section = bad.object_mut("Заказы").unwrap().tabular_sections[0].clone();
-        bad.object_mut("Заказы")
-            .unwrap()
-            .tabular_sections
-            .push(section);
-        let err = bad.validate().unwrap_err();
-        assert_eq!(err.line, 0);
-        assert!(
-            err.message.contains("duplicate tabular section"),
-            "{}",
-            err.message
-        );
-
-        let mut bad = model.clone();
-        bad.object_mut("Номенклатура")
-            .unwrap()
-            .forms
-            .push(FormMeta {
-                name: "формасписка".into(),
-                kind: FormKind::Item,
-            });
-        let err = bad.validate().unwrap_err();
-        assert_eq!(err.line, 0);
-        assert!(err.message.contains("duplicate form"), "{}", err.message);
-    }
-
-    #[test]
-    fn edited_model_exports_and_round_trips() {
-        let mut model = ConfigModel::new(demo_configuration());
-        model.config.name = "Моя конфигурация".into();
-        model.config.version = "2.0".into();
-        model.config.subsystems.push("Сервис".into());
-        {
-            let catalog = model.object_mut("Номенклатура").unwrap();
-            catalog.synonym = "Товары и услуги".into();
-            catalog.module =
-                "Процедура ПриЗаписи(Отказ)\n\tЕсли Цена < 0 Тогда\n\t\tОтказ = Истина;\n\tКонецЕсли;\nКонецПроцедуры"
-                    .into();
-            catalog.attributes.push(Attribute {
-                name: "Артикул".into(),
-                synonym: "Артикул | код".into(),
-                ty: TypeDef::String { length: 30 },
-                required: true,
-                role: AttributeRole::Attribute,
-            });
-            catalog.forms.push(FormMeta {
-                name: "ФормаВыбора".into(),
-                kind: FormKind::Choice,
-            });
-        }
-        {
-            let orders = model.object_mut("Заказы").unwrap();
-            orders.tabular_sections.push(TabularSection {
-                name: "Услуги".into(),
-                synonym: "Услуги".into(),
-                attributes: vec![Attribute {
-                    name: "Наименование".into(),
-                    synonym: "Наименование".into(),
-                    ty: TypeDef::String { length: 100 },
-                    required: true,
-                    role: AttributeRole::Attribute,
-                }],
-            });
-        }
-        model.validate().expect("valid edited model");
-
-        let exported = model.to_configuration();
-        assert_eq!(exported.name, "Моя конфигурация");
-        assert_eq!(exported.version, "2.0");
-        assert!(exported
-            .object("Номенклатура")
-            .unwrap()
-            .attributes
-            .iter()
-            .any(|a| a.name == "Артикул"));
-        assert!(exported
-            .object("Заказы")
-            .unwrap()
-            .tabular_section("Услуги")
-            .is_some());
-        assert!(exported.subsystems.iter().any(|s| s == "Сервис"));
-
-        let text = model.to_project_text();
-        let reparsed = ConfigModel::from_project_text(&text).expect("reparse edited project");
-        assert_eq!(reparsed, model);
-        assert_eq!(reparsed.to_configuration(), exported);
+        model.rename_catalog("Номенклатура", "Товары").unwrap();
+        assert!(model.catalog("Номенклатура").is_none());
+        assert!(model.catalog("Товары").is_some());
         assert_eq!(
-            reparsed.object("Номенклатура").unwrap().module,
-            model.object("Номенклатура").unwrap().module
+            model.document("Заказы").unwrap().tabular_sections[0].attributes[0].ty,
+            TypeDef::Ref {
+                to: "Товары".into()
+            }
         );
+
+        model.add_catalog("Другое", "").unwrap();
+        assert!(matches!(
+            model.rename_catalog("Товары", "Другое"),
+            Err(ModelError::DuplicateName {
+                kind: "catalog",
+                ..
+            })
+        ));
+        assert!(matches!(
+            model.rename_catalog("Нет", "Есть"),
+            Err(ModelError::NotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn rename_document_updates_ref_types() {
+        let mut model = sample_model();
+        model
+            .add_attribute(
+                &ObjectRef::catalog("Номенклатура"),
+                AttrDef::new(
+                    "Заказ",
+                    "",
+                    TypeDef::Ref {
+                        to: "Заказы".into(),
+                    },
+                ),
+            )
+            .unwrap();
+        model.rename_document("Заказы", "Продажи").unwrap();
+        assert!(model.document("Продажи").is_some());
+        assert_eq!(
+            model.catalog("Номенклатура").unwrap().attributes[2].ty,
+            TypeDef::Ref {
+                to: "Продажи".into()
+            }
+        );
+    }
+
+    #[test]
+    fn attribute_types_and_flags() {
+        let mut model = ConfigModel::default();
+        model.add_catalog("С", "").unwrap();
+        let object = ObjectRef::catalog("С");
+        let types = [
+            TypeDef::String,
+            TypeDef::Number {
+                precision: 10,
+                scale: 3,
+            },
+            TypeDef::Date,
+            TypeDef::Bool,
+            TypeDef::Ref { to: "С".into() },
+            TypeDef::Any,
+        ];
+        for (index, ty) in types.iter().enumerate() {
+            model
+                .add_attribute(&object, AttrDef::new(format!("Р{}", index), "", ty.clone()))
+                .unwrap();
+        }
+        let attrs = &model.catalog("С").unwrap().attributes;
+        assert_eq!(attrs.len(), 6);
+        for (index, ty) in types.iter().enumerate() {
+            assert_eq!(&attrs[index].ty, ty);
+        }
+
+        model
+            .set_attribute_type(
+                &object,
+                "Р0",
+                TypeDef::Number {
+                    precision: 5,
+                    scale: 1,
+                },
+            )
+            .unwrap();
+        model.set_attribute_required(&object, "Р2", true).unwrap();
+        model.rename_attribute(&object, "Р1", "Сумма").unwrap();
+        model.remove_attribute(&object, "Р3").unwrap();
+
+        let attrs = &model.catalog("С").unwrap().attributes;
+        assert_eq!(attrs.len(), 5);
+        assert_eq!(
+            attrs[0].ty,
+            TypeDef::Number {
+                precision: 5,
+                scale: 1
+            }
+        );
+        assert!(attrs[2].required);
+        assert_eq!(attrs[1].name, "Сумма");
+        assert!(matches!(
+            model.rename_attribute(&object, "Сумма", "Р0"),
+            Err(ModelError::DuplicateName {
+                kind: "attribute",
+                ..
+            })
+        ));
+        assert!(matches!(
+            model.remove_attribute(&object, "Нет"),
+            Err(ModelError::NotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn tabular_section_editing() {
+        let mut model = ConfigModel::default();
+        model.add_document("Д", "").unwrap();
+        let object = ObjectRef::document("Д");
+        model
+            .add_tabular_section(&object, TabularDef::new("Товары", "Товары"))
+            .unwrap();
+        assert!(matches!(
+            model.add_tabular_section(&object, TabularDef::new("Товары", "")),
+            Err(ModelError::DuplicateName {
+                kind: "tabular section",
+                ..
+            })
+        ));
+
+        model
+            .add_tabular_attribute(
+                &object,
+                "Товары",
+                AttrDef::new(
+                    "Товар",
+                    "",
+                    TypeDef::Ref {
+                        to: "Номенклатура".into(),
+                    },
+                ),
+            )
+            .unwrap();
+        model
+            .add_tabular_attribute(
+                &object,
+                "Товары",
+                AttrDef::new(
+                    "Количество",
+                    "",
+                    TypeDef::Number {
+                        precision: 12,
+                        scale: 0,
+                    },
+                ),
+            )
+            .unwrap();
+        assert!(matches!(
+            model.add_tabular_attribute(
+                &object,
+                "Товары",
+                AttrDef::new("Товар", "", TypeDef::String)
+            ),
+            Err(ModelError::DuplicateName {
+                kind: "attribute",
+                ..
+            })
+        ));
+
+        model
+            .set_tabular_attribute_type(
+                &object,
+                "Товары",
+                "Количество",
+                TypeDef::Number {
+                    precision: 12,
+                    scale: 3,
+                },
+            )
+            .unwrap();
+        model
+            .set_tabular_attribute_required(&object, "Товары", "Количество", true)
+            .unwrap();
+        model
+            .rename_tabular_attribute(&object, "Товары", "Товар", "Номенклатура")
+            .unwrap();
+        model
+            .remove_tabular_attribute(&object, "Товары", "Номенклатура")
+            .unwrap();
+
+        let section = &model.document("Д").unwrap().tabular_sections[0];
+        assert_eq!(section.attributes.len(), 1);
+        assert_eq!(
+            section.attributes[0].ty,
+            TypeDef::Number {
+                precision: 12,
+                scale: 3
+            }
+        );
+        assert!(section.attributes[0].required);
+
+        model
+            .rename_tabular_section(&object, "Товары", "Строки")
+            .unwrap();
+        assert_eq!(
+            model.document("Д").unwrap().tabular_sections[0].name,
+            "Строки"
+        );
+        model.remove_tabular_section(&object, "Строки").unwrap();
+        assert!(model.document("Д").unwrap().tabular_sections.is_empty());
+    }
+
+    #[test]
+    fn from_configuration_imports_demo() {
+        let model = ConfigModel::from_configuration(&demo_configuration());
+        assert_eq!(model.name, "Клон 1С");
+        assert_eq!(model.catalogs.len(), 1);
+        assert_eq!(model.documents.len(), 1);
+
+        let catalog = model.catalog("Номенклатура").unwrap();
+        assert_eq!(catalog.attributes.len(), 2);
+        assert_eq!(catalog.attributes[0].ty, TypeDef::String);
+        assert_eq!(
+            catalog.attributes[1].ty,
+            TypeDef::Number {
+                precision: 15,
+                scale: 2
+            }
+        );
+
+        let document = model.document("Заказы").unwrap();
+        assert!(document.posting);
+        assert_eq!(document.tabular_sections[0].name, "Товары");
+        assert_eq!(document.tabular_sections[0].attributes.len(), 5);
+        assert_eq!(
+            document.tabular_sections[0].attributes[0].ty,
+            TypeDef::Ref {
+                to: "Номенклатура".into()
+            }
+        );
+    }
+
+    #[test]
+    fn to_configuration_exports_model() {
+        let model = ConfigModel::from_configuration(&demo_configuration());
+        let config = model.to_configuration();
+        assert_eq!(config.name, "Клон 1С");
+        assert_eq!(config.objects.len(), 2);
+        assert!(config.subsystems.is_empty());
+        assert!(config.version.is_empty());
+
+        let catalog = config.object("Номенклатура").unwrap();
+        assert_eq!(catalog.kind, ObjectKind::Catalog);
+        assert_eq!(catalog.attributes[0].ty, meta::TypeDef::String { length: 0 });
+        assert_eq!(
+            catalog.attributes[1].ty,
+            meta::TypeDef::Number {
+                length: 15,
+                precision: 2
+            }
+        );
+        assert!(catalog.forms.is_empty());
+
+        let document = config.object("Заказы").unwrap();
+        assert_eq!(document.kind, ObjectKind::Document);
+        assert!(document.posting);
+        let section = document.tabular_section("Товары").unwrap();
+        assert_eq!(section.attributes.len(), 5);
+        assert_eq!(
+            section.attributes[0].ty,
+            meta::TypeDef::Ref {
+                object: "Номенклатура".into()
+            }
+        );
+    }
+
+    #[test]
+    fn conversion_round_trip_keeps_supported_fields() {
+        let original = demo_configuration();
+        let restored = ConfigModel::from_configuration(&original).to_configuration();
+        assert_eq!(restored.name, original.name);
+        assert_eq!(restored.synonym, original.synonym);
+        // Registers and reports are not modeled and are dropped.
+        assert_eq!(restored.objects.len(), 2);
+        let catalog = restored.object("Номенклатура").unwrap();
+        assert_eq!(catalog.attributes.len(), 2);
+        let document = restored.object("Заказы").unwrap();
+        assert_eq!(
+            document.tabular_section("Товары").unwrap().attributes.len(),
+            5
+        );
+        // Forms and modules are not modeled.
+        assert!(catalog.forms.is_empty());
+        assert!(document.module.is_empty());
+    }
+
+    #[test]
+    fn save_load_round_trip_preserves_everything() {
+        let mut model = sample_model();
+        model
+            .add_attribute(
+                &ObjectRef::catalog("Номенклатура"),
+                AttrDef::new("Дата", "Дата", TypeDef::Date),
+            )
+            .unwrap();
+        model
+            .add_attribute(
+                &ObjectRef::catalog("Номенклатура"),
+                AttrDef::new("Признак", "Признак", TypeDef::Bool),
+            )
+            .unwrap();
+        model
+            .add_attribute(
+                &ObjectRef::catalog("Номенклатура"),
+                AttrDef::new("Любое", "", TypeDef::Any),
+            )
+            .unwrap();
+        // Names with spaces, backslashes and line breaks must survive.
+        model
+            .add_catalog("Странное\\Имя\n2", "Синоним\nс переносом")
+            .unwrap();
+        model
+            .add_attribute(
+                &ObjectRef::catalog("Странное\\Имя\n2"),
+                AttrDef::new(
+                    "Реквизит  с пробелами",
+                    "Синоним  с пробелами",
+                    TypeDef::String,
+                ),
+            )
+            .unwrap();
+
+        let text = model.save_to_str();
+        assert!(text.starts_with(FORMAT_HEADER));
+        let loaded = ConfigModel::load_from_str(&text).unwrap();
+        assert_eq!(loaded, model);
+    }
+
+    #[test]
+    fn save_load_round_trip_from_real_config_shape() {
+        let model = ConfigModel::from_configuration(&demo_configuration());
+        let loaded = ConfigModel::load_from_str(&model.save_to_str()).unwrap();
+        assert_eq!(loaded, model);
+    }
+
+    #[test]
+    fn load_preserves_order() {
+        let mut model = ConfigModel::default();
+        for name in ["Первый", "Второй", "Третий"] {
+            model.add_catalog(name, name).unwrap();
+        }
+        model.add_document("Д1", "").unwrap();
+        model.add_document("Д2", "").unwrap();
+        let loaded = ConfigModel::load_from_str(&model.save_to_str()).unwrap();
+        let catalogs: Vec<&str> = loaded.catalogs.iter().map(|c| c.name.as_str()).collect();
+        let documents: Vec<&str> = loaded.documents.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(catalogs, vec!["Первый", "Второй", "Третий"]);
+        assert_eq!(documents, vec!["Д1", "Д2"]);
+    }
+
+    #[test]
+    fn load_rejects_malformed_input_with_line_number() {
+        assert!(ConfigModel::load_from_str("").is_err());
+
+        let err = ConfigModel::load_from_str("clone1c-config 1\nnope x\n").unwrap_err();
+        assert!(err.contains("line 2"), "{}", err);
+        assert!(err.contains("unknown keyword"), "{}", err);
+
+        let err =
+            ConfigModel::load_from_str("clone1c-config 1\ncatalog А\n  type string\n").unwrap_err();
+        assert!(err.contains("line 3"), "{}", err);
+
+        let err = ConfigModel::load_from_str(
+            "clone1c-config 1\ncatalog А\n  attribute Б\n    type number x\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("line 4"), "{}", err);
+
+        let err = ConfigModel::load_from_str("clone1c-config 2\n").unwrap_err();
+        assert!(err.contains("line 1"), "{}", err);
+
+        let err = ConfigModel::load_from_str("clone1c-config 1\nname bad\\q\n").unwrap_err();
+        assert!(err.contains("line 2"), "{}", err);
+        assert!(err.contains("invalid escape"), "{}", err);
+
+        let err =
+            ConfigModel::load_from_str("clone1c-config 1\ncatalog А\n  posting true\n").unwrap_err();
+        assert!(err.contains("line 3"), "{}", err);
+    }
+
+    #[test]
+    fn load_rejects_duplicate_names() {
+        let err =
+            ConfigModel::load_from_str("clone1c-config 1\ncatalog А\ncatalog А\n").unwrap_err();
+        assert!(err.contains("line 3"), "{}", err);
+        assert!(err.contains("duplicate catalog"), "{}", err);
+
+        let err = ConfigModel::load_from_str(
+            "clone1c-config 1\ncatalog А\n  attribute Б\n  attribute Б\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("line 4"), "{}", err);
+        assert!(err.contains("duplicate attribute"), "{}", err);
+
+        let err =
+            ConfigModel::load_from_str("clone1c-config 1\ndocument Д\n  tabular Т\n  tabular Т\n")
+                .unwrap_err();
+        assert!(err.contains("line 4"), "{}", err);
+        assert!(err.contains("duplicate tabular section"), "{}", err);
+
+        let err = ConfigModel::load_from_str("clone1c-config 1\ncatalog \n").unwrap_err();
+        assert!(err.contains("line 2"), "{}", err);
+    }
+
+    #[test]
+    fn save_and_load_file_round_trip() {
+        let model = sample_model();
+        let path = std::env::temp_dir().join(format!(
+            "clone1c-designer-{}-{}.cfg",
+            std::process::id(),
+            "round_trip"
+        ));
+        model.save_to_file(&path).unwrap();
+        let loaded = ConfigModel::load_from_file(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(loaded, model);
+    }
+
+    #[test]
+    fn imports_real_configuration_when_available() {
+        let path = std::path::Path::new(r"C:\Users\victor\Documents\InfoBaseClone\1Cv8.1CD");
+        if !path.exists() {
+            return;
+        }
+        let file = crate::storage::Cd1File::open(path).unwrap();
+        let config = crate::meta::loader::load_configuration(&file).unwrap();
+        let model = ConfigModel::from_configuration(&config);
+
+        let catalog = model.catalog("Номенклатура").unwrap();
+        assert_eq!(catalog.name, "Номенклатура");
+        let document = model.document("Заказы").unwrap();
+        let section = document
+            .tabular_sections
+            .iter()
+            .find(|s| s.name == "Товары")
+            .unwrap();
+        assert_eq!(section.attributes.len(), 5);
+
+        let loaded = ConfigModel::load_from_str(&model.save_to_str()).unwrap();
+        assert_eq!(loaded, model);
     }
 }

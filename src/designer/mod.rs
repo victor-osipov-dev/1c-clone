@@ -1,12 +1,17 @@
-//! Configurator (designer) model and project file format.
+//! Designer layer: editable configuration model and project management.
 //!
-//! Phase 1 of `CONFIGURATOR.md`: an editable configuration model on top of
-//! [`crate::meta::Configuration`] with its own lossless project file format.
-//! Later phases add the designer tree/editors, applying the model to the
-//! infobase and launching the enterprise mode.
+//! The `meta` layer holds the configuration schema as loaded from an infobase
+//! or a `.cf` file. The designer needs an *editable* representation with
+//! validation, plus its own human-readable persistence format, so a
+//! configuration can be changed and saved without touching an infobase.
+//!
+//! [`model`] provides that editable model; [`project`] adds project lifecycle
+//! (open/save/revert, dirty tracking, recent projects).
 
 pub mod model;
 pub mod project;
 
-pub use model::{ConfigModel, ProjectError, PROJECT_FORMAT_HEADER};
-pub use project::{Project, RecentProjects};
+pub use model::{
+    AttrDef, CatalogDef, ConfigModel, DocumentDef, ModelError, ObjectRef, TabularDef, TypeDef,
+};
+pub use project::{Project, ProjectError, RecentProjects};

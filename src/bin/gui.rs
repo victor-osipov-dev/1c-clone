@@ -286,6 +286,7 @@ enum MAct {
     PostClose,
     Write,
     Post,
+    SaveCopy,
 }
 
 #[derive(Clone, Copy)]
@@ -339,6 +340,7 @@ static DOCLIST_MENU: &[MEntry] = &[
     msub("Управление поиском", Icon::Search),
     mi("Изменить форму…", "", Icon::Form, MAct::None),
     mi("Справка", "F1", Icon::Help, MAct::None),
+    mi("Сохранить базу в копию...", "", Icon::Settings, MAct::SaveCopy),
 ];
 
 static DOCITEM_MENU: &[MEntry] = &[
@@ -396,6 +398,30 @@ fn menu_content_h(entries: &[MEntry]) -> f32 {
         .iter()
         .map(|e| if e.sep { MENU_SEP_H } else { MENU_ROW_H })
         .sum()
+}
+
+/// Target path for the GUI "save base to a copy" action: `CLONE1C_SAVE_TO`
+/// when set, otherwise a fixed file in the temp directory.
+fn save_copy_target() -> String {
+    std::env::var("CLONE1C_SAVE_TO")
+        .ok()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| {
+            std::env::temp_dir()
+                .join("clone1c-save-copy.1CD")
+                .to_string_lossy()
+                .into_owned()
+        })
+}
+
+/// Save the session base into `target` and build the toast lines
+/// (first line black, second line blue).
+fn save_copy_notice(session: &Session, target: &str) -> (String, String) {
+    match session.save_to(target) {
+        Ok(()) => ("База сохранена в копию:".to_string(), target.to_string()),
+        Err(e) => ("Не удалось сохранить базу:".to_string(), e),
+    }
 }
 
 // Anchor of the "Еще" button that owns the menu (same geometry as the button
@@ -684,6 +710,8 @@ struct App {
     doc_filter_menu: bool,
     tab_search: String,
     tab_search_focus: bool,
+    /// Status of a base-copy save (shown as a toast on the next frame).
+    save_notice: Option<(String, String)>,
 }
 
 impl Default for App {
@@ -712,6 +740,12 @@ impl Default for App {
         if !loaded_base && std::env::var("CLONE1C_SEED").is_ok() {
             session.seed_gui_demo();
         }
+        // Optional write-back on startup: CLONE1C_SAVE_TO=<copy path> saves the
+        // loaded base into a copy (never the source) and shows a toast.
+        let save_requested = std::env::var("CLONE1C_SAVE_TO")
+            .map(|p| !p.trim().is_empty())
+            .unwrap_or(false);
+        let save_notice = save_requested.then(|| save_copy_notice(&session, &save_copy_target()));
         App {
             session,
             doc_sel: 1,
@@ -758,6 +792,7 @@ impl Default for App {
             doc_filter_menu: false,
             tab_search: String::new(),
             tab_search_focus: false,
+            save_notice,
         }
     }
 }
@@ -3528,6 +3563,10 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
                 let _ = self.session.post_item();
                 self.sync_dirty();
             }
+            MAct::SaveCopy => {
+                let target = save_copy_target();
+                self.save_notice = Some(save_copy_notice(&self.session, &target));
+            }
             MAct::None => {}
         }
     }
@@ -3550,6 +3589,9 @@ impl eframe::App for App {
         let pointer = ctx.input(|i| i.pointer.latest_pos());
         let clicked_raw = ctx.input(|i| i.pointer.primary_clicked());
         let now = ui.ctx().input(|i| i.time);
+        if let Some((line1, line2)) = self.save_notice.take() {
+            self.toast_lines = Some((line1, line2, now));
+        }
         let dbl_clicked = ctx.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
         if menu_open {
             if let (Some(k), Some(pt)) = (self.menu, pointer) {

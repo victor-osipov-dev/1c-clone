@@ -3,12 +3,57 @@
 //!
 //! A [`Project`] wraps a [`ConfigModel`] together with its file path and the
 //! text it was last saved as, so unsaved edits are detected by comparing the
-//! serialized project (the project format is lossless). [`RecentProjects`]
-//! keeps an ordered, de-duplicated list of recently opened project files and
-//! can persist it to a small text file.
+//! serialized project. [`RecentProjects`] keeps an ordered, de-duplicated list
+//! of recently opened project files and can persist it to a small text file.
 
-use super::{ConfigModel, ProjectError};
+use super::ConfigModel;
+use std::fmt;
 use std::path::{Path, PathBuf};
+
+/// Error produced while opening, saving or reverting a project.
+///
+/// `line` is 1-based when the underlying model error reports a source line,
+/// and 0 for I/O errors or errors without a line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectError {
+    pub line: usize,
+    pub message: String,
+}
+
+impl ProjectError {
+    pub fn new(line: usize, message: impl Into<String>) -> Self {
+        Self {
+            line,
+            message: message.into(),
+        }
+    }
+
+    /// Builds an error from a model error string such as
+    /// `"line 3: unknown keyword 'x'"`, extracting the line when present.
+    pub fn from_model_message(message: impl Into<String>) -> Self {
+        let message = message.into();
+        if let Some(rest) = message.strip_prefix("line ") {
+            if let Some((number, tail)) = rest.split_once(':') {
+                if let Ok(line) = number.trim().parse::<usize>() {
+                    return Self::new(line, tail.trim_start());
+                }
+            }
+        }
+        Self::new(0, message)
+    }
+}
+
+impl fmt::Display for ProjectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.line == 0 {
+            write!(f, "{}", self.message)
+        } else {
+            write!(f, "line {}: {}", self.line, self.message)
+        }
+    }
+}
+
+impl std::error::Error for ProjectError {}
 
 /// An open configuration project.
 #[derive(Debug, Clone, PartialEq)]
@@ -21,7 +66,7 @@ pub struct Project {
 impl Project {
     /// Creates an in-memory project (no path yet) that is not dirty.
     pub fn new(model: ConfigModel) -> Self {
-        let saved_text = model.to_project_text();
+        let saved_text = model.save_to_str();
         Self {
             path: None,
             model,
@@ -32,8 +77,9 @@ impl Project {
     /// Opens and validates a project file.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, ProjectError> {
         let path = path.as_ref().to_path_buf();
-        let model = ConfigModel::load_from_path(&path)?;
-        let saved_text = model.to_project_text();
+        let model =
+            ConfigModel::load_from_file(&path).map_err(ProjectError::from_model_message)?;
+        let saved_text = model.save_to_str();
         Ok(Self {
             path: Some(path),
             model,
@@ -56,7 +102,7 @@ impl Project {
 
     /// `true` when the model differs from the last saved text.
     pub fn is_dirty(&self) -> bool {
-        self.model.to_project_text() != self.saved_text
+        self.model.save_to_str() != self.saved_text
     }
 
     /// Saves to the current path. Fails if the project was never saved.
@@ -67,30 +113,38 @@ impl Project {
                 "project has no path yet: use save_as",
             ));
         };
-        self.model.save_to_path(&path)?;
-        self.saved_text = self.model.to_project_text();
+        self.write_to(&path)?;
+        self.saved_text = self.model.save_to_str();
         Ok(())
     }
 
-    /// Validates and saves the project to `path`, remembering it.
+    /// Saves the project to `path`, remembering it.
     pub fn save_as(&mut self, path: impl AsRef<Path>) -> Result<(), ProjectError> {
         let path = path.as_ref().to_path_buf();
-        self.model.save_to_path(&path)?;
-        self.saved_text = self.model.to_project_text();
+        self.write_to(&path)?;
+        self.saved_text = self.model.save_to_str();
         self.path = Some(path);
         Ok(())
     }
 
-    /// Discards unsaved edits by reloading the saved text (or re-reading the
-    /// file when a path is known).
+    fn write_to(&self, path: &Path) -> Result<(), ProjectError> {
+        self.model.save_to_file(path).map_err(|e| {
+            ProjectError::new(0, format!("failed to write `{}`: {}", path.display(), e))
+        })
+    }
+
+    /// Discards unsaved edits by reloading from disk (or from the last saved
+    /// text for projects that were never saved).
     pub fn revert(&mut self) -> Result<(), ProjectError> {
         match &self.path {
             Some(path) => {
-                self.model = ConfigModel::load_from_path(path)?;
-                self.saved_text = self.model.to_project_text();
+                self.model = ConfigModel::load_from_file(path)
+                    .map_err(ProjectError::from_model_message)?;
+                self.saved_text = self.model.save_to_str();
             }
             None => {
-                self.model = ConfigModel::from_project_text(&self.saved_text)?;
+                self.model = ConfigModel::load_from_str(&self.saved_text)
+                    .map_err(ProjectError::from_model_message)?;
             }
         }
         Ok(())
@@ -99,8 +153,8 @@ impl Project {
     /// Short name shown in the title bar: the configuration name, or the file
     /// stem when the configuration has no name yet.
     pub fn display_name(&self) -> String {
-        if !self.model.config.name.trim().is_empty() {
-            return self.model.config.name.clone();
+        if !self.model.name.trim().is_empty() {
+            return self.model.name.clone();
         }
         match &self.path {
             Some(path) => path
@@ -134,7 +188,7 @@ impl RecentProjects {
     }
 
     /// Loads the list from a text file (one path per line). A missing file is
-    /// an empty list; unreadable or empty lines are skipped.
+    /// an empty list; empty lines are skipped.
     pub fn load(path: impl AsRef<Path>, capacity: usize) -> Self {
         let mut list = Self::new(capacity);
         let Ok(text) = std::fs::read_to_string(path) else {
@@ -200,7 +254,6 @@ fn path_key(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::meta::demo::demo_configuration;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -215,38 +268,28 @@ mod tests {
         ))
     }
 
-    fn catalog(name: &str) -> crate::meta::MetadataObject {
-        crate::meta::MetadataObject {
-            name: name.into(),
-            synonym: name.into(),
-            kind: crate::meta::ObjectKind::Catalog,
-            attributes: Vec::new(),
-            tabular_sections: Vec::new(),
-            forms: Vec::new(),
-            module: String::new(),
-            posting: false,
-            number_length: 0,
-            number_auto: false,
-            periodic: false,
-        }
+    fn sample_model() -> ConfigModel {
+        let mut model = ConfigModel::new("Клон 1С", "Клон 1С");
+        model.add_catalog("Номенклатура", "Номенклатура").unwrap();
+        model.add_document("Заказы", "Заказы").unwrap();
+        model
     }
 
     #[test]
     fn new_project_is_clean_and_titles_follow_edits() {
-        let model = ConfigModel::new(demo_configuration());
-        let mut project = Project::new(model);
+        let mut project = Project::new(sample_model());
         assert!(project.path().is_none());
         assert!(!project.is_dirty());
         assert_eq!(project.display_name(), "Клон 1С");
         assert_eq!(project.title(), "Клон 1С - Конфигуратор");
 
-        project.model_mut().config.version = "1.1".into();
+        project.model_mut().name = "Клон 1С (копия)".into();
         assert!(project.is_dirty());
-        assert_eq!(project.title(), "*Клон 1С - Конфигуратор");
+        assert_eq!(project.title(), "*Клон 1С (копия) - Конфигуратор");
 
         project.revert().expect("revert in-memory project");
         assert!(!project.is_dirty());
-        assert_eq!(project.model().config.version, "1.0");
+        assert_eq!(project.model().name, "Клон 1С");
 
         let err = project.save().unwrap_err();
         assert_eq!(err.line, 0);
@@ -258,8 +301,7 @@ mod tests {
         let path = temp_path("1cproj");
         let _ = std::fs::remove_file(&path);
 
-        let mut project = Project::new(ConfigModel::new(demo_configuration()));
-        project.model_mut().config.name = "Проект клиента".into();
+        let mut project = Project::new(ConfigModel::new("Проект клиента", ""));
         project.save_as(&path).expect("save as");
         assert_eq!(project.path(), Some(path.as_path()));
         assert!(!project.is_dirty());
@@ -267,24 +309,25 @@ mod tests {
 
         let mut opened = Project::open(&path).expect("open saved project");
         assert_eq!(opened, project);
-        assert_eq!(opened.model().config.name, "Проект клиента");
+        assert_eq!(opened.model().name, "Проект клиента");
         assert_eq!(opened.title(), "Проект клиента - Конфигуратор");
         assert_eq!(opened.display_name(), "Проект клиента");
 
         opened
             .model_mut()
-            .add_object(catalog("Валюты"))
-            .expect("add object");
+            .add_catalog("Валюты", "Валюты")
+            .expect("add catalog");
         assert!(opened.is_dirty());
         opened.save().expect("save");
         assert!(!opened.is_dirty());
 
         let reopened = Project::open(&path).expect("reopen");
-        assert!(reopened.model().object("Валюты").is_some());
+        assert!(reopened.model().catalog("Валюты").is_some());
 
-        opened.model_mut().config.version = "9".into();
+        opened.model_mut().synonym = "изменено".into();
+        assert!(opened.is_dirty());
         opened.revert().expect("revert from disk");
-        assert_eq!(opened.model().config.version, "1.0");
+        assert_eq!(opened.model().synonym, "");
         assert!(!opened.is_dirty());
 
         std::fs::remove_file(&path).ok();
@@ -296,13 +339,14 @@ mod tests {
         let _ = std::fs::remove_file(&missing);
         let err = Project::open(&missing).unwrap_err();
         assert_eq!(err.line, 0);
-        assert!(err.message.contains("failed to read"), "{}", err.message);
+        assert!(!err.message.is_empty());
+        assert!(!err.to_string().starts_with("line "));
 
         let bad = temp_path("1cproj");
-        std::fs::write(&bad, "CLONE1C-PROJECT 1\nobject Catalog A\n").unwrap();
+        std::fs::write(&bad, "clone1c-config 1\ncatalog А\n  type string\n").unwrap();
         let err = Project::open(&bad).unwrap_err();
-        assert_eq!(err.line, 2);
-        assert!(err.message.contains("unterminated"), "{}", err.message);
+        assert_eq!(err.line, 3);
+        assert_eq!(err.to_string(), "line 3: 'type' is only allowed inside an attribute");
         std::fs::remove_file(&bad).ok();
     }
 

@@ -10,7 +10,7 @@ use crate::meta::demo::demo_configuration;
 use crate::meta::ObjectKind;
 use crate::storage::Cd1File;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const DOC_OBJECT: &str = "Заказы";
 const TABULAR_SECTION: &str = "Товары";
@@ -31,6 +31,9 @@ pub struct Session {
     pub sections: Vec<String>,
     kind: String,
     title: String,
+    /// Source infobase file when the session was opened from a real base
+    /// (`Session::open_base`, i.e. `CLONE1C_BASE`). Needed for write-back.
+    source_base: Option<PathBuf>,
 }
 
 fn posting_rule() -> PostingRule {
@@ -53,6 +56,35 @@ fn ensure_posting_rule(db: &mut Db) {
     }
 }
 
+/// Absolute, normalized form of `path` (canonicalizing the part that exists,
+/// so a not-yet-created target still compares equal to an existing source).
+fn resolve_target_path(path: &Path) -> Result<PathBuf, String> {
+    if path.exists() {
+        return std::fs::canonicalize(path)
+            .map_err(|e| format!("resolving {}: {}", path.display(), e));
+    }
+    let file = path
+        .file_name()
+        .ok_or_else(|| format!("invalid target path {}", path.display()))?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent = std::fs::canonicalize(parent)
+        .map_err(|e| format!("resolving {}: {}", parent.display(), e))?;
+    Ok(parent.join(file))
+}
+
+/// Compare resolved paths; Windows paths are case-insensitive (Unicode-aware
+/// lowercase so non-ASCII file names compare correctly too).
+fn same_path(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    } else {
+        a == b
+    }
+}
+
 impl Session {
     /// Fresh session on the modeled demo configuration.
     pub fn new() -> Session {
@@ -70,15 +102,82 @@ impl Session {
             sections: DEFAULT_SECTIONS.iter().map(|s| s.to_string()).collect(),
             kind: String::new(),
             title: String::new(),
+            source_base: None,
         }
     }
 
     /// Load a real infobase with the data-driven persistence loader.
+    ///
+    /// The source path is remembered (canonicalized) so the modified database
+    /// can be written back to a copy with [`Session::save_to`].
     pub fn open_base(path: &Path) -> Result<Session, String> {
         let file = Cd1File::open(path).map_err(|e| e.to_string())?;
         let (_config, db) =
             crate::core::persist::load_from_cd1(&file).map_err(|e| e.to_string())?;
-        Ok(Session::with_db(db))
+        let mut session = Session::with_db(db);
+        session.source_base = Some(
+            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+        );
+        Ok(session)
+    }
+
+    /// Source infobase file this session was opened from, if any.
+    pub fn source_base(&self) -> Option<&Path> {
+        self.source_base.as_deref()
+    }
+
+    /// Write the current database into a copy of the source infobase at
+    /// `target`, using the existing `core::persist` writer. Missing parent
+    /// directories of `target` are created.
+    ///
+    /// The source infobase itself is never modified: when `target` resolves to
+    /// the same file the call is refused. A session opened without a real base
+    /// (`Session::new` / `Session::with_db`) has nothing to write back into and
+    /// returns an error.
+    pub fn save_to(&self, target: impl AsRef<Path>) -> Result<(), String> {
+        let source = self.source_base.as_deref().ok_or_else(|| {
+            "no source infobase: open the session from a real base \
+             (Session::open_base / CLONE1C_BASE) before saving"
+                .to_string()
+        })?;
+        let target = target.as_ref();
+        if let Some(parent) = target.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("creating {}: {}", parent.display(), e))?;
+            }
+        }
+        let target_resolved = resolve_target_path(target)?;
+        let source_resolved = resolve_target_path(source)?;
+        if same_path(&source_resolved, &target_resolved) {
+            return Err(format!(
+                "refusing to overwrite the source infobase {}: choose a copy target",
+                source.display()
+            ));
+        }
+        crate::core::persist::save_database_copy(&self.db, source, target)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Convenience: save a copy of the base into `dir` under the source file
+    /// name (e.g. `1Cv8.1CD`), creating the directory if needed. Returns the
+    /// written path. Refused (like [`Session::save_to`]) if that path is the
+    /// source infobase itself.
+    pub fn save_copy_to_dir(&self, dir: impl AsRef<Path>) -> Result<PathBuf, String> {
+        let source = self.source_base.as_deref().ok_or_else(|| {
+            "no source infobase: open the session from a real base \
+             (Session::open_base / CLONE1C_BASE) before saving"
+                .to_string()
+        })?;
+        let dir = dir.as_ref();
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("creating {}: {}", dir.display(), e))?;
+        let name = source
+            .file_name()
+            .ok_or_else(|| format!("source infobase has no file name: {}", source.display()))?;
+        let target = dir.join(name);
+        self.save_to(&target)?;
+        Ok(target)
     }
 
     /// Effective UI kind for the session (`""`, `docList`, `docItem`,
@@ -811,5 +910,98 @@ mod tests {
         assert_eq!(s.db.catalog_items("Номенклатура").len(), 1);
         assert_eq!(s.db.catalog_item("Номенклатура", "000000001").unwrap().description, "Товар А");
         assert_eq!(s.list.as_ref().unwrap().rows.len(), 1);
+    }
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> TempDir {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "clone1c-api-{}-{}-{}",
+                tag,
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            TempDir(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn real_base() -> Option<std::path::PathBuf> {
+        let path = std::path::PathBuf::from(r"C:\Users\victor\Documents\InfoBaseClone\1Cv8.1CD");
+        path.exists().then_some(path)
+    }
+
+    /// Temp copy of the real infobase plus a session opened from it.
+    fn open_temp_copy(tag: &str) -> Option<(TempDir, std::path::PathBuf, Session)> {
+        let real = real_base()?;
+        let dir = TempDir::new(tag);
+        let source = dir.0.join("source.1CD");
+        std::fs::copy(&real, &source).unwrap();
+        let session = Session::open_base(&source).unwrap();
+        Some((dir, source, session))
+    }
+
+    #[test]
+    fn save_to_writes_a_modified_document_into_a_copy() {
+        let Some((dir, _source, mut s)) = open_temp_copy("save") else {
+            return;
+        };
+        s.db.document_mut("Заказы", "000000001").unwrap().date = "01.02.2026 10:20:30".into();
+        s.db.document_mut("Заказы", "000000002").unwrap().posted = true;
+        let target = dir.0.join("copy.1CD");
+        s.save_to(&target).unwrap();
+        assert!(target.exists());
+
+        let reloaded = Session::open_base(&target).unwrap();
+        assert_eq!(
+            reloaded.db.document("Заказы", "000000001").unwrap().date,
+            "01.02.2026 10:20:30"
+        );
+        assert!(reloaded.db.document("Заказы", "000000002").unwrap().posted);
+    }
+
+    #[test]
+    fn save_to_refuses_to_overwrite_the_source_infobase() {
+        let Some((_dir, source, s)) = open_temp_copy("guard") else {
+            return;
+        };
+        let expected = std::fs::canonicalize(&source).unwrap();
+        assert_eq!(s.source_base(), Some(expected.as_path()));
+        let before = std::fs::read(&source).unwrap();
+        let err = s.save_to(&source).unwrap_err();
+        assert!(err.contains("refusing"), "{}", err);
+        assert_eq!(std::fs::read(&source).unwrap(), before);
+    }
+
+    #[test]
+    fn save_to_without_a_source_base_is_an_error() {
+        let dir = TempDir::new("no-source");
+        let s = Session::new();
+        assert!(s.source_base().is_none());
+        let target = dir.0.join("out.1CD");
+        let err = s.save_to(&target).unwrap_err();
+        assert!(err.contains("no source infobase"), "{}", err);
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn save_copy_to_dir_creates_the_directory_and_returns_the_path() {
+        let Some((dir, _source, s)) = open_temp_copy("copy-dir") else {
+            return;
+        };
+        let out = dir.0.join("nested").join("copy");
+        let written = s.save_copy_to_dir(&out).unwrap();
+        assert_eq!(written, out.join("source.1CD"));
+        let reloaded = Session::open_base(&written).unwrap();
+        assert_eq!(reloaded.db.documents("Заказы").len(), 2);
     }
 }

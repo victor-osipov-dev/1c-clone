@@ -4,6 +4,8 @@
 
 Статус по слоям и доказательствам: [`CHECKLIST.md`](CHECKLIST.md). Детали архитектуры: [`ARCHITECTURE-RUST.md`](ARCHITECTURE-RUST.md). Заметки по мере переноса: [`README-RUST.md`](README-RUST.md).
 
+Координация параллельной работы: [`TASKS.md`](TASKS.md) (кто что делает и что занято) и [`scripts/check_branches.ps1`](scripts/check_branches.ps1) (что лежит в ветках помимо `main`). План конфигуратора: [`CONFIGURATOR.md`](CONFIGURATOR.md).
+
 ## Как мы клонируем 1С (метод)
 
 1. **Источник истины — живой 1С.** Эталон: установленная учебная 8.3.27.1508 и копия её информационной базы. Оригинальная база никогда не изменяется: вся работа идёт на копии (`InfoBaseClone`).
