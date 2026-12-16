@@ -32,6 +32,7 @@
 - [~] `src/lang/debug.rs` (новый файл) + CHECKLIST «Отладчик языка»: модель отладчика (точки останова с условиями, StepInto/StepOver/StepOut, стек вызовов, снимок паузы, команды UI). `[claimed by victor]`
 - [~] `src/lang/ast.rs`, `src/lang/parser.rs`, `src/lang/interp.rs` + CHECKLIST «Отладчик языка»: позиции операторов в AST и трассировка исполнения (`DebugTrace`: строка, процедура, глубина, локальные переменные) для пошагового просмотра. `[claimed by victor]`
 - [~] `src/lang/ast.rs`, `src/lang/parser.rs`, `src/lang/interp.rs` + CHECKLIST «Клиент/серверный контекст, асинхронность»: `Асинх`-маркер процедур/функций в AST и выражение `Ждать` (синхронная модель исполнения). `[claimed by victor]`
+- [~] `src/lang/interp.rs`, `src/lang/tests_stdlib.rs` + CHECKLIST «Полная стандартная библиотека»: XMLСтрока/XMLЗначение, ЧислоПрописью, Дата(Год, Месяц, День, ...). `[claimed by victor]`
 - [~] `src/meta/external.rs`, `src/query/external.rs` (новые файлы) + CHECKLIST «COM-соединение, внешние источники данных»: схема внешних источников (COM/ODBC/HTTP), таблицы/поля, загрузка строк и запросы через СКД. `[claimed by victor]`
 - [~] `src/core/locks.rs` (новый файл) + CHECKLIST «Блокировки, журнал регистрации, последовательности»: менеджер управляемых блокировок (общие/исключительные, объект/запись, иерархия, владельцы). `[claimed by victor]`
 - [~] `src/core/eventlog.rs` (новый файл) + CHECKLIST «Блокировки, журнал регистрации, последовательности»: журнал регистрации (уровни, сеанс, объект, данные, комментарий; кольцевой буфер и фильтры). `[claimed by victor]`

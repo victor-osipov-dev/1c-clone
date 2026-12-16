@@ -55,6 +55,60 @@ fn server_cannot_call_client_routine() {
 }
 
 #[test]
+fn xml_serialization_and_number_in_words() {
+    let res = run_module(
+        r#"С = XMLСтрока("Текст");
+        Ч = XMLСтрока(123.5);
+        Ц = XMLСтрока(100);
+        Б = XMLСтрока(Истина);
+        Н = XMLСтрока(Неопределено);
+        Д = XMLСтрока(Дата(2026, 12, 16));
+        В1 = XMLЗначение("Число", "123.5");
+        В2 = XMLЗначение("Булево", "true");
+        В3 = XMLЗначение("Строка", "abc");
+        В4 = XMLЗначение("Дата", "2026-12-16T18:30:05");
+        В5 = XMLЗначение("НетТипа", "x");
+        П0 = ЧислоПрописью(0);
+        П1 = ЧислоПрописью(1);
+        П12 = ЧислоПрописью(12);
+        П21 = ЧислоПрописью(21);
+        П111 = ЧислоПрописью(111);
+        П1002 = ЧислоПрописью(1002);
+        ПБольшое = ЧислоПрописью(1234567);
+        ПМинус = ЧислоПрописью(-5);
+        ПДробь = ЧислоПрописью(42.9);
+        "#,
+    )
+    .expect("run stdlib module");
+
+    assert_eq!(res.globals["с"], Value::String("Текст".into()));
+    assert_eq!(res.globals["ч"], Value::String("123.5".into()));
+    assert_eq!(res.globals["ц"], Value::String("100".into()));
+    assert_eq!(res.globals["б"], Value::String("true".into()));
+    assert_eq!(res.globals["н"], Value::String(String::new()));
+    assert_eq!(res.globals["д"], Value::String("2026-12-16T00:00:00".into()));
+    assert_eq!(res.globals["в1"], Value::Number(123.5));
+    assert_eq!(res.globals["в2"], Value::Bool(true));
+    assert_eq!(res.globals["в3"], Value::String("abc".into()));
+    assert_eq!(res.globals["в4"], Value::Date("16.12.2026 18:30:05".into()));
+    assert_eq!(res.globals["в5"], Value::Undefined);
+    assert_eq!(res.globals["п0"], Value::String("ноль".into()));
+    assert_eq!(res.globals["п1"], Value::String("один".into()));
+    assert_eq!(res.globals["п12"], Value::String("двенадцать".into()));
+    assert_eq!(res.globals["п21"], Value::String("двадцать один".into()));
+    assert_eq!(res.globals["п111"], Value::String("сто одиннадцать".into()));
+    assert_eq!(res.globals["п1002"], Value::String("одна тысяча два".into()));
+    assert_eq!(
+        res.globals["пбольшое"],
+        Value::String(
+            "один миллион двести тридцать четыре тысячи пятьсот шестьдесят семь".into()
+        )
+    );
+    assert_eq!(res.globals["пминус"], Value::String("минус пять".into()));
+    assert_eq!(res.globals["пдробь"], Value::String("сорок два".into()));
+}
+
+#[test]
 fn await_expressions_and_async_marker() {
     let module = parse_module(
         "Асинх Функция Данные()\n\tВозврат Ждать 2 + 3;\nКонецФункции\nПроцедура Обычная()\nКонецПроцедуры",

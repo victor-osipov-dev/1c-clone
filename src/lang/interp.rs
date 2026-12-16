@@ -1415,11 +1415,26 @@ impl Interp {
                 }
                 other => Err(LangError::Runtime(format!("Число({}) не поддерживается", other))),
             },
-            "дата" | "date" => match arg(0) {
-                Value::Date(s) => Ok(Value::Date(s)),
-                Value::String(s) => Ok(parse_date_literal(&s)),
-                other => Err(LangError::Runtime(format!("Дата({}) не поддерживается", other))),
-            },
+            "дата" | "date" => {
+                if args.len() >= 3 {
+                    let part = |i: usize| {
+                        args.get(i).and_then(|v| v.as_number()).unwrap_or(0.0) as i64
+                    };
+                    return Ok(Value::Date(format_date_parts((
+                        part(0),
+                        part(1),
+                        part(2),
+                        part(3),
+                        part(4),
+                        part(5),
+                    ))));
+                }
+                match arg(0) {
+                    Value::Date(s) => Ok(Value::Date(s)),
+                    Value::String(s) => Ok(parse_date_literal(&s)),
+                    other => Err(LangError::Runtime(format!("Дата({}) не поддерживается", other))),
+                }
+            }
             "значениезаполнено" | "valueisfilled" => Ok(Value::Bool(arg(0).is_filled())),
             "стрдлина" | "strlen" => {
                 Ok(Value::Number(arg(0).to_1c_string().chars().count() as f64))
@@ -1592,6 +1607,16 @@ impl Interp {
             "стрзаканчиваетсяна" | "strendswith" => Ok(Value::Bool(
                 arg(0).to_1c_string().ends_with(&arg(1).to_1c_string()),
             )),
+            "xmlстрока" | "xmlstring" => Ok(Value::String(xml_string(&arg(0)))),
+            "xmlзначение" | "xmlvalue" => {
+                let type_name = arg(0).to_1c_string();
+                let text = arg(1).to_1c_string();
+                Ok(xml_value(&type_name, &text))
+            }
+            "числопрописью" | "numberinwords" => {
+                let number = arg(0).as_number().unwrap_or(0.0);
+                Ok(Value::String(number_in_words(number.trunc() as i64)))
+            }
             "типзнч" | "typeof" => Ok(Value::String(type_name(&arg(0)).to_string())),
             "булево" | "boolean" => Ok(Value::Bool(to_boolean(&arg(0)))),
             _ => Err(LangError::Runtime(format!("неизвестная функция: {}", name))),
@@ -3413,6 +3438,183 @@ fn str_template(template: &str, args: &[Value]) -> String {
 
 /// `СтрРазделить`: keeps empty pieces. Modeled: an empty separator returns a
 /// single-element array with the whole string.
+/// XML text presentation of a value (`XMLСтрока`): dates as ISO 8601,
+/// booleans as `true`/`false`, empty string for `Неопределено`/`NULL`.
+fn xml_string(value: &Value) -> String {
+    match value {
+        Value::Undefined | Value::Null => String::new(),
+        Value::Bool(b) => if *b { "true".into() } else { "false".into() },
+        Value::Number(n) => {
+            if n.fract() == 0.0 && n.is_finite() {
+                format!("{}", *n as i64)
+            } else {
+                format!("{}", n)
+            }
+        }
+        Value::String(s) => s.clone(),
+        Value::Date(_) => match date_arg_parts(value) {
+            Some((y, mo, d, h, mi, se)) => {
+                format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}", y, mo, d, h, mi, se)
+            }
+            None => value.to_1c_string(),
+        },
+        other => other.to_1c_string(),
+    }
+}
+
+/// Inverse of [`xml_string`] for the basic types (`XMLЗначение`).
+fn xml_value(type_name: &str, text: &str) -> Value {
+    match type_name.trim().to_lowercase().as_str() {
+        "строка" | "string" => Value::String(text.to_string()),
+        "число" | "number" => text
+            .trim()
+            .parse::<f64>()
+            .map(Value::Number)
+            .unwrap_or(Value::Undefined),
+        "булево" | "boolean" => Value::Bool(matches!(
+            text.trim().to_lowercase().as_str(),
+            "true" | "1" | "истина"
+        )),
+        "дата" | "date" => Value::Date(xml_date_to_display(text)),
+        _ => Value::Undefined,
+    }
+}
+
+/// `2026-12-16T18:30:05` -> `16.12.2026 18:30:05`.
+fn xml_date_to_display(text: &str) -> String {
+    let text = text.trim();
+    if let Some((date, time)) = text.split_once('T') {
+        let mut date_parts = date.split('-');
+        if let (Some(y), Some(mo), Some(d)) =
+            (date_parts.next(), date_parts.next(), date_parts.next())
+        {
+            let time = time.split('.').next().unwrap_or(time);
+            let mut time_parts = time.split(':');
+            let h: i64 = time_parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let mi: i64 = time_parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let se: i64 = time_parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            if let (Ok(y), Ok(mo), Ok(d)) =
+                (y.parse::<i64>(), mo.parse::<i64>(), d.parse::<i64>())
+            {
+                return format_date_parts((y, mo, d, h, mi, se));
+            }
+        }
+    }
+    text.to_string()
+}
+
+const UNITS_MASCULINE: [&str; 10] = [
+    "", "один", "два", "три", "четыре", "пять", "шесть", "семь", "восемь", "девять",
+];
+const UNITS_FEMININE: [&str; 10] = [
+    "", "одна", "две", "три", "четыре", "пять", "шесть", "семь", "восемь", "девять",
+];
+const TEENS: [&str; 10] = [
+    "десять",
+    "одиннадцать",
+    "двенадцать",
+    "тринадцать",
+    "четырнадцать",
+    "пятнадцать",
+    "шестнадцать",
+    "семнадцать",
+    "восемнадцать",
+    "девятнадцать",
+];
+const TENS: [&str; 10] = [
+    "", "", "двадцать", "тридцать", "сорок", "пятьдесят", "шестьдесят", "семьдесят",
+    "восемьдесят", "девяносто",
+];
+const HUNDREDS: [&str; 10] = [
+    "",
+    "сто",
+    "двести",
+    "триста",
+    "четыреста",
+    "пятьсот",
+    "шестьсот",
+    "семьсот",
+    "восемьсот",
+    "девятьсот",
+];
+
+fn plural<'a>(n: u32, one: &'a str, few: &'a str, many: &'a str) -> &'a str {
+    let n100 = n % 100;
+    if (11..=14).contains(&n100) {
+        return many;
+    }
+    match n % 10 {
+        1 => one,
+        2..=4 => few,
+        _ => many,
+    }
+}
+
+fn group_words(group: u32, feminine: bool) -> String {
+    let mut words: Vec<&str> = Vec::new();
+    let hundreds = (group / 100) as usize % 10;
+    if hundreds > 0 {
+        words.push(HUNDREDS[hundreds]);
+    }
+    let rest = group % 100;
+    if (10..20).contains(&rest) {
+        words.push(TEENS[(rest - 10) as usize]);
+    } else {
+        let tens = (rest / 10) as usize;
+        if tens > 0 {
+            words.push(TENS[tens]);
+        }
+        let units = (rest % 10) as usize;
+        if units > 0 {
+            words.push(if feminine {
+                UNITS_FEMININE[units]
+            } else {
+                UNITS_MASCULINE[units]
+            });
+        }
+    }
+    words.join(" ")
+}
+
+/// Russian number in words (`ЧислоПрописью`), masculine gender, integer part
+/// only (modeled restriction: no currency/format arguments yet).
+fn number_in_words(n: i64) -> String {
+    if n == 0 {
+        return "ноль".to_string();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if n < 0 {
+        parts.push("минус".to_string());
+    }
+    let mut rest = n.unsigned_abs();
+    let scales: [(&str, &str, &str, bool); 5] = [
+        ("", "", "", false),
+        ("тысяча", "тысячи", "тысяч", true),
+        ("миллион", "миллиона", "миллионов", false),
+        ("миллиард", "миллиарда", "миллиардов", false),
+        ("триллион", "триллиона", "триллионов", false),
+    ];
+    let mut groups: Vec<u32> = Vec::new();
+    while rest > 0 {
+        groups.push((rest % 1000) as u32);
+        rest /= 1000;
+    }
+    for (index, group) in groups.iter().enumerate().rev() {
+        if *group == 0 {
+            continue;
+        }
+        let (one, few, many, feminine) = scales[index.min(scales.len() - 1)];
+        let words = group_words(*group, feminine);
+        if !words.is_empty() {
+            parts.push(words);
+        }
+        if index > 0 {
+            parts.push(plural(*group, one, few, many).to_string());
+        }
+    }
+    parts.join(" ")
+}
+
 fn str_split(s: &str, sep: &str) -> Value {
     if sep.is_empty() {
         return Value::Array(vec![Value::String(s.to_string())]);
