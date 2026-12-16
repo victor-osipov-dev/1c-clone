@@ -37,6 +37,9 @@ pub enum Expr {
         op: UnOp,
         expr: Box<Expr>,
     },
+    /// `Ждать <expr>` / `Await <expr>`: result of an asynchronous call.
+    /// The interpreter is synchronous, so awaiting yields the value itself.
+    Await(Box<Expr>),
     Binary {
         op: BinOp,
         left: Box<Expr>,
@@ -173,6 +176,8 @@ pub struct FunctionDef {
     pub body: Vec<Stmt>,
     pub is_function: bool,
     pub exported: bool,
+    /// Declared with `Асинх`/`Async` (the interpreter runs it synchronously).
+    pub is_async: bool,
     /// Compilation directive declared before the routine, if any.
     pub directive: Option<RoutineDirective>,
 }

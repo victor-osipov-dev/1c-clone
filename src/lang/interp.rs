@@ -1038,6 +1038,7 @@ impl Interp {
                     ))),
                 }
             }
+            Expr::Await(inner) => self.eval(inner),
             Expr::Unary { op, expr } => {
                 let v = self.eval(expr)?;
                 match op {

@@ -9,6 +9,8 @@ pub struct Parser {
     pos: usize,
     /// Declaration line -> compilation directive of that routine.
     directives: BTreeMap<usize, RoutineDirective>,
+    /// `Асинх`/`Async` marker seen before the next routine.
+    pending_async: bool,
 }
 
 type PResult<T> = Result<T, String>;
@@ -19,6 +21,7 @@ impl Parser {
             tokens,
             pos: 0,
             directives: BTreeMap::new(),
+            pending_async: false,
         }
     }
 
@@ -129,6 +132,7 @@ impl Parser {
                 // accepted and ignored (execution is synchronous).
                 Tok::Ident(w) if matches!(w.to_lowercase().as_str(), "асинх" | "async") => {
                     self.advance();
+                    self.pending_async = true;
                 }
                 _ => {
                     let s = self.parse_stmt()?;
@@ -149,6 +153,7 @@ impl Parser {
 
     fn parse_function(&mut self) -> PResult<FunctionDef> {
         let directive = self.directives.get(&self.line()).copied();
+        let is_async = std::mem::take(&mut self.pending_async);
         let is_function = self.eat_kw(Kw::Function);
         if !is_function {
             self.expect_kw(Kw::Procedure)?;
@@ -187,6 +192,7 @@ impl Parser {
             body,
             is_function,
             exported,
+            is_async,
             directive,
         })
     }
@@ -446,6 +452,13 @@ impl Parser {
     }
 
     fn parse_unary(&mut self) -> PResult<Expr> {
+        if let Tok::Ident(word) = self.peek() {
+            if matches!(word.to_lowercase().as_str(), "ждать" | "await") {
+                self.advance();
+                let inner = self.parse_unary()?;
+                return Ok(Expr::Await(Box::new(inner)));
+            }
+        }
         match self.peek() {
             Tok::Minus => {
                 self.advance();

@@ -55,6 +55,32 @@ fn server_cannot_call_client_routine() {
 }
 
 #[test]
+fn await_expressions_and_async_marker() {
+    let module = parse_module(
+        "Асинх Функция Данные()\n\tВозврат Ждать 2 + 3;\nКонецФункции\nПроцедура Обычная()\nКонецПроцедуры",
+    )
+    .expect("parse module");
+    assert!(module.functions[0].is_async);
+    assert!(!module.functions[1].is_async);
+    assert!(matches!(
+        module.functions[0].body[0],
+        super::ast::Stmt::Located(_, _)
+    ));
+
+    let result = run_module(
+        "Асинх Функция Данные()\n\tВозврат Ждать 2 + 3;\nКонецФункции\nРезультат = Данные();",
+    )
+    .expect("run module");
+    assert_eq!(result.globals["результат"], Value::Number(5.0));
+
+    let result = run_module(
+        "Функция Значение()\n\tВозврат 7;\nКонецФункции\nРезультат = Ждать Значение();",
+    )
+    .expect("run module");
+    assert_eq!(result.globals["результат"], Value::Number(7.0));
+}
+
+#[test]
 fn trace_records_statements_lines_and_locals() {
     let trace = super::trace_module(
         "А = 1;\nПроцедура Удвоить(Значение)\n\tРезультат = Значение * 2;\n\tВозврат Результат;\nКонецПроцедуры\nБ = Удвоить(А);",
