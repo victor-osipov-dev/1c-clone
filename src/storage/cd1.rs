@@ -385,74 +385,9 @@ impl Cd1File {
         )
     }
 
-    fn page(&self, n: u32) -> Result<&[u8]> {
-        let start = n as usize * self.page_size as usize;
-        let end = start + self.page_size as usize;
-        if end > self.data.len() {
-            return Err(Cd1Error::Truncated);
-        }
-        Ok(&self.data[start..end])
-    }
-
     /// Read a database object whose pages are described by the header at `page`.
     pub fn read_object(&self, page_num: u32) -> Result<Vec<u8>> {
-        let header = self.page(page_num)?;
-        if header.len() < PAGE_HEADER_SIZE || header[0] != 0x1C || header[1] != 0xFD {
-            return Err(Cd1Error::BadSignature(header[..2.min(header.len())].to_vec()));
-        }
-        let fat_level = u16::from_le_bytes([header[2], header[3]]);
-        let length = u64::from_le_bytes([
-            header[16], header[17], header[18], header[19], header[20], header[21], header[22],
-            header[23],
-        ]) as usize;
-        let n_entries = (self.page_size as usize - PAGE_HEADER_SIZE) / 4;
-        let mut fat = Vec::with_capacity(n_entries);
-        for i in 0..n_entries {
-            let o = PAGE_HEADER_SIZE + i * 4;
-            fat.push(u32::from_le_bytes([
-                header[o],
-                header[o + 1],
-                header[o + 2],
-                header[o + 3],
-            ]));
-        }
-        let mut pages: Vec<u32> = Vec::new();
-        match fat_level {
-            0 => {
-                let need = (length + self.page_size as usize - 1) / self.page_size as usize;
-                pages.extend(fat.iter().take(need).copied());
-            }
-            1 => {
-                for ip in fat {
-                    if ip == 0 {
-                        break;
-                    }
-                    let buf = self.page(ip)?;
-                    for chunk in buf.chunks_exact(4) {
-                        let v = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                        if v == 0 {
-                            break;
-                        }
-                        pages.push(v);
-                    }
-                }
-            }
-            other => {
-                return Err(Cd1Error::BadValue(format!(
-                    "unsupported fat level {}",
-                    other
-                )))
-            }
-        }
-        let mut out = Vec::with_capacity(length);
-        for p in pages {
-            if out.len() >= length {
-                break;
-            }
-            out.extend_from_slice(self.page(p)?);
-        }
-        out.truncate(length);
-        Ok(out)
+        read_object_from(&self.data, self.page_size, page_num)
     }
 
     fn read_root_blob(&self, offset: usize) -> Result<Vec<u8>> {
@@ -612,6 +547,470 @@ impl Cd1File {
             _ => None,
         }
     }
+}
+
+fn page_at(data: &[u8], page_size: u32, n: u32) -> Result<&[u8]> {
+    let start = n as usize * page_size as usize;
+    let end = start + page_size as usize;
+    if end > data.len() {
+        return Err(Cd1Error::Truncated);
+    }
+    Ok(&data[start..end])
+}
+
+/// Page list of an object stored at `page_num` plus its declared byte length.
+fn object_page_list(data: &[u8], page_size: u32, page_num: u32) -> Result<(u16, usize, Vec<u32>)> {
+    let header = page_at(data, page_size, page_num)?;
+    if header.len() < PAGE_HEADER_SIZE || header[0] != 0x1C || header[1] != 0xFD {
+        return Err(Cd1Error::BadSignature(
+            header[..2.min(header.len())].to_vec(),
+        ));
+    }
+    let fat_level = u16::from_le_bytes([header[2], header[3]]);
+    let length = u64::from_le_bytes([
+        header[16], header[17], header[18], header[19], header[20], header[21], header[22],
+        header[23],
+    ]) as usize;
+    let n_entries = (page_size as usize - PAGE_HEADER_SIZE) / 4;
+    let mut fat = Vec::with_capacity(n_entries);
+    for i in 0..n_entries {
+        let o = PAGE_HEADER_SIZE + i * 4;
+        fat.push(u32::from_le_bytes([
+            header[o],
+            header[o + 1],
+            header[o + 2],
+            header[o + 3],
+        ]));
+    }
+    let mut pages: Vec<u32> = Vec::new();
+    match fat_level {
+        0 => {
+            let need = (length + page_size as usize - 1) / page_size as usize;
+            pages.extend(fat.iter().take(need).copied());
+        }
+        1 => {
+            for ip in fat {
+                if ip == 0 {
+                    break;
+                }
+                let buf = page_at(data, page_size, ip)?;
+                for chunk in buf.chunks_exact(4) {
+                    let v = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    if v == 0 {
+                        break;
+                    }
+                    pages.push(v);
+                }
+            }
+        }
+        other => {
+            return Err(Cd1Error::BadValue(format!(
+                "unsupported fat level {}",
+                other
+            )))
+        }
+    }
+    Ok((fat_level, length, pages))
+}
+
+fn read_object_from(data: &[u8], page_size: u32, page_num: u32) -> Result<Vec<u8>> {
+    let (_fat_level, length, pages) = object_page_list(data, page_size, page_num)?;
+    let mut out = Vec::with_capacity(length);
+    for p in pages {
+        if out.len() >= length {
+            break;
+        }
+        out.extend_from_slice(page_at(data, page_size, p)?);
+    }
+    out.truncate(length);
+    Ok(out)
+}
+
+/// Mutable copy of a `1Cv8.1CD` file used for write-back.
+///
+/// Only the *data objects* of existing tables are rewritten. New pages are
+/// appended at the end of the file and the header page count is updated;
+/// objects with FAT level 1 cannot grow (a clear error is returned) and
+/// indexes/blobs are left untouched (see the module-level limitations in the
+/// project docs).
+pub struct Cd1Writer {
+    data: Vec<u8>,
+    page_size: u32,
+    total_pages: u32,
+}
+
+impl Cd1Writer {
+    /// Clone the raw bytes of an opened file into a writable buffer.
+    pub fn new(file: &Cd1File) -> Cd1Writer {
+        let total_pages = (file.data.len() / file.page_size as usize) as u32;
+        Cd1Writer {
+            data: file.data.clone(),
+            page_size: file.page_size,
+            total_pages,
+        }
+    }
+
+    pub fn page_size(&self) -> u32 {
+        self.page_size
+    }
+
+    pub fn total_pages(&self) -> u32 {
+        self.total_pages
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.data
+    }
+
+    fn page(&self, n: u32) -> Result<&[u8]> {
+        page_at(&self.data, self.page_size, n)
+    }
+
+    fn page_mut(&mut self, n: u32) -> Result<&mut [u8]> {
+        let start = n as usize * self.page_size as usize;
+        let end = start + self.page_size as usize;
+        if end > self.data.len() {
+            return Err(Cd1Error::Truncated);
+        }
+        Ok(&mut self.data[start..end])
+    }
+
+    pub fn read_object(&self, page_num: u32) -> Result<Vec<u8>> {
+        read_object_from(&self.data, self.page_size, page_num)
+    }
+
+    /// Append `count` zero pages at the end of the file, updating the header
+    /// page count. Returns the new page numbers.
+    fn append_pages(&mut self, count: usize) -> Result<Vec<u32>> {
+        if self.data.len() != self.total_pages as usize * self.page_size as usize {
+            return Err(Cd1Error::BadValue(
+                "cannot append pages: file is not page aligned".into(),
+            ));
+        }
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            out.push(self.total_pages);
+            self.data
+                .resize(self.data.len() + self.page_size as usize, 0);
+            self.total_pages += 1;
+        }
+        self.data[0x0C..0x10].copy_from_slice(&self.total_pages.to_le_bytes());
+        Ok(out)
+    }
+
+    /// Replace the content of the object whose header lives at `page_num`.
+    ///
+    /// Existing data pages are reused when the new content fits; otherwise
+    /// new pages are appended. Only FAT level 0 objects are supported.
+    pub fn write_object(&mut self, page_num: u32, content: &[u8]) -> Result<()> {
+        let page_size = self.page_size as usize;
+        let header = self.page(page_num)?.to_vec();
+        if header.len() < PAGE_HEADER_SIZE || header[0] != 0x1C || header[1] != 0xFD {
+            return Err(Cd1Error::BadSignature(
+                header[..2.min(header.len())].to_vec(),
+            ));
+        }
+        let fat_level = u16::from_le_bytes([header[2], header[3]]);
+        if fat_level != 0 {
+            return Err(Cd1Error::BadValue(format!(
+                "writing an object with fat level {} is not supported (only level 0)",
+                fat_level
+            )));
+        }
+        let entries = (page_size - PAGE_HEADER_SIZE) / 4;
+        let mut existing = Vec::new();
+        for i in 0..entries {
+            let o = PAGE_HEADER_SIZE + i * 4;
+            let v = u32::from_le_bytes([
+                header[o],
+                header[o + 1],
+                header[o + 2],
+                header[o + 3],
+            ]);
+            if v == 0 {
+                break;
+            }
+            existing.push(v);
+        }
+        let needed = if content.is_empty() {
+            0
+        } else {
+            (content.len() + page_size - 1) / page_size
+        };
+        if needed > entries {
+            return Err(Cd1Error::BadValue(format!(
+                "object too large: {} pages but the header holds {} FAT entries",
+                needed, entries
+            )));
+        }
+        let pages: Vec<u32> = if needed <= existing.len() {
+            existing[..needed].to_vec()
+        } else {
+            let mut p = existing;
+            let extra = needed - p.len();
+            p.extend(self.append_pages(extra)?);
+            p
+        };
+        for (i, &p) in pages.iter().enumerate() {
+            let start = i * page_size;
+            let end = (start + page_size).min(content.len());
+            let dst = self.page_mut(p)?;
+            let n = end - start;
+            dst[..n].copy_from_slice(&content[start..end]);
+            for b in &mut dst[n..] {
+                *b = 0;
+            }
+        }
+        let h = self.page_mut(page_num)?;
+        h[16..24].copy_from_slice(&(content.len() as u64).to_le_bytes());
+        for i in 0..entries {
+            let o = PAGE_HEADER_SIZE + i * 4;
+            let v = pages.get(i).copied().unwrap_or(0);
+            h[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    pub fn save(&self, path: &std::path::Path) -> Result<()> {
+        std::fs::write(path, &self.data).map_err(|e| Cd1Error::Io(e.to_string()))
+    }
+
+    /// Rows of a table's data object, same layout as [`Cd1File::table_rows`].
+    pub fn table_rows(&self, table: &Cd1Table) -> Result<Vec<Cd1Row>> {
+        let data = self.read_object(table.data_page)?;
+        let rl = table.row_length;
+        if rl == 0 {
+            return Ok(Vec::new());
+        }
+        Ok(data
+            .chunks_exact(rl)
+            .map(|chunk| Cd1Row {
+                bytes: chunk.to_vec(),
+            })
+            .collect())
+    }
+
+    /// Serialize `rows` (all exactly `row_length` bytes) back into the table's
+    /// data object.
+    pub fn write_table_rows(&mut self, table: &Cd1Table, rows: &[Cd1Row]) -> Result<()> {
+        let mut content = Vec::with_capacity(rows.len() * table.row_length);
+        for row in rows {
+            if row.bytes.len() != table.row_length {
+                return Err(Cd1Error::BadValue(format!(
+                    "table {}: row length {} != {}",
+                    table.name,
+                    row.bytes.len(),
+                    table.row_length
+                )));
+            }
+            content.extend_from_slice(&row.bytes);
+        }
+        self.write_object(table.data_page, &content)
+    }
+
+    /// Encode `value` into `row` at the position of `field_name`.
+    pub fn set_row_value(
+        &self,
+        table: &Cd1Table,
+        row: &mut Cd1Row,
+        field_name: &str,
+        value: &Cd1Value,
+    ) -> Result<()> {
+        let field = table
+            .field(field_name)
+            .ok_or_else(|| Cd1Error::BadValue(format!("no field {}", field_name)))?;
+        let encoded = encode_field(field, value)?;
+        let start = field.data_offset;
+        let end = start + field.data_length;
+        if end > row.bytes.len() {
+            return Err(Cd1Error::Truncated);
+        }
+        row.bytes[start..end].copy_from_slice(&encoded);
+        Ok(())
+    }
+}
+
+/// Inverse of [`decode_field`]: produce exactly `field.data_length` bytes,
+/// including the optional NULL prefix byte.
+fn encode_field(field: &Cd1Field, value: &Cd1Value) -> Result<Vec<u8>> {
+    let mut out = vec![0u8; field.data_length];
+    let prefix = if field.null_exists { 1 } else { 0 };
+    if matches!(value, Cd1Value::Null) {
+        // NULL prefix stays 0; fields without a null flag are written as zeros.
+        return Ok(out);
+    }
+    if field.null_exists {
+        out[0] = 1;
+    }
+    let base = &mut out[prefix..];
+    match field.ftype {
+        FieldType::Binary => {
+            let Cd1Value::Binary(bytes) = value else {
+                return Err(Cd1Error::BadValue(format!(
+                    "{}: expected binary, got {:?}",
+                    field.name, value
+                )));
+            };
+            if bytes.len() > base.len() {
+                return Err(Cd1Error::BadValue(format!(
+                    "{}: {} bytes do not fit {}",
+                    field.name,
+                    bytes.len(),
+                    base.len()
+                )));
+            }
+            base[..bytes.len()].copy_from_slice(bytes);
+        }
+        FieldType::Bool => {
+            let Cd1Value::Bool(b) = value else {
+                return Err(Cd1Error::BadValue(format!(
+                    "{}: expected bool, got {:?}",
+                    field.name, value
+                )));
+            };
+            base[0] = *b as u8;
+        }
+        FieldType::Numeric => {
+            let n = match value {
+                Cd1Value::Number(n) => *n,
+                other => {
+                    return Err(Cd1Error::BadValue(format!(
+                        "{}: expected number, got {:?}",
+                        field.name, other
+                    )))
+                }
+            };
+            let encoded = encode_bcd(n, field)?;
+            if encoded.len() > base.len() {
+                return Err(Cd1Error::BadValue(format!(
+                    "{}: numeric encoding is {} bytes, field holds {}",
+                    field.name,
+                    encoded.len(),
+                    base.len()
+                )));
+            }
+            base[..encoded.len()].copy_from_slice(&encoded);
+        }
+        FieldType::TextVar => {
+            let Cd1Value::Text(s) = value else {
+                return Err(Cd1Error::BadValue(format!(
+                    "{}: expected text, got {:?}",
+                    field.name, value
+                )));
+            };
+            let units: Vec<u16> = s.encode_utf16().collect();
+            if 2 + units.len() * 2 > base.len() {
+                return Err(Cd1Error::BadValue(format!(
+                    "{}: text of {} chars does not fit {}",
+                    field.name,
+                    units.len(),
+                    (base.len() - 2) / 2
+                )));
+            }
+            base[0..2].copy_from_slice(&(units.len() as u16).to_le_bytes());
+            for (i, u) in units.iter().enumerate() {
+                base[2 + i * 2..4 + i * 2].copy_from_slice(&u.to_le_bytes());
+            }
+        }
+        FieldType::TextFixed => {
+            let Cd1Value::Text(s) = value else {
+                return Err(Cd1Error::BadValue(format!(
+                    "{}: expected text, got {:?}",
+                    field.name, value
+                )));
+            };
+            let units: Vec<u16> = s.encode_utf16().collect();
+            if units.len() * 2 > base.len() {
+                return Err(Cd1Error::BadValue(format!(
+                    "{}: text of {} chars does not fit {}",
+                    field.name,
+                    units.len(),
+                    base.len() / 2
+                )));
+            }
+            for (i, u) in units.iter().enumerate() {
+                base[i * 2..i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+            }
+        }
+        FieldType::Version => {
+            let Cd1Value::Version(v) = value else {
+                return Err(Cd1Error::BadValue(format!(
+                    "{}: expected version, got {:?}",
+                    field.name, value
+                )));
+            };
+            let parts: Vec<i32> = v
+                .split('.')
+                .map(|p| p.parse::<i32>().unwrap_or(0))
+                .collect();
+            for i in 0..4 {
+                let n = parts.get(i).copied().unwrap_or(0);
+                base[i * 4..i * 4 + 4].copy_from_slice(&n.to_le_bytes());
+            }
+        }
+        FieldType::Number64 | FieldType::Integer64 => {
+            if let Cd1Value::Blob(b) = value {
+                base[0..4].copy_from_slice(&b.chunk.to_le_bytes());
+                base[4..8].copy_from_slice(&b.size.to_le_bytes());
+            }
+        }
+        FieldType::DateTime => {
+            let Cd1Value::DateTime(dt) = value else {
+                return Err(Cd1Error::BadValue(format!(
+                    "{}: expected date, got {:?}",
+                    field.name, value
+                )));
+            };
+            let digits = format!(
+                "{:04}{:02}{:02}{:02}{:02}{:02}",
+                dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
+            );
+            for (i, pair) in digits.as_bytes().chunks(2).enumerate() {
+                let s = std::str::from_utf8(pair)
+                    .map_err(|_| Cd1Error::BadValue("date digits".into()))?;
+                base[i] = u8::from_str_radix(s, 16)
+                    .map_err(|_| Cd1Error::BadValue(format!("bad date digits {}", s)))?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Packed-BCD number: sign nibble (`1` positive, `0` negative), `length`
+/// decimal digits, zero pad to a whole number of bytes.
+fn encode_bcd(value: f64, field: &Cd1Field) -> Result<Vec<u8>> {
+    if !value.is_finite() {
+        return Err(Cd1Error::BadValue(format!(
+            "{}: non-finite number {}",
+            field.name, value
+        )));
+    }
+    let length = field.length as usize;
+    let precision = field.precision as usize;
+    let factor = 10f64.powi(precision as i32);
+    let scaled = (value.abs() * factor).round();
+    if scaled >= 10f64.powi(length as i32) {
+        return Err(Cd1Error::BadValue(format!(
+            "{}: number {} does not fit {} digits (precision {})",
+            field.name, value, length, precision
+        )));
+    }
+    let digits = format!("{:0width$}", scaled as u128, width = length);
+    let sign = if value < 0.0 && scaled != 0.0 { '0' } else { '1' };
+    let mut hex = format!("{}{}", sign, digits);
+    if hex.len() % 2 == 1 {
+        hex.push('0');
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_bytes().chunks(2) {
+        let s = std::str::from_utf8(pair)
+            .map_err(|_| Cd1Error::BadValue("bcd digits".into()))?;
+        out.push(
+            u8::from_str_radix(s, 16)
+                .map_err(|_| Cd1Error::BadValue(format!("bad bcd digits {}", s)))?,
+        );
+    }
+    Ok(out)
 }
 
 fn decode_field(field: &Cd1Field, buf: &[u8]) -> Result<Cd1Value> {
@@ -817,5 +1216,69 @@ mod tests {
             decode_field(&field, &buf).unwrap(),
             Cd1Value::Text("000".into())
         );
+    }
+
+    #[test]
+    fn encodes_values_back_to_field_bytes() {
+        let num = Cd1Field {
+            name: "N".into(),
+            ftype: FieldType::Numeric,
+            null_exists: false,
+            length: 10,
+            precision: 2,
+            case_sensitive: true,
+            data_offset: 0,
+            data_length: 6,
+        };
+        let encoded = encode_field(&num, &Cd1Value::Number(12345.67)).unwrap();
+        assert_eq!(encoded, vec![0x10, 0x00, 0x12, 0x34, 0x56, 0x70]);
+        assert_eq!(
+            decode_field(&num, &encoded).unwrap(),
+            Cd1Value::Number(12345.67)
+        );
+        let negative = encode_field(&num, &Cd1Value::Number(-1.5)).unwrap();
+        match decode_field(&num, &negative).unwrap() {
+            Cd1Value::Number(n) => assert!((n + 1.5).abs() < 1e-9),
+            other => panic!("unexpected {:?}", other),
+        }
+        assert!(encode_field(&num, &Cd1Value::Number(1e12)).is_err());
+
+        let date = Cd1Field {
+            name: "D".into(),
+            ftype: FieldType::DateTime,
+            null_exists: false,
+            length: 0,
+            precision: 0,
+            case_sensitive: true,
+            data_offset: 0,
+            data_length: 7,
+        };
+        let dt = DateTime {
+            year: 2026,
+            month: 12,
+            day: 15,
+            hour: 13,
+            minute: 19,
+            second: 13,
+        };
+        let encoded = encode_field(&date, &Cd1Value::DateTime(dt)).unwrap();
+        assert_eq!(decode_field(&date, &encoded).unwrap(), Cd1Value::DateTime(dt));
+
+        let text = Cd1Field {
+            name: "S".into(),
+            ftype: FieldType::TextVar,
+            null_exists: false,
+            length: 9,
+            precision: 0,
+            case_sensitive: true,
+            data_offset: 0,
+            data_length: 20,
+        };
+        let encoded = encode_field(&text, &Cd1Value::Text("000000123".into())).unwrap();
+        assert_eq!(
+            decode_field(&text, &encoded).unwrap(),
+            Cd1Value::Text("000000123".into())
+        );
+        assert!(encode_field(&text, &Cd1Value::Text("1234567890".into())).is_err());
     }
 }

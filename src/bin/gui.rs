@@ -7,11 +7,12 @@
 // column proportions 5.2/67.5/7.4/6.4/6.4/rest.
 use clone1c_rust::api::Session;
 use clone1c_rust::core::Value;
-use clone1c_rust::meta::ObjectKind;
+use clone1c_rust::meta::{Attribute, AttributeRole, Configuration, FormKind, MetadataObject, ObjectKind, TypeDef};
 use clone1c_rust::ui::kit::*;
 use clone1c_rust::ui::skin::*;
 use clone1c_rust::{fmt_money, fmt_num};
 use eframe::egui;
+use std::collections::HashSet;
 use std::path::Path;
 
 #[derive(Clone, Default)]
@@ -30,44 +31,204 @@ struct DocRowView {
     posted: bool,
 }
 
-// Designer (Configurator) tree: (text, level, icon_kind, has_expander)
-// icon_kind: 0=yellow (Конфигурация), 1=blue (catalogs/docs), 2=gray (others)
-const DESIGNER_TREE: &[(&str, u8, u8, bool)] = &[
-    ("Конфигурация", 0, 0, false),
-    ("Общие", 0, 2, false),
-    ("Константы", 0, 2, false),
-    ("Справочники", 0, 1, true),
-    ("Номенклатура", 1, 1, true),
-    ("Реквизиты", 2, 2, false),
-    ("Табличные части", 2, 2, false),
-    ("Формы", 2, 2, false),
-    ("Команды", 2, 2, false),
-    ("Макеты", 2, 2, false),
-    ("Документы", 0, 1, true),
-    ("Нумераторы", 1, 2, false),
-    ("Последовательности", 1, 2, false),
-    ("Заказы", 1, 1, true),
-    ("Реквизиты", 2, 2, false),
-    ("Табличные части", 2, 2, false),
-    ("Товары", 3, 2, false),
-    ("Формы", 2, 2, false),
-    ("Команды", 2, 2, false),
-    ("Макеты", 2, 2, false),
-    ("Журналы документов", 0, 2, false),
-    ("Перечисления", 0, 2, false),
-    ("Отчеты", 0, 2, false),
-    ("Обработки", 0, 2, false),
-    ("Планы видов характеристик", 0, 2, false),
-    ("Планы счетов", 0, 2, false),
-    ("Планы видов расчета", 0, 2, false),
-    ("Регистры сведений", 0, 2, false),
-    ("Регистры накопления", 0, 2, false),
-    ("Регистры бухгалтерии", 0, 2, false),
-    ("Регистры расчета", 0, 2, false),
-    ("Бизнес-процессы", 0, 2, false),
-    ("Задачи", 0, 2, false),
-    ("Внешние источники данных", 0, 2, false),
-];
+// ---- Configurator tree ------------------------------------------------------
+// The tree is rebuilt from the running configuration every frame; only the
+// expansion state is kept in the App. Rows are (key, label, level, icon, ...).
+const TREE_ROW_H: f32 = 19.0;
+
+#[derive(Clone)]
+struct DRow {
+    key: String,
+    label: String,
+    level: u8,
+    icon: u8, // 0=yellow (configuration), 1=blue (objects), 2=gray (details)
+    expandable: bool,
+    expanded: bool,
+}
+
+// Property panel content: section header, label/value row or a plain value.
+#[derive(Clone)]
+enum PLine {
+    Section(String),
+    Pair(String, String),
+    Note(String),
+}
+
+fn tree_text_x(level: u8) -> f32 {
+    match level {
+        0 => 48.0,
+        1 => 66.0,
+        2 => 91.0,
+        _ => 116.0 + (level as f32 - 3.0) * 20.0,
+    }
+}
+
+fn object_kind_label(k: &ObjectKind) -> &'static str {
+    match k {
+        ObjectKind::Catalog => "Справочник",
+        ObjectKind::Document => "Документ",
+        ObjectKind::Enumeration => "Перечисление",
+        ObjectKind::AccumulationRegister => "Регистр накопления",
+        ObjectKind::InformationRegister => "Регистр сведений",
+        ObjectKind::Report => "Отчет",
+        ObjectKind::DataProcessor => "Обработка",
+        ObjectKind::Constant => "Константа",
+    }
+}
+
+fn object_kind_branch(k: &ObjectKind) -> &'static str {
+    match k {
+        ObjectKind::Catalog => "Справочники",
+        ObjectKind::Document => "Документы",
+        ObjectKind::Enumeration => "Перечисления",
+        ObjectKind::AccumulationRegister => "Регистры накопления",
+        ObjectKind::InformationRegister => "Регистры сведений",
+        ObjectKind::Report => "Отчеты",
+        ObjectKind::DataProcessor => "Обработки",
+        ObjectKind::Constant => "Константы",
+    }
+}
+
+fn form_kind_label(k: FormKind) -> &'static str {
+    match k {
+        FormKind::List => "Форма списка",
+        FormKind::Item => "Форма элемента",
+        FormKind::Choice => "Форма выбора",
+    }
+}
+
+fn role_label(r: AttributeRole) -> &'static str {
+    match r {
+        AttributeRole::Attribute => "Реквизит",
+        AttributeRole::Dimension => "Измерение",
+        AttributeRole::Resource => "Ресурс",
+    }
+}
+
+/// 1C-style type name shown in the properties panel.
+fn type_name(t: &TypeDef) -> String {
+    match t {
+        TypeDef::String { length } => format!("Строка({})", length),
+        TypeDef::Number { length, precision } => format!("Число({},{})", length, precision),
+        TypeDef::Date => "Дата".into(),
+        TypeDef::Boolean => "Булево".into(),
+        TypeDef::Ref { object } => format!("Ссылка: {}", object),
+        TypeDef::Any => "Любой".into(),
+    }
+}
+
+fn push_attribute_lines(out: &mut Vec<PLine>, a: &Attribute) {
+    out.push(PLine::Section("Реквизит".into()));
+    out.push(PLine::Pair("Имя".into(), a.name.clone()));
+    out.push(PLine::Pair("Синоним".into(), a.synonym.clone()));
+    out.push(PLine::Pair("Тип".into(), type_name(&a.ty)));
+    out.push(PLine::Pair(
+        "Обязательный".into(),
+        if a.required { "Да" } else { "Нет" }.into(),
+    ));
+    out.push(PLine::Pair("Роль".into(), role_label(a.role).into()));
+}
+
+// One metadata object and its children (attributes, tabular sections, forms).
+fn push_object_rows(rows: &mut Vec<DRow>, obj: &MetadataObject, level: u8, ex: &HashSet<String>) {
+    let key = format!("obj:{}", obj.name);
+    let expandable = !(obj.attributes.is_empty() && obj.tabular_sections.is_empty() && obj.forms.is_empty());
+    let expanded = ex.contains(&key);
+    rows.push(DRow {
+        key: key.clone(),
+        label: obj.name.clone(),
+        level,
+        icon: 1,
+        expandable,
+        expanded,
+    });
+    if !expanded {
+        return;
+    }
+    let child = level + 1;
+    if !obj.attributes.is_empty() {
+        let gkey = format!("{}:attrs", key);
+        rows.push(DRow {
+            key: gkey.clone(),
+            label: "Реквизиты".into(),
+            level: child,
+            icon: 2,
+            expandable: true,
+            expanded: ex.contains(&gkey),
+        });
+        if ex.contains(&gkey) {
+            for a in &obj.attributes {
+                rows.push(DRow {
+                    key: format!("{}:attr:{}", key, a.name),
+                    label: a.name.clone(),
+                    level: child + 1,
+                    icon: 2,
+                    expandable: false,
+                    expanded: false,
+                });
+            }
+        }
+    }
+    if !obj.tabular_sections.is_empty() {
+        let gkey = format!("{}:tabs", key);
+        rows.push(DRow {
+            key: gkey.clone(),
+            label: "Табличные части".into(),
+            level: child,
+            icon: 2,
+            expandable: true,
+            expanded: ex.contains(&gkey),
+        });
+        if ex.contains(&gkey) {
+            for ts in &obj.tabular_sections {
+                let tkey = format!("{}:tab:{}", key, ts.name);
+                rows.push(DRow {
+                    key: tkey.clone(),
+                    label: ts.name.clone(),
+                    level: child + 1,
+                    icon: 2,
+                    expandable: !ts.attributes.is_empty(),
+                    expanded: ex.contains(&tkey),
+                });
+                if ex.contains(&tkey) {
+                    for a in &ts.attributes {
+                        rows.push(DRow {
+                            key: format!("{}:attr:{}", tkey, a.name),
+                            label: a.name.clone(),
+                            level: child + 2,
+                            icon: 2,
+                            expandable: false,
+                            expanded: false,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if !obj.forms.is_empty() {
+        let gkey = format!("{}:forms", key);
+        rows.push(DRow {
+            key: gkey.clone(),
+            label: "Формы".into(),
+            level: child,
+            icon: 2,
+            expandable: true,
+            expanded: ex.contains(&gkey),
+        });
+        if ex.contains(&gkey) {
+            for f in &obj.forms {
+                rows.push(DRow {
+                    key: format!("{}:form:{}", key, f.name),
+                    label: f.name.clone(),
+                    level: child + 1,
+                    icon: 2,
+                    expandable: false,
+                    expanded: false,
+                });
+            }
+        }
+    }
+}
 
 // Configurator object-editor pages (measured live, agent-a VM fnd_16)
 const CATALOG_PAGES: &[&str] = &[
@@ -496,9 +657,15 @@ struct App {
     close_confirm: bool,
     toast_lines: Option<(String, String, f64)>,
     mode_designer: bool,
-    designer_sel: usize,
+    designer_sel: String,
+    designer_expanded: HashSet<String>,
+    designer_scroll: f32,
+    designer_props: Option<String>,
+    props_scroll: f32,
+    designer_last_key: String,
     editor_open: bool,
     editor_is_catalog: bool,
+    editor_object: String,
     editor_page: usize,
     // "Еще" dropdown menus: 0=docList command bar, 1=docItem command bar,
     // 2=tabular-part toolbar. Only one can be open at a time (modal overlay).
@@ -568,9 +735,15 @@ impl Default for App {
             close_confirm: false,
             toast_lines: None,
             mode_designer: std::env::var("CLONE1C_MODE").ok().as_deref() == Some("designer"),
-            designer_sel: 0,
+            designer_sel: "root".into(),
+            designer_expanded: HashSet::from(["root".to_string()]),
+            designer_scroll: 0.0,
+            designer_props: None,
+            props_scroll: 0.0,
+            designer_last_key: String::new(),
             editor_open: false,
             editor_is_catalog: true,
+            editor_object: "Номенклатура".into(),
             editor_page: 0,
             menu: None,
             menu_scroll: 0.0,
@@ -1174,6 +1347,230 @@ impl App {
         }
     }
 
+    // Tree rows of the running configuration, filtered by the expand state.
+    fn designer_rows(&self) -> Vec<DRow> {
+        let cfg = &self.session.db.config;
+        let ex = &self.designer_expanded;
+        let mut rows = Vec::new();
+        let root_label = if cfg.synonym.is_empty() {
+            cfg.name.clone()
+        } else {
+            cfg.synonym.clone()
+        };
+        rows.push(DRow {
+            key: "root".into(),
+            label: root_label,
+            level: 0,
+            icon: 0,
+            expandable: true,
+            expanded: ex.contains("root"),
+        });
+        if !ex.contains("root") {
+            return rows;
+        }
+        // Fixed 1C order of configuration branches; empty branches are hidden.
+        let kinds = [
+            ObjectKind::Catalog,
+            ObjectKind::Document,
+            ObjectKind::Enumeration,
+            ObjectKind::AccumulationRegister,
+            ObjectKind::InformationRegister,
+            ObjectKind::Report,
+            ObjectKind::DataProcessor,
+            ObjectKind::Constant,
+        ];
+        for kind in &kinds {
+            let objs: Vec<&MetadataObject> =
+                cfg.objects.iter().filter(|o| &o.kind == kind).collect();
+            if objs.is_empty() {
+                continue;
+            }
+            let branch = object_kind_branch(kind);
+            let fkey = format!("folder:{}", branch);
+            rows.push(DRow {
+                key: fkey.clone(),
+                label: branch.into(),
+                level: 0,
+                icon: 1,
+                expandable: true,
+                expanded: ex.contains(&fkey),
+            });
+            if !ex.contains(&fkey) {
+                continue;
+            }
+            for obj in objs {
+                push_object_rows(&mut rows, obj, 1, ex);
+            }
+        }
+        rows
+    }
+
+    // Read-only property rows for a tree node key.
+    fn designer_props_lines(&self, key: &str) -> Vec<PLine> {
+        let cfg: &Configuration = &self.session.db.config;
+        let mut out = Vec::new();
+        if key == "root" {
+            out.push(PLine::Section("Конфигурация".into()));
+            out.push(PLine::Pair("Имя".into(), cfg.name.clone()));
+            out.push(PLine::Pair("Синоним".into(), cfg.synonym.clone()));
+            out.push(PLine::Pair("Версия".into(), cfg.version.clone()));
+            out.push(PLine::Pair("Объектов".into(), cfg.objects.len().to_string()));
+            if !cfg.subsystems.is_empty() {
+                out.push(PLine::Section("Подсистемы".into()));
+                for s in &cfg.subsystems {
+                    out.push(PLine::Note(s.clone()));
+                }
+            }
+            return out;
+        }
+        if let Some(branch) = key.strip_prefix("folder:") {
+            let n = cfg
+                .objects
+                .iter()
+                .filter(|o| object_kind_branch(&o.kind) == branch)
+                .count();
+            out.push(PLine::Section("Ветка дерева".into()));
+            out.push(PLine::Pair("Вид".into(), branch.to_string()));
+            out.push(PLine::Pair("Объектов".into(), n.to_string()));
+            return out;
+        }
+        let parts: Vec<&str> = key.split(':').collect();
+        if parts.first() != Some(&"obj") || parts.len() < 2 {
+            return out;
+        }
+        let Some(obj) = cfg.object(parts[1]) else {
+            return out;
+        };
+        match parts.get(2).copied() {
+            None => {
+                out.push(PLine::Section("Объект".into()));
+                out.push(PLine::Pair("Имя".into(), obj.name.clone()));
+                out.push(PLine::Pair("Синоним".into(), obj.synonym.clone()));
+                out.push(PLine::Pair("Вид".into(), object_kind_label(&obj.kind).into()));
+                if obj.posting {
+                    out.push(PLine::Pair("Проведение".into(), "Да".into()));
+                }
+                if obj.number_length > 0 {
+                    out.push(PLine::Pair("Длина номера".into(), obj.number_length.to_string()));
+                    out.push(PLine::Pair(
+                        "Автонумерация".into(),
+                        if obj.number_auto { "Да" } else { "Нет" }.into(),
+                    ));
+                }
+                if obj.periodic {
+                    out.push(PLine::Pair("Периодический".into(), "Да".into()));
+                }
+                out.push(PLine::Pair(
+                    "Модуль".into(),
+                    if obj.module.is_empty() {
+                        "нет".into()
+                    } else {
+                        format!("{} симв.", obj.module.chars().count())
+                    },
+                ));
+                if !obj.attributes.is_empty() {
+                    out.push(PLine::Section("Реквизиты".into()));
+                    for a in &obj.attributes {
+                        out.push(PLine::Pair(a.name.clone(), type_name(&a.ty)));
+                    }
+                }
+                if !obj.tabular_sections.is_empty() {
+                    out.push(PLine::Section("Табличные части".into()));
+                    for ts in &obj.tabular_sections {
+                        out.push(PLine::Pair(
+                            ts.name.clone(),
+                            format!("{} реквизит(ов)", ts.attributes.len()),
+                        ));
+                    }
+                }
+                if !obj.forms.is_empty() {
+                    out.push(PLine::Section("Формы".into()));
+                    for f in &obj.forms {
+                        out.push(PLine::Pair(f.name.clone(), form_kind_label(f.kind).into()));
+                    }
+                }
+            }
+            Some("attrs") => {
+                out.push(PLine::Section("Реквизиты".into()));
+                for a in &obj.attributes {
+                    out.push(PLine::Pair(a.name.clone(), type_name(&a.ty)));
+                }
+            }
+            Some("attr") => {
+                if let Some(a) = parts.get(3).and_then(|n| obj.attribute(n)) {
+                    push_attribute_lines(&mut out, a);
+                }
+            }
+            Some("tabs") => {
+                out.push(PLine::Section("Табличные части".into()));
+                for ts in &obj.tabular_sections {
+                    out.push(PLine::Pair(
+                        ts.name.clone(),
+                        format!("{} реквизит(ов)", ts.attributes.len()),
+                    ));
+                }
+            }
+            Some("tab") => {
+                if let Some(ts) = parts.get(3).and_then(|n| obj.tabular_section(n)) {
+                    if parts.get(4) == Some(&"attr") {
+                        if let Some(a) = parts.get(5).and_then(|n| ts.attribute(n)) {
+                            push_attribute_lines(&mut out, a);
+                        }
+                    } else {
+                        out.push(PLine::Section("Табличная часть".into()));
+                        out.push(PLine::Pair("Имя".into(), ts.name.clone()));
+                        out.push(PLine::Pair("Синоним".into(), ts.synonym.clone()));
+                        if !ts.attributes.is_empty() {
+                            out.push(PLine::Section("Реквизиты".into()));
+                            for a in &ts.attributes {
+                                out.push(PLine::Pair(a.name.clone(), type_name(&a.ty)));
+                            }
+                        }
+                    }
+                }
+            }
+            Some("forms") => {
+                out.push(PLine::Section("Формы".into()));
+                for f in &obj.forms {
+                    out.push(PLine::Pair(f.name.clone(), form_kind_label(f.kind).into()));
+                }
+            }
+            Some("form") => {
+                if let Some(f) = parts.get(3).and_then(|n| obj.forms.iter().find(|f| &f.name == n)) {
+                    out.push(PLine::Section("Форма".into()));
+                    out.push(PLine::Pair("Имя".into(), f.name.clone()));
+                    out.push(PLine::Pair("Вид".into(), form_kind_label(f.kind).into()));
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    // Open the measured object-editor window for the object owning the
+    // properties node (the editor is still the full "Основные" page window).
+    fn open_designer_editor(&mut self) {
+        let Some(key) = self.designer_props.clone() else {
+            return;
+        };
+        let Some(rest) = key.strip_prefix("obj:") else {
+            return;
+        };
+        let name = rest.split(':').next().unwrap_or(rest);
+        let info = self
+            .session
+            .db
+            .config
+            .object(name)
+            .map(|o| (o.name.clone(), o.kind == ObjectKind::Catalog));
+        if let Some((name, is_catalog)) = info {
+            self.editor_object = name;
+            self.editor_is_catalog = is_catalog;
+            self.editor_page = 0;
+            self.editor_open = true;
+        }
+    }
+
     fn draw_designer(&mut self, p: &egui::Painter, rect: egui::Rect, ctx: &egui::Context, pointer: Option<egui::Pos2>, clicked: bool, now: f64) {
         // Configurator shell, measured live in agent-a VM (1024x768 guest, absolute px)
         let x = rect.left();
@@ -1253,50 +1650,181 @@ impl App {
         let tree_h = (client_bottom - tree_top).max(0.0);
         let tree_body = egui::Rect::from_min_size(egui::pos2(x, tree_top), egui::vec2(250.0, tree_h));
         p.rect_filled(tree_body, 0.0, egui::Color32::WHITE);
-        let sel_fill = egui::Color32::from_rgb(111, 152, 207);
-        for (i, (name, level, kind, has_expander)) in DESIGNER_TREE.iter().enumerate() {
-            let row_top = tree_top + (i as f32) * 19.0;
-            if row_top >= client_bottom {
-                break;
+
+        // Rows come from the running configuration; only expansion is kept.
+        let rows = self.designer_rows();
+        let content_h = rows.len() as f32 * TREE_ROW_H;
+        let max_scroll = (content_h - tree_h).max(0.0);
+        if let Some(pt) = pointer {
+            if tree_body.contains(pt) {
+                let dy = ctx.input(|i| i.smooth_scroll_delta.y);
+                if dy != 0.0 {
+                    self.designer_scroll -= dy;
+                }
             }
-            let row_rect = egui::Rect::from_min_size(egui::pos2(x, row_top), egui::vec2(250.0, 19.0));
-            p.rect_filled(row_rect, 0.0, if i == self.designer_sel { sel_fill } else { egui::Color32::WHITE });
-            let text_x = x + match level {
-                0 => 48.0,
-                1 => 66.0,
-                2 => 91.0,
-                _ => 116.0,
-            };
-            if *has_expander {
+        }
+        self.designer_scroll = self.designer_scroll.clamp(0.0, max_scroll);
+
+        let sel_fill = egui::Color32::from_rgb(111, 152, 207);
+        let tp = p.with_clip_rect(tree_body);
+        for (i, row) in rows.iter().enumerate() {
+            let row_top = tree_top + (i as f32) * TREE_ROW_H - self.designer_scroll;
+            if row_top + TREE_ROW_H < tree_top || row_top > client_bottom {
+                continue;
+            }
+            let row_rect = egui::Rect::from_min_size(egui::pos2(x, row_top), egui::vec2(250.0, TREE_ROW_H));
+            if row.key == self.designer_sel {
+                tp.rect_filled(row_rect, 0.0, sel_fill);
+            }
+            let text_x = x + tree_text_x(row.level);
+            if row.expandable {
                 let exp = egui::Rect::from_min_size(egui::pos2(text_x - 40.0, row_top + 4.0), egui::vec2(10.0, 10.0));
-                p.rect_stroke(exp, 0.0, egui::Stroke::new(1.0, gray_dark), egui::StrokeKind::Inside);
-                p.line_segment(
+                tp.rect_stroke(exp, 0.0, egui::Stroke::new(1.0, gray_dark), egui::StrokeKind::Inside);
+                tp.line_segment(
                     [egui::pos2(exp.left() + 2.0, exp.center().y), egui::pos2(exp.right() - 2.0, exp.center().y)],
                     egui::Stroke::new(1.0, gray_dark),
                 );
+                if !row.expanded {
+                    tp.line_segment(
+                        [egui::pos2(exp.center().x, exp.top() + 2.0), egui::pos2(exp.center().x, exp.bottom() - 2.0)],
+                        egui::Stroke::new(1.0, gray_dark),
+                    );
+                }
             }
             let icon_rect = egui::Rect::from_min_size(egui::pos2(text_x - 20.0, row_top + 1.0), egui::vec2(16.0, 16.0));
-            let (icon_fill, icon_border) = match kind {
+            let (icon_fill, icon_border) = match row.icon {
                 0 => (egui::Color32::from_rgb(0xFF, 0xD7, 0x00), egui::Color32::from_rgb(0xB8, 0x96, 0x00)),
                 1 => (egui::Color32::from_rgb(0x5B, 0x8F, 0xD6), egui::Color32::from_rgb(0x2F, 0x5B, 0x94)),
                 _ => (egui::Color32::from_rgb(0xC8, 0xC8, 0xC8), gray_dark),
             };
-            p.rect_filled(icon_rect, 0.0, icon_fill);
-            p.rect_stroke(icon_rect, 0.0, egui::Stroke::new(1.0, icon_border), egui::StrokeKind::Inside);
-            text(p, text_x, row_top + 3.0, name, 13.0, egui::Color32::BLACK);
+            tp.rect_filled(icon_rect, 0.0, icon_fill);
+            tp.rect_stroke(icon_rect, 0.0, egui::Stroke::new(1.0, icon_border), egui::StrokeKind::Inside);
+            text(&tp, text_x, row_top + 3.0, &row.label, 13.0, egui::Color32::BLACK);
         }
         p.rect_stroke(tree_body, 0.0, egui::Stroke::new(1.0, BTN_BORDER_A0), egui::StrokeKind::Inside);
 
-        // vertical scrollbar x233-249 in tree body
+        // vertical scrollbar x233-249 in tree body (thumb proportional)
         let track = egui::Rect::from_min_size(egui::pos2(x + 233.0, tree_top), egui::vec2(16.0, tree_h));
         p.rect_filled(track, 0.0, egui::Color32::from_rgb(0xF0, 0xF0, 0xF0));
-        let thumb_h = tree_h / 3.0;
-        let thumb = egui::Rect::from_min_size(egui::pos2(x + 233.0, tree_top), egui::vec2(16.0, thumb_h));
+        let thumb_h = if max_scroll > 0.0 {
+            (tree_h * tree_h / content_h).clamp(24.0, tree_h)
+        } else {
+            tree_h
+        };
+        let thumb_y = tree_top
+            + if max_scroll > 0.0 {
+                (self.designer_scroll / max_scroll) * (tree_h - thumb_h)
+            } else {
+                0.0
+            };
+        let thumb = egui::Rect::from_min_size(egui::pos2(x + 233.0, thumb_y), egui::vec2(16.0, thumb_h));
         p.rect_filled(thumb, 0.0, egui::Color32::from_rgb(0xB5, 0xB5, 0xB5));
         p.rect_stroke(thumb, 0.0, egui::Stroke::new(1.0, gray_dark), egui::StrokeKind::Inside);
 
         // splitter cream x250-253 full client height
         p.rect_filled(egui::Rect::from_min_size(egui::pos2(x + 250.0, y + 98.0), egui::vec2(3.0, client_h)), 0.0, cream);
+
+        // ---- properties view of the selected configuration object ----------
+        let work_rect = egui::Rect::from_min_max(
+            egui::pos2(x + 253.0, y + 98.0),
+            egui::pos2(x + w, client_bottom),
+        );
+        let props_rect = work_rect.shrink2(egui::vec2(4.0, 4.0));
+        let mut props_close = egui::Rect::NOTHING;
+        let mut props_editor_btn = egui::Rect::NOTHING;
+        if let Some(pkey) = self.designer_props.clone() {
+            let label = rows
+                .iter()
+                .find(|r| r.key == pkey)
+                .map(|r| r.label.clone())
+                .unwrap_or_default();
+            let lines = self.designer_props_lines(&pkey);
+            p.rect_filled(props_rect, 0.0, egui::Color32::WHITE);
+            let hdr = egui::Rect::from_min_size(props_rect.min, egui::vec2(props_rect.width(), 21.0));
+            p.rect_filled(hdr, 0.0, egui::Color32::from_rgb(0xCC, 0xCC, 0xCC));
+            let title = if label.is_empty() {
+                "Свойства".to_string()
+            } else {
+                format!("Свойства: {}", label)
+            };
+            text(p, hdr.left() + 6.0, hdr.top() + 4.0, &title, 13.0, egui::Color32::BLACK);
+            props_close = egui::Rect::from_min_size(egui::pos2(hdr.right() - 21.0, hdr.top()), egui::vec2(21.0, 21.0));
+            p.text(props_close.center(), egui::Align2::CENTER_CENTER, "✕", egui::FontId::proportional(12.0), egui::Color32::BLACK);
+            props_editor_btn = egui::Rect::from_min_size(
+                egui::pos2(props_rect.left() + 6.0, props_rect.bottom() - 29.0),
+                egui::vec2(120.0, 23.0),
+            );
+            btn(p, props_editor_btn, "Редактор объекта", egui::Color32::WHITE, BTN_BORDER, false);
+            let body = egui::Rect::from_min_max(
+                egui::pos2(props_rect.left() + 1.0, hdr.bottom()),
+                egui::pos2(props_rect.right() - 1.0, props_editor_btn.top() - 3.0),
+            );
+            let pcontent_h = lines.len() as f32 * TREE_ROW_H;
+            let pmax = (pcontent_h - body.height()).max(0.0);
+            if let Some(pt) = pointer {
+                if body.contains(pt) {
+                    let dy = ctx.input(|i| i.smooth_scroll_delta.y);
+                    if dy != 0.0 {
+                        self.props_scroll -= dy;
+                    }
+                }
+            }
+            self.props_scroll = self.props_scroll.clamp(0.0, pmax);
+            let bp = p.with_clip_rect(body);
+            let label_w = 170.0;
+            for (i, line) in lines.iter().enumerate() {
+                let ly = body.top() + 2.0 + i as f32 * TREE_ROW_H - self.props_scroll;
+                if ly + TREE_ROW_H < body.top() || ly > body.bottom() {
+                    continue;
+                }
+                match line {
+                    PLine::Section(s) => {
+                        bp.rect_filled(
+                            egui::Rect::from_min_size(egui::pos2(body.left(), ly), egui::vec2(body.width(), TREE_ROW_H)),
+                            0.0,
+                            egui::Color32::from_rgb(0xF2, 0xF2, 0xF2),
+                        );
+                        // bold approximated by double-strike (same as tree header)
+                        text(&bp, body.left() + 6.0, ly + 3.0, s, 13.0, egui::Color32::BLACK);
+                        text(&bp, body.left() + 6.6, ly + 3.0, s, 13.0, egui::Color32::BLACK);
+                    }
+                    PLine::Pair(k, v) => {
+                        text(&bp, body.left() + 6.0, ly + 3.0, k, 13.0, egui::Color32::from_rgb(0x4D, 0x4D, 0x4D));
+                        text(&bp, body.left() + label_w, ly + 3.0, v, 13.0, egui::Color32::BLACK);
+                    }
+                    PLine::Note(s) => {
+                        text(&bp, body.left() + label_w, ly + 3.0, s, 13.0, egui::Color32::BLACK);
+                    }
+                }
+            }
+            if pmax > 0.0 {
+                let sb = egui::Rect::from_min_size(egui::pos2(props_rect.right() - 15.0, body.top()), egui::vec2(14.0, body.height()));
+                p.rect_filled(sb, 0.0, egui::Color32::from_rgb(0xF0, 0xF0, 0xF0));
+                let th = (body.height() * body.height() / pcontent_h).clamp(24.0, body.height());
+                let ty = body.top() + (self.props_scroll / pmax) * (body.height() - th);
+                let thumb = egui::Rect::from_min_size(egui::pos2(sb.left(), ty), egui::vec2(14.0, th));
+                p.rect_filled(thumb, 0.0, egui::Color32::from_rgb(0xB5, 0xB5, 0xB5));
+                p.rect_stroke(thumb, 0.0, egui::Stroke::new(1.0, gray_dark), egui::StrokeKind::Inside);
+            }
+            p.rect_stroke(props_rect, 0.0, egui::Stroke::new(1.0, BTN_BORDER_A0), egui::StrokeKind::Inside);
+        } else {
+            text(
+                p,
+                work_rect.left() + 16.0,
+                work_rect.top() + 16.0,
+                "Выберите объект в дереве конфигурации",
+                13.0,
+                egui::Color32::from_rgb(0x80, 0x80, 0x80),
+            );
+            text(
+                p,
+                work_rect.left() + 16.0,
+                work_rect.top() + 34.0,
+                "Двойной клик открывает свойства",
+                13.0,
+                egui::Color32::from_rgb(0x80, 0x80, 0x80),
+            );
+        }
 
         // status bar y=bottom-17 h17
         p.rect_filled(egui::Rect::from_min_size(egui::pos2(x, client_bottom), egui::vec2(w, 17.0)), 0.0, cream);
@@ -1325,8 +1853,12 @@ impl App {
             p.rect_filled(ed_rect, 0.0, ed_fill);
             // title bar h21
             p.rect_filled(egui::Rect::from_min_size(egui::pos2(edx, edy), egui::vec2(ed_w, 21.0)), 0.0, ed_gray);
-            let ed_title = if self.editor_is_catalog { "Справочник Номенклатура" } else { "Документ Заказы" };
-            text(p, edx + 6.0, edy + 4.0, ed_title, 13.0, egui::Color32::BLACK);
+            let ed_title = if self.editor_is_catalog {
+                format!("Справочник {}", self.editor_object)
+            } else {
+                format!("Документ {}", self.editor_object)
+            };
+            text(p, edx + 6.0, edy + 4.0, &ed_title, 13.0, egui::Color32::BLACK);
             for (off, glyph) in [(437.0, "−"), (458.0, "□"), (479.0, "✕")] {
                 let gr = egui::Rect::from_min_size(egui::pos2(edx + off, edy), egui::vec2(21.0, 21.0));
                 p.text(gr.center(), egui::Align2::CENTER_CENTER, glyph, egui::FontId::proportional(12.0), egui::Color32::BLACK);
@@ -1350,7 +1882,7 @@ impl App {
             }
             // Основные page fields (other pages blank)
             if self.editor_page == 0 {
-                let obj_name = if self.editor_is_catalog { "Номенклатура" } else { "Заказы" };
+                let obj_name = self.editor_object.as_str();
                 let blue = egui::Color32::from_rgb(83, 106, 194);
                 for (i, (label, off)) in EDITOR_FIELDS.iter().enumerate() {
                     text(p, edx + 191.0, edy + off + 3.0, label, 13.0, egui::Color32::BLACK);
@@ -1419,28 +1951,40 @@ impl App {
                 } else if pos.y >= y && pos.y < y + 23.0 && pos.x < x + w - 84.0 {
                     ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 } else if pos.x >= x && pos.x < x + 250.0 && pos.y >= tree_top && pos.y < client_bottom {
-                    let idx = ((pos.y - tree_top) / 19.0).floor() as i32;
-                    if idx >= 0 && (idx as usize) < DESIGNER_TREE.len() {
-                        let dbl = idx == self.last_row && (now - self.last_click) < 1.0;
-                        self.last_click = now;
-                        self.last_row = idx;
-                        self.designer_sel = idx as usize;
-                        if dbl {
-                            // indices in DESIGNER_TREE: 4=Номенклатура under Справочники, 13=Заказы under Документы
-                            match (idx, DESIGNER_TREE[idx as usize].0) {
-                                (4, "Номенклатура") => {
-                                    self.editor_is_catalog = true;
-                                    self.editor_page = 0;
-                                    self.editor_open = true;
-                                }
-                                (13, "Заказы") => {
-                                    self.editor_is_catalog = false;
-                                    self.editor_page = 0;
-                                    self.editor_open = true;
-                                }
-                                _ => {}
+                    let idx = ((pos.y - tree_top + self.designer_scroll) / TREE_ROW_H).floor() as i32;
+                    if idx >= 0 && (idx as usize) < rows.len() {
+                        let row = rows[idx as usize].clone();
+                        let text_x = x + tree_text_x(row.level);
+                        let row_top = tree_top + (idx as f32) * TREE_ROW_H - self.designer_scroll;
+                        let exp = egui::Rect::from_min_size(egui::pos2(text_x - 40.0, row_top + 4.0), egui::vec2(10.0, 10.0));
+                        if row.expandable && exp.contains(pos) {
+                            // expander triangle toggles children, keeps selection
+                            if self.designer_expanded.contains(&row.key) {
+                                self.designer_expanded.remove(&row.key);
+                            } else {
+                                self.designer_expanded.insert(row.key.clone());
+                            }
+                        } else {
+                            let dbl = row.key == self.designer_last_key && (now - self.last_click) < 1.0;
+                            self.last_click = now;
+                            self.designer_last_key = row.key.clone();
+                            self.designer_sel = row.key.clone();
+                            if self.designer_props.is_some() {
+                                self.designer_props = Some(row.key.clone());
+                                self.props_scroll = 0.0;
+                            }
+                            if dbl {
+                                // double click opens the properties view
+                                self.designer_props = Some(row.key.clone());
+                                self.props_scroll = 0.0;
                             }
                         }
+                    }
+                } else if self.designer_props.is_some() && props_rect.contains(pos) {
+                    if props_close.contains(pos) {
+                        self.designer_props = None;
+                    } else if props_editor_btn.contains(pos) {
+                        self.open_designer_editor();
                     }
                 }
             }
