@@ -6,6 +6,7 @@
 
 use super::FormModel;
 use crate::core::{Db, DbError, DocumentObject, TabularRow, Value};
+use crate::lang::{FormAction, FormEvent, FormListRow, FormModuleData, FormModuleOutcome};
 use crate::meta::ObjectKind;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -17,6 +18,8 @@ pub enum FormError {
     BadTable(String),
     BadRow(String),
     NoRecord,
+    /// Form module handler failed; the message starts with the handler name.
+    Module(String),
 }
 
 impl fmt::Display for FormError {
@@ -27,6 +30,7 @@ impl fmt::Display for FormError {
             FormError::BadTable(s) => write!(f, "bad table section: {}", s),
             FormError::BadRow(s) => write!(f, "bad table row: {}", s),
             FormError::NoRecord => write!(f, "no current record"),
+            FormError::Module(s) => write!(f, "form module error: {}", s),
         }
     }
 }
@@ -89,6 +93,10 @@ pub struct ItemForm {
     table_columns: BTreeMap<String, Vec<String>>,
     column_defaults: BTreeMap<String, BTreeMap<String, Value>>,
     snapshot: FormSnapshot,
+    /// Form module source (1C built-in language). Attached programmatically
+    /// with [`ItemForm::set_module_source`]: the demo `CONFIG` has no modules,
+    /// so extracting them from `CONFIG` stays a later slice.
+    module_source: String,
 }
 
 fn require_kind(db: &Db, name: &str, kind: ObjectKind) -> Result<(), FormError> {
@@ -174,6 +182,7 @@ impl ItemForm {
             marked: false,
             table_columns,
             column_defaults,
+            module_source: String::new(),
             snapshot: FormSnapshot {
                 number: String::new(),
                 date: String::new(),
@@ -220,6 +229,7 @@ impl ItemForm {
             marked: doc.marked,
             table_columns,
             column_defaults,
+            module_source: String::new(),
             snapshot: FormSnapshot {
                 number: String::new(),
                 date: String::new(),
@@ -256,6 +266,7 @@ impl ItemForm {
             marked: false,
             table_columns,
             column_defaults,
+            module_source: String::new(),
             snapshot: FormSnapshot {
                 number: String::new(),
                 date: String::new(),
@@ -307,6 +318,7 @@ impl ItemForm {
             marked: item.marked,
             table_columns,
             column_defaults,
+            module_source: String::new(),
             snapshot: FormSnapshot {
                 number: String::new(),
                 date: String::new(),
@@ -463,8 +475,132 @@ impl ItemForm {
         t
     }
 
+    // ---- Form module ------------------------------------------------------
+
+    /// Attach a form module (1C built-in language source). Empty or
+    /// whitespace-only source counts as no module.
+    pub fn set_module_source(&mut self, source: &str) {
+        self.module_source = source.to_string();
+    }
+
+    /// Attached form module source, if non-empty.
+    pub fn module_source(&self) -> Option<&str> {
+        if self.module_source.trim().is_empty() {
+            None
+        } else {
+            Some(self.module_source.as_str())
+        }
+    }
+
+    fn module_data(&self) -> FormModuleData {
+        let is_doc = self.model.object_kind == ObjectKind::Document;
+        let document = if is_doc {
+            Some(DocumentObject {
+                number: self.number.clone(),
+                date: self.date.clone(),
+                posted: self.posted,
+                written: !self.is_new,
+                marked: self.marked,
+                attrs: self.fields.clone(),
+                tabular: self.tables.clone(),
+            })
+        } else {
+            None
+        };
+        let catalog = if is_doc {
+            None
+        } else {
+            Some(self.fields.clone())
+        };
+        let mut fields = self.fields.clone();
+        if is_doc {
+            // Extra elements the UI shows for a document header.
+            fields.insert("Номер".into(), Value::String(self.number.clone()));
+            fields.insert("Дата".into(), Value::Date(self.date.clone()));
+            fields.insert("Проведен".into(), Value::Bool(self.posted));
+        }
+        FormModuleData {
+            object: self.object.clone(),
+            object_kind: self.model.object_kind.clone(),
+            document,
+            catalog,
+            fields,
+            tables: self.tables.clone(),
+            table_columns: self.table_columns.clone(),
+            list: None,
+        }
+    }
+
+    fn apply_module_outcome(&mut self, outcome: FormModuleOutcome) -> Result<(), FormError> {
+        if let Some(doc) = outcome.data.document {
+            self.number = doc.number;
+            self.date = doc.date;
+            self.posted = doc.posted;
+            self.marked = doc.marked;
+        }
+        for (name, value) in outcome.data.fields {
+            match name.as_str() {
+                "Номер" | "Дата" => self.set_field(&name, value)?,
+                "Проведен" => self.posted = value.truthy(),
+                _ if name == "Наименование" || self.model.attribute(&name).is_some() => {
+                    self.set_field(&name, value)?
+                }
+                // Elements that are not form attributes (labels, buttons,
+                // tables) are not applied.
+                _ => {}
+            }
+        }
+        self.tables = outcome.data.tables;
+        Ok(())
+    }
+
+    /// Run one form lifecycle event (`ПриСозданииНаСервере`, `ПриОткрытии`,
+    /// `ПриЗаписиНаСервере`). A handler that is not defined is a no-op.
+    pub fn run_event(&mut self, db: &Db, event: FormEvent) -> Result<(), FormError> {
+        if self.module_source().is_none() {
+            return Ok(());
+        }
+        let outcome = crate::lang::run_form_action(
+            db,
+            &self.module_source,
+            FormAction::Event(event),
+            self.module_data(),
+        )
+        .map_err(|e| FormError::Module(format!("{}: {}", event.handler_name(), e)))?;
+        self.apply_module_outcome(outcome)
+    }
+
+    /// Run `ПриСозданииНаСервере` then `ПриОткрытии`, in that order.
+    pub fn run_open_events(&mut self, db: &Db) -> Result<(), FormError> {
+        self.run_event(db, FormEvent::OnCreateAtServer)?;
+        self.run_event(db, FormEvent::OnOpen)
+    }
+
+    /// Run a form command handler by name (e.g. `Печать` for
+    /// `Процедура Печать(Команда)`); the handler receives a `Команда`
+    /// structure with `Имя`/`Name`. A missing handler is a no-op.
+    pub fn run_command(&mut self, db: &Db, name: &str) -> Result<(), FormError> {
+        if self.module_source().is_none() {
+            return Ok(());
+        }
+        let outcome = crate::lang::run_form_action(
+            db,
+            &self.module_source,
+            FormAction::Command(name),
+            self.module_data(),
+        )
+        .map_err(|e| FormError::Module(format!("{}: {}", name, e)))?;
+        self.apply_module_outcome(outcome)
+    }
+
     /// Save (insert or update) the record in `Db`.
+    ///
+    /// When a form module is attached, `ПриЗаписиНаСервере` runs first
+    /// (modeled at the start of the write): in 1C it runs inside the write
+    /// transaction after the object is written, but the net effect on the
+    /// stored data is the same, so its changes are persisted by this write.
     pub fn write(&mut self, db: &mut Db) -> Result<(), FormError> {
+        self.run_event(db, FormEvent::OnWriteAtServer)?;
         if self.model.object_kind == ObjectKind::Catalog {
             let description = self
                 .fields
@@ -607,6 +743,8 @@ pub struct ListForm {
     pub rows: Vec<ListRow>,
     pub selected: Option<usize>,
     pub filter: String,
+    /// Form module source; see [`ItemForm::set_module_source`].
+    module_source: String,
 }
 
 impl ListForm {
@@ -627,6 +765,7 @@ impl ListForm {
             rows: Vec::new(),
             selected: None,
             filter: String::new(),
+            module_source: String::new(),
         };
         form.refresh(db);
         Ok(form)
@@ -761,6 +900,100 @@ impl ListForm {
         self.selected = None;
         self.refresh(db);
         Ok(())
+    }
+
+    // ---- Form module ------------------------------------------------------
+
+    /// Attach a form module (1C built-in language source). Empty or
+    /// whitespace-only source counts as no module.
+    pub fn set_module_source(&mut self, source: &str) {
+        self.module_source = source.to_string();
+    }
+
+    /// Attached form module source, if non-empty.
+    pub fn module_source(&self) -> Option<&str> {
+        if self.module_source.trim().is_empty() {
+            None
+        } else {
+            Some(self.module_source.as_str())
+        }
+    }
+
+    fn module_data(&self) -> FormModuleData {
+        let list = Some(
+            self.rows
+                .iter()
+                .map(|r| FormListRow {
+                    key: r.key.clone(),
+                    date: r.date.clone(),
+                    description: r.description.clone(),
+                    posted: r.posted,
+                    marked: r.marked,
+                })
+                .collect(),
+        );
+        FormModuleData {
+            object: self.object.clone(),
+            object_kind: self.object_kind.clone(),
+            document: None,
+            catalog: None,
+            fields: BTreeMap::new(),
+            tables: BTreeMap::new(),
+            table_columns: BTreeMap::new(),
+            list,
+        }
+    }
+
+    fn apply_module_outcome(&mut self, outcome: FormModuleOutcome) -> Result<(), FormError> {
+        if let Some(rows) = outcome.data.list {
+            self.rows = rows
+                .into_iter()
+                .map(|r| ListRow {
+                    key: r.key,
+                    date: r.date,
+                    posted: r.posted,
+                    description: r.description,
+                    marked: r.marked,
+                })
+                .collect();
+        }
+        Ok(())
+    }
+
+    /// Run one form lifecycle event. A handler that is not defined is a no-op.
+    pub fn run_event(&mut self, db: &Db, event: FormEvent) -> Result<(), FormError> {
+        if self.module_source().is_none() {
+            return Ok(());
+        }
+        let outcome = crate::lang::run_form_action(
+            db,
+            &self.module_source,
+            FormAction::Event(event),
+            self.module_data(),
+        )
+        .map_err(|e| FormError::Module(format!("{}: {}", event.handler_name(), e)))?;
+        self.apply_module_outcome(outcome)
+    }
+
+    /// Run `ПриСозданииНаСервере` then `ПриОткрытии`, in that order.
+    pub fn run_open_events(&mut self, db: &Db) -> Result<(), FormError> {
+        self.run_event(db, FormEvent::OnCreateAtServer)?;
+        self.run_event(db, FormEvent::OnOpen)
+    }
+
+    /// Run a form command handler by name; see [`ItemForm::run_command`].
+    pub fn run_command(&mut self, db: &Db, name: &str) -> Result<(), FormError> {
+        if self.module_source().is_none() {
+            return Ok(());
+        }
+        let outcome = crate::lang::run_form_action(
+            db,
+            &self.module_source,
+            FormAction::Command(name),
+            self.module_data(),
+        )
+        .map_err(|e| FormError::Module(format!("{}: {}", name, e)))?;
+        self.apply_module_outcome(outcome)
     }
 }
 
@@ -1158,5 +1391,168 @@ mod tests {
             form2.apply_command("unknown", &mut db),
             Err(FormError::BadField(_))
         ));
+    }
+
+    // ---- Form module events and commands ----------------------------------
+
+    #[test]
+    fn on_create_at_server_sets_form_field() {
+        let db = demo_db();
+        let mut form = ItemForm::new_document(&db, "Заказы").unwrap();
+        form.set_module_source(
+            r#"
+            Процедура ПриСозданииНаСервере(Отказ)
+                Элементы.Комментарий = "Создано на сервере";
+            КонецПроцедуры
+            "#,
+        );
+        form.run_event(&db, FormEvent::OnCreateAtServer).unwrap();
+        assert_eq!(
+            form.fields.get("Комментарий"),
+            Some(&Value::String("Создано на сервере".into()))
+        );
+    }
+
+    #[test]
+    fn on_open_runs_after_create_and_reads_object() {
+        let db = demo_db();
+        let mut form = ItemForm::new_document(&db, "Заказы").unwrap();
+        form.set_module_source(
+            r#"
+            Процедура ПриСозданииНаСервере(Отказ)
+                Объект.Комментарий = "Создан";
+            КонецПроцедуры
+            Процедура ПриОткрытии(Отказ)
+                Элементы.Комментарий = Объект.Комментарий + " и открыт";
+            КонецПроцедуры
+            "#,
+        );
+        form.run_open_events(&db).unwrap();
+        assert_eq!(
+            form.fields.get("Комментарий"),
+            Some(&Value::String("Создан и открыт".into()))
+        );
+    }
+
+    #[test]
+    fn on_write_at_server_changes_are_persisted() {
+        let mut db = demo_db();
+        let mut form = ItemForm::new_document(&db, "Заказы").unwrap();
+        form.set_field("Дата", Value::String("15.12.2026 13:19:13".into()))
+            .unwrap();
+        form.set_module_source(
+            r#"
+            Процедура ПриЗаписиНаСервере(Отказ)
+                Объект.Комментарий = "Записано модулем";
+                Стр = Объект.Товары.Добавить();
+                Стр.Количество = 3;
+            КонецПроцедуры
+            "#,
+        );
+        form.write(&mut db).unwrap();
+        let stored = db.document("Заказы", &form.number).unwrap();
+        // The handler runs at the start of the write, so its changes are
+        // exactly what gets persisted.
+        assert_eq!(
+            stored.attrs.get("Комментарий"),
+            Some(&Value::String("Записано модулем".into()))
+        );
+        assert_eq!(stored.tabular_rows("Товары").len(), 1);
+        assert_eq!(
+            stored.tabular_rows("Товары")[0].get("Количество"),
+            Some(&Value::Number(3.0))
+        );
+        assert_eq!(
+            form.fields.get("Комментарий"),
+            Some(&Value::String("Записано модулем".into()))
+        );
+    }
+
+    #[test]
+    fn command_runs_and_modifies_form_data() {
+        let db = demo_db();
+        let mut form = ItemForm::new_document(&db, "Заказы").unwrap();
+        form.set_module_source(
+            r#"
+            Процедура Печать(Команда)
+                Элементы.Комментарий = "Напечатано";
+            КонецПроцедуры
+            "#,
+        );
+        form.run_command(&db, "Печать").unwrap();
+        assert_eq!(
+            form.fields.get("Комментарий"),
+            Some(&Value::String("Напечатано".into()))
+        );
+    }
+
+    #[test]
+    fn command_receives_its_name() {
+        let db = demo_db();
+        let mut form = ItemForm::new_document(&db, "Заказы").unwrap();
+        form.set_module_source(
+            r#"
+            Процедура Печать(Команда)
+                Элементы.Комментарий = "Команда: " + Команда.Имя;
+            КонецПроцедуры
+            "#,
+        );
+        form.run_command(&db, "Печать").unwrap();
+        assert_eq!(
+            form.fields.get("Комментарий"),
+            Some(&Value::String("Команда: Печать".into()))
+        );
+    }
+
+    #[test]
+    fn missing_handler_is_a_noop() {
+        let db = demo_db();
+        let mut form = ItemForm::new_document(&db, "Заказы").unwrap();
+        form.set_module_source(
+            r#"
+            Процедура ДругаяПроцедура()
+            КонецПроцедуры
+            "#,
+        );
+        form.run_event(&db, FormEvent::OnOpen).unwrap();
+        form.run_command(&db, "Печать").unwrap();
+        assert!(!form.dirty);
+        assert_eq!(form.fields.get("Комментарий"), Some(&Value::String(String::new())));
+    }
+
+    #[test]
+    fn handler_error_propagates_with_name() {
+        let db = demo_db();
+        let mut form = ItemForm::new_document(&db, "Заказы").unwrap();
+        form.set_module_source(
+            r#"
+            Процедура Печать(Команда)
+                ВызватьИсключение "boom";
+            КонецПроцедуры
+            "#,
+        );
+        match form.run_command(&db, "Печать") {
+            Err(FormError::Module(msg)) => {
+                assert!(msg.contains("Печать"), "handler name missing: {}", msg);
+                assert!(msg.contains("boom"), "cause missing: {}", msg);
+            }
+            other => panic!("expected a module error, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn list_form_open_event_reads_and_updates_list() {
+        let mut db = demo_db();
+        db.create_catalog_item("Номенклатура", "", "Товар").unwrap();
+        let mut list = ListForm::open(&db, "Номенклатура").unwrap();
+        list.set_module_source(
+            r#"
+            Процедура ПриОткрытии(Отказ)
+                Список[0].Наименование = "Изменено формой (" + Строка(Список.Количество()) + ")";
+            КонецПроцедуры
+            "#,
+        );
+        list.run_open_events(&db).unwrap();
+        assert_eq!(list.rows[0].description, "Изменено формой (1)");
     }
 }

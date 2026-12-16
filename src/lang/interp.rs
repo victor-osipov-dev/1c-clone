@@ -11,7 +11,7 @@
 //! Identifiers and builtins are matched case-insensitively (1C rule).
 
 use super::ast::*;
-use crate::core::{Db, DocumentObject, Ref, Value};
+use crate::core::{Db, DocumentObject, Ref, TabularRow, Value};
 use crate::meta::{MetadataObject, ObjectKind, TypeDef};
 use crate::query::QueryResult as EngineQueryResult;
 use std::collections::{BTreeMap, HashMap};
@@ -86,6 +86,86 @@ pub struct DocumentEventOutcome {
     pub document: DocumentObject,
     /// `Отказ` was set to a truthy value (always false for `ПриЗаписи`).
     pub cancel: bool,
+}
+
+/// Form module lifecycle event executed by the form runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormEvent {
+    /// `ПриСозданииНаСервере` / `OnCreateAtServer`.
+    OnCreateAtServer,
+    /// `ПриОткрытии` / `OnOpen`.
+    OnOpen,
+    /// `ПриЗаписиНаСервере` / `OnWriteAtServer`.
+    OnWriteAtServer,
+}
+
+impl FormEvent {
+    /// Russian 1C handler name (used in error messages).
+    pub fn handler_name(self) -> &'static str {
+        match self {
+            FormEvent::OnCreateAtServer => "ПриСозданииНаСервере",
+            FormEvent::OnOpen => "ПриОткрытии",
+            FormEvent::OnWriteAtServer => "ПриЗаписиНаСервере",
+        }
+    }
+
+    /// Accepted Russian and English handler names (matched case-insensitively).
+    fn aliases(self) -> &'static [&'static str] {
+        match self {
+            FormEvent::OnCreateAtServer => &["ПриСозданииНаСервере", "OnCreateAtServer"],
+            FormEvent::OnOpen => &["ПриОткрытии", "OnOpen"],
+            FormEvent::OnWriteAtServer => &["ПриЗаписиНаСервере", "OnWriteAtServer"],
+        }
+    }
+}
+
+/// What a form module run executes: a lifecycle event or a named command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormAction<'a> {
+    Event(FormEvent),
+    /// Command handler name (e.g. `Печать`); the handler receives `Команда`.
+    Command(&'a str),
+}
+
+/// One row of a list form's main attribute (`Список`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FormListRow {
+    pub key: String,
+    pub date: String,
+    pub description: String,
+    pub posted: bool,
+    pub marked: bool,
+}
+
+/// Form data exchanged with a form module run.
+///
+/// `fields` and `tables` back the `Элементы` map, `document`/`catalog` back the
+/// main attribute `Объект` of an item form, and `list` backs `Список` of a list
+/// form. After the run the same structure carries the values the module left.
+#[derive(Debug, Clone)]
+pub struct FormModuleData {
+    /// Metadata object name of the main attribute ("Заказы", "Номенклатура").
+    pub object: String,
+    pub object_kind: ObjectKind,
+    /// Main attribute of a document item form.
+    pub document: Option<DocumentObject>,
+    /// Main attribute fields of a catalog item form.
+    pub catalog: Option<BTreeMap<String, Value>>,
+    /// Scalar form elements (`Элементы.<name>`).
+    pub fields: BTreeMap<String, Value>,
+    /// Tabular sections (`Элементы.<name>`).
+    pub tables: BTreeMap<String, Vec<TabularRow>>,
+    /// Column names per tabular section (for non-document forms).
+    pub table_columns: BTreeMap<String, Vec<String>>,
+    /// Rows of a list form (`Список`).
+    pub list: Option<Vec<FormListRow>>,
+}
+
+/// Form state after a module run plus the messages the module printed.
+#[derive(Debug, Clone)]
+pub struct FormModuleOutcome {
+    pub data: FormModuleData,
+    pub output: Vec<String>,
 }
 
 enum Flow {
@@ -359,6 +439,201 @@ impl Interp {
             *db = working;
         }
         Ok(DocumentEventOutcome { document, cancel })
+    }
+
+    /// Run one form module lifecycle event or command for a logical form.
+    ///
+    /// The module context exposes `Элементы` (a structure of form element
+    /// names), the main attribute `Объект` (a document object for document item
+    /// forms, a field structure for catalog item forms) or `Список` (a value
+    /// table for list forms), and `ЭтотОбъект`/`ThisObject` (a structure with
+    /// all three). A command handler receives a `Команда` structure with
+    /// `Имя`/`Name` and `Заголовок`/`Title`.
+    ///
+    /// The module body runs before the handler (modeled: in 1C it runs once
+    /// when the module is first executed; every event here uses a fresh
+    /// interpreter, so module variables do not persist between events). A
+    /// handler that is not defined is a no-op. The main attribute and the
+    /// `Элементы` values are read back after the run; a changed element wins
+    /// over a changed main-attribute field of the same name.
+    ///
+    /// The `Db` context is read-only: queries work, but data writes from the
+    /// handler raise a runtime error (the form writes through its own methods).
+    pub fn run_form_action(
+        db: &Db,
+        module_source: &str,
+        action: FormAction,
+        data: FormModuleData,
+    ) -> Result<FormModuleOutcome, LangError> {
+        let module = super::parser::parse_module(module_source).map_err(LangError::Parse)?;
+        let mut interp = Interp::new();
+        interp.db = Some(db.clone());
+        interp.db_writable = false;
+
+        // Main attribute: Объект for item forms, Список for list forms.
+        let mut doc_id = None;
+        let mut list_id = None;
+        let main_value = if let Some(doc) = &data.document {
+            let meta = db.config.object(&data.object).cloned().ok_or_else(|| {
+                LangError::Runtime(format!("объект метаданных не найден: {}", data.object))
+            })?;
+            let id = interp.register_document_state(&meta, doc);
+            doc_id = Some(id);
+            Value::DocumentObject(id)
+        } else if let Some(fields) = &data.catalog {
+            Value::Structure(fields.clone())
+        } else if let Some(rows) = &data.list {
+            let (columns, vt_rows) = list_value_table(rows);
+            let id = interp.value_tables.len();
+            interp.value_tables.push(ValueTableState {
+                columns,
+                rows: vt_rows,
+            });
+            list_id = Some(id);
+            Value::ValueTable(id)
+        } else {
+            Value::Undefined
+        };
+
+        // Элементы: scalar fields plus tabular sections. Document tabular
+        // sections are the same objects as the main attribute's sections.
+        let mut elements = data.fields.clone();
+        for section in data.tables.keys() {
+            let value = match doc_id {
+                Some(id) => {
+                    let sid = interp.tab_sections.len();
+                    interp.tab_sections.push(TabularSectionState {
+                        doc_id: id,
+                        section: section.clone(),
+                    });
+                    Value::TabularSection(sid)
+                }
+                None => {
+                    let columns = data.table_columns.get(section).cloned().unwrap_or_default();
+                    let rows = data.tables.get(section).cloned().unwrap_or_default();
+                    let id = interp.value_tables.len();
+                    interp.value_tables.push(ValueTableState { columns, rows });
+                    Value::ValueTable(id)
+                }
+            };
+            elements.insert(section.clone(), value);
+        }
+        if let Some(id) = list_id {
+            elements.insert("Список".to_string(), Value::ValueTable(id));
+        }
+        let initial_elements = elements.clone();
+        let elements_value = Value::Structure(elements);
+        let list_value = list_id.map(Value::ValueTable).unwrap_or(Value::Undefined);
+        let mut this_object = BTreeMap::new();
+        this_object.insert("Объект".to_string(), main_value.clone());
+        this_object.insert("Список".to_string(), list_value.clone());
+        this_object.insert("Элементы".to_string(), elements_value.clone());
+
+        for (name, value) in [
+            ("Объект", main_value),
+            ("Список", list_value),
+            ("Элементы", elements_value),
+            ("ЭтотОбъект", Value::Structure(this_object.clone())),
+            ("ThisObject", Value::Structure(this_object)),
+        ] {
+            interp.frames[0].insert(norm(name), value);
+        }
+
+        for f in &module.functions {
+            interp.funcs.insert(norm(&f.name), f.clone());
+        }
+        for v in &module.vars {
+            interp.frames[0].entry(norm(v)).or_insert(Value::Undefined);
+        }
+        match interp.exec_block(&module.body)? {
+            Flow::None | Flow::Return(_) => {}
+            Flow::Break | Flow::Continue => {
+                return Err(LangError::Runtime("Прервать/Продолжить вне цикла".into()))
+            }
+        }
+
+        // Locate the handler (event aliases or the command name).
+        let handler = match action {
+            FormAction::Event(event) => event
+                .aliases()
+                .iter()
+                .find_map(|name| interp.funcs.get(&norm(name)).cloned())
+                .map(|f| (event.handler_name().to_string(), f)),
+            FormAction::Command(name) => interp
+                .funcs
+                .get(&norm(name))
+                .cloned()
+                .map(|f| (name.to_string(), f)),
+        };
+
+        if let Some((_, f)) = handler {
+            let mut args = Vec::new();
+            if let FormAction::Command(name) = action {
+                let mut command = BTreeMap::new();
+                command.insert("Имя".to_string(), Value::String(name.to_string()));
+                command.insert("Name".to_string(), Value::String(name.to_string()));
+                command.insert("Заголовок".to_string(), Value::String(name.to_string()));
+                command.insert("Title".to_string(), Value::String(name.to_string()));
+                args.push(Value::Structure(command));
+            }
+            let mut frame = HashMap::new();
+            for (i, p) in f.params.iter().enumerate() {
+                frame.insert(norm(p), args.get(i).cloned().unwrap_or(Value::Undefined));
+            }
+            interp.frames.push(frame);
+            let result = interp.exec_block(&f.body);
+            interp.frames.pop();
+            result?;
+        }
+
+        let mut out = data;
+        // Main attribute changes first ...
+        if let Some(id) = doc_id {
+            let doc = interp.document_state_to_object(id)?;
+            for (k, v) in &doc.attrs {
+                out.fields.insert(k.clone(), v.clone());
+            }
+            // Keep the form rows untouched unless the handler changed them.
+            if doc.tabular != out.tables {
+                out.tables = doc.tabular.clone();
+            }
+            out.document = Some(doc);
+        } else if let Some(initial) = &out.catalog {
+            if let Some(Value::Structure(s)) = interp.get_var("Объект") {
+                for (k, v) in &s {
+                    if initial.get(k) != Some(v) {
+                        out.fields.insert(k.clone(), v.clone());
+                    }
+                }
+                out.catalog = Some(s);
+            }
+        }
+        // ... then element changes (an element edit wins over the attribute).
+        if let Some(Value::Structure(elements)) = interp.get_var("Элементы") {
+            for (name, value) in elements {
+                match value {
+                    Value::ValueTable(id)
+                        if matches!(initial_elements.get(&name), Some(Value::ValueTable(_))) =>
+                    {
+                        if let Some(table) = interp.value_tables.get(id) {
+                            out.tables.insert(name, table.rows.clone());
+                        }
+                    }
+                    value => {
+                        if initial_elements.get(&name) != Some(&value) {
+                            out.fields.insert(name, value);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(id) = list_id {
+            if let Some(table) = interp.value_tables.get(id) {
+                out.list = Some(table_rows_to_list(&table.columns, &table.rows));
+            }
+        }
+        let output = std::mem::take(&mut interp.output);
+        Ok(FormModuleOutcome { data: out, output })
     }
 
     // ---- Variable access --------------------------------------------------
@@ -2547,6 +2822,70 @@ impl Interp {
 
 fn names_eq(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
+}
+
+/// Columns of a list form's `Список` value table. Both catalog and document
+/// spellings are present so a module can use `Код`/`Наименование` or
+/// `Номер`/`Комментарий` uniformly.
+const LIST_COLUMNS: [&str; 7] = [
+    "Код",
+    "Наименование",
+    "Номер",
+    "Дата",
+    "Проведен",
+    "ПометкаУдаления",
+    "Комментарий",
+];
+
+fn list_value_table(rows: &[FormListRow]) -> (Vec<String>, Vec<BTreeMap<String, Value>>) {
+    let columns: Vec<String> = LIST_COLUMNS.iter().map(|c| c.to_string()).collect();
+    let vt_rows = rows
+        .iter()
+        .map(|r| {
+            let mut row = BTreeMap::new();
+            row.insert("Код".to_string(), Value::String(r.key.clone()));
+            row.insert("Номер".to_string(), Value::String(r.key.clone()));
+            row.insert("Наименование".to_string(), Value::String(r.description.clone()));
+            row.insert("Комментарий".to_string(), Value::String(r.description.clone()));
+            row.insert("Дата".to_string(), Value::Date(r.date.clone()));
+            row.insert("Проведен".to_string(), Value::Bool(r.posted));
+            row.insert("ПометкаУдаления".to_string(), Value::Bool(r.marked));
+            row
+        })
+        .collect();
+    (columns, vt_rows)
+}
+
+fn table_rows_to_list(
+    columns: &[String],
+    rows: &[BTreeMap<String, Value>],
+) -> Vec<FormListRow> {
+    let get = |row: &BTreeMap<String, Value>, name: &str| -> Value {
+        columns
+            .iter()
+            .find(|c| names_eq(c, name))
+            .and_then(|c| row.get(c).cloned())
+            .unwrap_or(Value::Undefined)
+    };
+    rows.iter()
+        .map(|row| {
+            let mut key = get(row, "Код");
+            if matches!(key, Value::Undefined | Value::Null) {
+                key = get(row, "Номер");
+            }
+            let mut description = get(row, "Наименование");
+            if matches!(description, Value::Undefined | Value::Null) {
+                description = get(row, "Комментарий");
+            }
+            FormListRow {
+                key: key.to_1c_string(),
+                date: get(row, "Дата").to_1c_string(),
+                description: description.to_1c_string(),
+                posted: get(row, "Проведен").truthy(),
+                marked: get(row, "ПометкаУдаления").truthy(),
+            }
+        })
+        .collect()
 }
 
 fn lookup_attr<'a>(attrs: &'a BTreeMap<String, Value>, name: &str) -> Option<&'a Value> {
