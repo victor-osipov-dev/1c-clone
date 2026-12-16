@@ -6,7 +6,9 @@
 // the real infobase via core::persist::load_from_cd1 and use that Db snapshot
 // for every fresh enterprise.open; otherwise sessions use demo_configuration.
 use clone1c_rust::api::{self, Session};
+use clone1c_rust::apply_config::ApplyReport;
 use clone1c_rust::core::Db;
+use clone1c_rust::designer::Project;
 use clone1c_rust::jesc;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -54,6 +56,130 @@ fn query_get(q: &str, key: &str) -> String {
     String::new()
 }
 
+/// Position of the blank line separating HTTP headers from the body.
+fn header_end(data: &[u8]) -> Option<usize> {
+    data.windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .or_else(|| data.windows(2).position(|w| w == b"\n\n").map(|p| p + 1))
+}
+
+/// Value of the `Content-Length` header, if present.
+fn content_length(head: &str) -> usize {
+    for line in head.lines() {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                return value.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    0
+}
+
+/// Read one HTTP request (headers plus the announced body).
+fn read_request(stream: &mut TcpStream) -> String {
+    let mut data: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => data.extend_from_slice(&buf[..n]),
+            Err(_) => break,
+        }
+        if let Some(end) = header_end(&data) {
+            let head = String::from_utf8_lossy(&data[..end]);
+            let body_start = if data.get(end..end + 2) == Some(b"\r\n") {
+                end + 4
+            } else {
+                end + 2
+            };
+            if data.len() >= body_start + content_length(&head) {
+                break;
+            }
+        } else if data.len() > (1 << 20) {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&data).into_owned()
+}
+
+/// Minimal reader for a JSON string member (`{"key": "value"}`).
+///
+/// The headless server has no JSON dependency; this understands escapes
+/// (`\"`, `\\`, `\/`, `\n`, `\r`, `\t` and `\uXXXX`) which is enough for the
+/// `{"project": "<path>"}` bodies of the designer endpoints.
+fn json_string(body: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{}\"", key);
+    let start = body.find(&needle)? + needle.len();
+    let rest = &body[start..];
+    let colon = rest.find(':')?;
+    let rest = rest[colon + 1..].trim_start();
+    let mut chars = rest.strip_prefix('"')?.chars();
+    let mut out = String::new();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    if let Some(ch) = u32::from_str_radix(&hex, 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                    {
+                        out.push(ch);
+                    }
+                }
+                other => out.push(other),
+            },
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+fn json_error(message: &str) -> String {
+    format!("{{\"ok\":false,\"error\":{}}}", jesc(message))
+}
+
+/// JSON report of an applied configuration (names plus `[name, rows]` pairs of
+/// the migration plan).
+fn report_json(report: &ApplyReport) -> String {
+    fn names(items: &[String]) -> String {
+        items
+            .iter()
+            .map(|s| jesc(s))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+    fn pairs(items: &[(String, usize)]) -> String {
+        items
+            .iter()
+            .map(|(name, rows)| format!("[{},{}]", jesc(name), rows))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+    fn attrs(items: &[(String, String)]) -> String {
+        items
+            .iter()
+            .map(|(object, attr)| format!("[{},{}]", jesc(object), jesc(attr)))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+    format!(
+        "{{\"ok\":true,\"applied\":true,\"addedObjects\":[{}],\"removedObjects\":[{}],\"changedObjects\":[{}],\"changedAttributes\":[{}],\"droppedPostingRules\":{}}}",
+        names(&report.migration.added_objects),
+        pairs(&report.migration.removed_objects),
+        names(&report.changed_objects),
+        attrs(&report.changed_attributes),
+        report.migration.dropped_posting_rules
+    )
+}
+
 fn respond(stream: &mut TcpStream, code: u16, body: &str) {
     let head = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -67,15 +193,17 @@ fn respond(stream: &mut TcpStream, code: u16, body: &str) {
 }
 
 fn handle(mut stream: TcpStream, app: &Mutex<Option<Session>>, base: &Option<Db>) {
-    let mut buf = [0u8; 8192];
-    let n = match stream.read(&mut buf) {
-        Ok(n) => n,
-        Err(_) => return,
+    let req = read_request(&mut stream);
+    let (head, body) = match req.split_once("\r\n\r\n") {
+        Some((head, body)) => (head, body),
+        None => match req.split_once("\n\n") {
+            Some((head, body)) => (head, body),
+            None => (req.as_str(), ""),
+        },
     };
-    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-    let first = req.lines().next().unwrap_or("");
+    let first = head.lines().next().unwrap_or("");
     let mut parts = first.split_whitespace();
-    let _method = parts.next().unwrap_or("");
+    let method = parts.next().unwrap_or("");
     let url = parts.next().unwrap_or("/");
     let (path, query) = match url.split_once('?') {
         Some((p, q)) => (p.to_string(), q.to_string()),
@@ -111,6 +239,78 @@ fn handle(mut stream: TcpStream, app: &Mutex<Option<Session>>, base: &Option<Db>
                 jesc(&detail)
             );
             respond(&mut stream, 200, &body);
+        }
+        "/designer/apply" => {
+            if method != "POST" {
+                respond(
+                    &mut stream,
+                    405,
+                    "{\"ok\":false,\"error\":\"use POST /designer/apply\"}",
+                );
+                return;
+            }
+            let Some(project_path) = json_string(body, "project") else {
+                respond(
+                    &mut stream,
+                    400,
+                    &json_error("expected a JSON body {\"project\": \"<path>\"}"),
+                );
+                return;
+            };
+            let project = match Project::open(&project_path) {
+                Ok(project) => project,
+                Err(e) => {
+                    respond(&mut stream, 400, &json_error(&e.to_string()));
+                    return;
+                }
+            };
+            let mut guard = app.lock().unwrap();
+            if guard.is_none() {
+                // No enterprise session yet: apply to a fresh one (the base
+                // snapshot when CLONE1C_BASE is set, otherwise the demo).
+                *guard = Some(match base {
+                    Some(db) => Session::with_db(db.clone()),
+                    None => Session::new(),
+                });
+            }
+            let session = guard.as_mut().unwrap();
+            match session.apply_configuration(&project.model) {
+                Ok(report) => respond(&mut stream, 200, &report_json(&report)),
+                Err(e) => respond(&mut stream, 200, &json_error(&e.to_string())),
+            }
+        }
+        "/designer/launch" => {
+            if method != "POST" {
+                respond(
+                    &mut stream,
+                    405,
+                    "{\"ok\":false,\"error\":\"use POST /designer/launch\"}",
+                );
+                return;
+            }
+            let Some(project_path) = json_string(body, "project") else {
+                respond(
+                    &mut stream,
+                    400,
+                    &json_error("expected a JSON body {\"project\": \"<path>\"}"),
+                );
+                return;
+            };
+            let project = match Project::open(&project_path) {
+                Ok(project) => project,
+                Err(e) => {
+                    respond(&mut stream, 400, &json_error(&e.to_string()));
+                    return;
+                }
+            };
+            match Session::from_model(&project.model) {
+                Ok(session) => {
+                    let state = session.state_json();
+                    *app.lock().unwrap() = Some(session);
+                    respond(&mut stream, 200, &state);
+                }
+                Err(e) => respond(&mut stream, 200, &json_error(&e.to_string())),
+            }
         }
         "/shot" => {
             respond(

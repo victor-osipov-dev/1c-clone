@@ -7,7 +7,10 @@
 // column proportions 5.2/67.5/7.4/6.4/6.4/rest.
 use clone1c_rust::api::Session;
 use clone1c_rust::core::Value;
-use clone1c_rust::designer::model::ConfigModel;
+use clone1c_rust::designer::editor;
+use clone1c_rust::designer::model::{
+    AttrDef, ConfigModel, FormKind as DFormKind, ObjectRef, TabularDef, TypeDef as DType,
+};
 use clone1c_rust::designer::project::{default_recent_path, Project, RecentProjects};
 use clone1c_rust::meta::{Attribute, AttributeRole, Configuration, FormKind, MetadataObject, ObjectKind, TypeDef};
 use clone1c_rust::ui::kit::*;
@@ -48,12 +51,120 @@ struct DRow {
     expanded: bool,
 }
 
-// Property panel content: section header, label/value row or a plain value.
+// Property panel content: section header, label/value row, plain value or an
+// editable row. Editable rows carry the field they edit so clicks and keys can
+// address the model through `designer_focus`.
 #[derive(Clone)]
 enum PLine {
     Section(String),
     Pair(String, String),
     Note(String),
+    Edit {
+        field: PropField,
+        label: String,
+        value: String,
+    },
+    Module {
+        field: PropField,
+        label: String,
+        text: String,
+    },
+    Type {
+        label: String,
+        value: String,
+    },
+    Check {
+        label: String,
+        checked: bool,
+    },
+    Buttons(Vec<(PropAction, String)>),
+    /// Clickable reference to another tree node (attribute/tabular/form list).
+    Item {
+        key: String,
+        label: String,
+        value: String,
+    },
+}
+
+/// Editable text field of the properties panel.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PropField {
+    ObjectSynonym,
+    AttrName,
+    AttrSynonym,
+    TabName,
+    TabSynonym,
+    FormName,
+    FormSynonym,
+    ObjectModule,
+    FormModule,
+}
+
+impl PropField {
+    fn is_module(self) -> bool {
+        matches!(self, PropField::ObjectModule | PropField::FormModule)
+    }
+}
+
+/// Button of the properties panel.
+#[derive(Clone, PartialEq, Eq)]
+enum PropAction {
+    AddAttribute,
+    RemoveAttribute,
+    RenameAttribute,
+    AddTabular,
+    RemoveTabular,
+    RenameTabular,
+    AddTabularAttribute,
+    ToggleRequired,
+    ApplyModule,
+}
+
+/// Where a properties-panel tree key points in the project model.
+#[derive(Clone)]
+enum NodeTarget {
+    Object(ObjectRef),
+    Attribute {
+        object: ObjectRef,
+        section: Option<String>,
+        attribute: String,
+    },
+    Tabular {
+        object: ObjectRef,
+        section: String,
+    },
+    Form {
+        object: ObjectRef,
+        form: String,
+    },
+}
+
+/// Hit rectangles collected while drawing the properties panel; the click
+/// handler uses them after the panel (and any type menu) is painted.
+struct PropsHit {
+    rect: egui::Rect,
+    close: egui::Rect,
+    editor_btn: egui::Rect,
+    fields: Vec<(egui::Rect, PropField, String)>,
+    actions: Vec<(egui::Rect, PropAction)>,
+    nodes: Vec<(egui::Rect, String)>,
+    type_row: Option<egui::Rect>,
+    type_entries: Vec<(egui::Rect, DType)>,
+}
+
+impl Default for PropsHit {
+    fn default() -> Self {
+        PropsHit {
+            rect: egui::Rect::NOTHING,
+            close: egui::Rect::NOTHING,
+            editor_btn: egui::Rect::NOTHING,
+            fields: Vec::new(),
+            actions: Vec::new(),
+            nodes: Vec::new(),
+            type_row: None,
+            type_entries: Vec::new(),
+        }
+    }
 }
 
 // ---- Configurator project management ---------------------------------------
@@ -217,6 +328,160 @@ fn push_attribute_lines(out: &mut Vec<PLine>, a: &Attribute) {
         if a.required { "Да" } else { "Нет" }.into(),
     ));
     out.push(PLine::Pair("Роль".into(), role_label(a.role).into()));
+}
+
+/// 1C-style type name of an editable-model type.
+fn dtype_name(t: &DType) -> String {
+    match t {
+        DType::String => "Строка".into(),
+        DType::Number { precision, scale } => format!("Число({},{})", precision, scale),
+        DType::Date => "Дата".into(),
+        DType::Bool => "Булево".into(),
+        DType::Ref { to } => format!("Ссылка: {}", to),
+        DType::Any => "Любой".into(),
+    }
+}
+
+fn dform_kind_label(k: &DFormKind) -> String {
+    match k {
+        DFormKind::Item => "Форма элемента".into(),
+        DFormKind::List => "Форма списка".into(),
+        DFormKind::Choice => "Форма выбора".into(),
+        DFormKind::Other(name) => name.clone(),
+    }
+}
+
+fn object_ref_name(object: &ObjectRef) -> &str {
+    match object {
+        ObjectRef::Catalog(name) | ObjectRef::Document(name) => name,
+    }
+}
+
+fn dattr<'a>(
+    model: &'a ConfigModel,
+    object: &ObjectRef,
+    section: Option<&str>,
+    name: &str,
+) -> Option<&'a AttrDef> {
+    let attributes = match (section, object) {
+        (None, ObjectRef::Catalog(n)) => &model.catalog(n)?.attributes,
+        (None, ObjectRef::Document(n)) => &model.document(n)?.attributes,
+        (Some(s), ObjectRef::Catalog(n)) => {
+            &model.catalog(n)?.tabular_sections.iter().find(|t| t.name == s)?.attributes
+        }
+        (Some(s), ObjectRef::Document(n)) => {
+            &model.document(n)?.tabular_sections.iter().find(|t| t.name == s)?.attributes
+        }
+    };
+    attributes.iter().find(|a| a.name == name)
+}
+
+fn dsection<'a>(
+    model: &'a ConfigModel,
+    object: &ObjectRef,
+    name: &str,
+) -> Option<&'a TabularDef> {
+    match object {
+        ObjectRef::Catalog(n) => model.catalog(n)?.tabular_sections.iter().find(|t| t.name == name),
+        ObjectRef::Document(n) => model.document(n)?.tabular_sections.iter().find(|t| t.name == name),
+    }
+}
+
+fn dform<'a>(
+    model: &'a ConfigModel,
+    object: &ObjectRef,
+    name: &str,
+) -> Option<&'a clone1c_rust::designer::model::FormDef> {
+    match object {
+        ObjectRef::Catalog(n) => model.catalog(n)?.forms.iter().find(|f| f.name == name),
+        ObjectRef::Document(n) => model.document(n)?.forms.iter().find(|f| f.name == name),
+    }
+}
+
+/// First free `<base><n>` name.
+fn unique_name(base: &str, taken: &[String]) -> String {
+    for n in 1..=9999 {
+        let candidate = format!("{}{}", base, n);
+        if !taken.iter().any(|t| t == &candidate) {
+            return candidate;
+        }
+    }
+    base.to_string()
+}
+
+/// Height of one properties row (module editors take several lines).
+fn pline_height(line: &PLine) -> f32 {
+    match line {
+        PLine::Module { .. } => 92.0,
+        PLine::Buttons(_) => 24.0,
+        _ => TREE_ROW_H,
+    }
+}
+
+/// Single-line property input with an end caret while focused.
+fn draw_prop_input(p: &egui::Painter, r: egui::Rect, value: &str, focused: bool) {
+    p.rect_filled(r, 0.0, egui::Color32::WHITE);
+    p.rect_stroke(
+        r,
+        0.0,
+        egui::Stroke::new(1.0, if focused { FOCUS_YELLOW } else { BTN_BORDER_A0 }),
+        egui::StrokeKind::Inside,
+    );
+    let cp = p.with_clip_rect(r.shrink(2.0));
+    text(&cp, r.left() + 3.0, r.top() + 2.0, value, 13.0, egui::Color32::BLACK);
+    if focused {
+        let galley = cp.layout_no_wrap(
+            value.to_string(),
+            egui::FontId::proportional(13.0),
+            egui::Color32::BLACK,
+        );
+        let cx = (r.left() + 3.0 + galley.size().x).min(r.right() - 3.0);
+        cp.line_segment(
+            [egui::pos2(cx, r.top() + 3.0), egui::pos2(cx, r.bottom() - 3.0)],
+            egui::Stroke::new(1.0, egui::Color32::BLACK),
+        );
+    }
+}
+
+/// Multi-line module editor: shows the tail of the source that fits, with a
+/// caret after the last line while focused.
+fn draw_prop_module(p: &egui::Painter, r: egui::Rect, source: &str, focused: bool) {
+    p.rect_filled(r, 0.0, egui::Color32::WHITE);
+    p.rect_stroke(
+        r,
+        0.0,
+        egui::Stroke::new(1.0, if focused { FOCUS_YELLOW } else { BTN_BORDER_A0 }),
+        egui::StrokeKind::Inside,
+    );
+    let cp = p.with_clip_rect(r.shrink(3.0));
+    let line_h = 14.0;
+    let max_lines = (((r.height() - 6.0) / line_h).floor() as usize).max(1);
+    let lines: Vec<&str> = source.split('\n').collect();
+    let start = lines.len().saturating_sub(max_lines);
+    for (i, line) in lines[start..].iter().enumerate() {
+        text(
+            &cp,
+            r.left() + 4.0,
+            r.top() + 4.0 + i as f32 * line_h,
+            line,
+            12.0,
+            egui::Color32::BLACK,
+        );
+    }
+    if focused {
+        let last = lines.last().copied().unwrap_or("");
+        let galley = cp.layout_no_wrap(
+            last.to_string(),
+            egui::FontId::proportional(12.0),
+            egui::Color32::BLACK,
+        );
+        let y = r.top() + 4.0 + (lines.len() - start).saturating_sub(1) as f32 * line_h;
+        let cx = (r.left() + 4.0 + galley.size().x).min(r.right() - 4.0);
+        cp.line_segment(
+            [egui::pos2(cx, y), egui::pos2(cx, y + line_h)],
+            egui::Stroke::new(1.0, egui::Color32::BLACK),
+        );
+    }
 }
 
 // One metadata object and its children (attributes, tabular sections, forms).
@@ -779,6 +1044,12 @@ struct App {
     designer_props: Option<String>,
     props_scroll: f32,
     designer_last_key: String,
+    /// Inline property field being edited: (tree node key, field).
+    designer_focus: Option<(String, PropField)>,
+    /// Text buffer of the focused property field.
+    designer_edit: String,
+    /// Tree node whose attribute type dropdown is open.
+    designer_type_menu: Option<String>,
     // Configurator project (lazily built from the session configuration)
     project: Option<Project>,
     recent: RecentProjects,
@@ -835,7 +1106,35 @@ impl Default for App {
         } else {
             Session::new()
         };
-        if !loaded_base && std::env::var("CLONE1C_SEED").is_ok() {
+        // CLONE1C_PROJECT in enterprise mode: apply the saved project's
+        // configuration to the session (designer mode opens it later).
+        let designer_mode =
+            std::env::var("CLONE1C_MODE").ok().as_deref() == Some("designer");
+        let mut applied_project = false;
+        if !designer_mode {
+            if let Some(p) = std::env::var("CLONE1C_PROJECT")
+                .ok()
+                .filter(|p| !p.trim().is_empty())
+            {
+                match ConfigModel::load_from_file(Path::new(p.trim())) {
+                    Ok(model) => match clone1c_rust::apply_config::apply_to_db(
+                        &model,
+                        &mut session.db,
+                    ) {
+                        Ok(_) => applied_project = true,
+                        Err(e) => eprintln!(
+                            "warning: failed to apply CLONE1C_PROJECT={}: {}; keeping current base",
+                            p, e
+                        ),
+                    },
+                    Err(e) => eprintln!(
+                        "warning: failed to load CLONE1C_PROJECT={}: {}; keeping current base",
+                        p, e
+                    ),
+                }
+            }
+        }
+        if !loaded_base && !applied_project && std::env::var("CLONE1C_SEED").is_ok() {
             session.seed_gui_demo();
         }
         // Optional write-back on startup: CLONE1C_SAVE_TO=<copy path> saves the
@@ -866,13 +1165,16 @@ impl Default for App {
             doc_dirty: false,
             close_confirm: false,
             toast_lines: None,
-            mode_designer: std::env::var("CLONE1C_MODE").ok().as_deref() == Some("designer"),
+            mode_designer: designer_mode,
             designer_sel: "root".into(),
             designer_expanded: HashSet::from(["root".to_string()]),
             designer_scroll: 0.0,
             designer_props: None,
             props_scroll: 0.0,
             designer_last_key: String::new(),
+            designer_focus: None,
+            designer_edit: String::new(),
+            designer_type_menu: None,
             project: None,
             recent: RecentProjects::new(),
             recent_loaded: false,
@@ -1557,7 +1859,7 @@ impl App {
     }
 
     // Read-only property rows for a tree node key.
-    fn designer_props_lines(&self, key: &str) -> Vec<PLine> {
+    fn designer_props_lines_meta(&self, key: &str) -> Vec<PLine> {
         let cfg: &Configuration = &self.session.db.config;
         let mut out = Vec::new();
         if key == "root" {
@@ -1698,6 +2000,997 @@ impl App {
         out
     }
 
+    // ---- editable properties ----------------------------------------------
+
+    /// Catalog/document reference of a name in the project model.
+    fn project_object_ref(&self, name: &str) -> Option<ObjectRef> {
+        let project = self.project.as_ref()?;
+        if project.model.catalog(name).is_some() {
+            Some(ObjectRef::catalog(name))
+        } else if project.model.document(name).is_some() {
+            Some(ObjectRef::document(name))
+        } else {
+            None
+        }
+    }
+
+    /// Resolve a properties tree key to an editable node, if the model has it.
+    fn parse_node_target(&self, key: &str) -> Option<NodeTarget> {
+        let parts: Vec<&str> = key.split(':').collect();
+        if parts.first() != Some(&"obj") || parts.len() < 2 {
+            return None;
+        }
+        let object = self.project_object_ref(parts[1])?;
+        match parts.get(2).copied() {
+            None => Some(NodeTarget::Object(object)),
+            Some("attr") if parts.len() >= 4 => Some(NodeTarget::Attribute {
+                object,
+                section: None,
+                attribute: parts[3].to_string(),
+            }),
+            Some("tab") if parts.len() >= 4 => {
+                let section = parts[3].to_string();
+                if parts.get(4) == Some(&"attr") && parts.len() >= 6 {
+                    Some(NodeTarget::Attribute {
+                        object,
+                        section: Some(section),
+                        attribute: parts[5].to_string(),
+                    })
+                } else {
+                    Some(NodeTarget::Tabular { object, section })
+                }
+            }
+            Some("form") if parts.len() >= 4 => Some(NodeTarget::Form {
+                object,
+                form: parts[3].to_string(),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Editable rows for model nodes, read-only rows otherwise.
+    fn designer_props_lines(&self, key: &str) -> Vec<PLine> {
+        match self.parse_node_target(key) {
+            Some(target) => self.model_props_lines(key, &target),
+            None => self.designer_props_lines_meta(key),
+        }
+    }
+
+    fn model_props_lines(&self, key: &str, target: &NodeTarget) -> Vec<PLine> {
+        let Some(project) = self.project.as_ref() else {
+            return Vec::new();
+        };
+        let model = &project.model;
+        let mut out = Vec::new();
+        match target {
+            NodeTarget::Object(object) => {
+                let (name, synonym, module, attributes, sections, forms) = match object {
+                    ObjectRef::Catalog(n) => match model.catalog(n) {
+                        Some(c) => (
+                            &c.name,
+                            &c.synonym,
+                            &c.module,
+                            &c.attributes,
+                            &c.tabular_sections,
+                            &c.forms,
+                        ),
+                        None => return Vec::new(),
+                    },
+                    ObjectRef::Document(n) => match model.document(n) {
+                        Some(d) => (
+                            &d.name,
+                            &d.synonym,
+                            &d.module,
+                            &d.attributes,
+                            &d.tabular_sections,
+                            &d.forms,
+                        ),
+                        None => return Vec::new(),
+                    },
+                };
+                out.push(PLine::Section("Объект".into()));
+                out.push(PLine::Pair("Имя".into(), name.clone()));
+                out.push(PLine::Edit {
+                    field: PropField::ObjectSynonym,
+                    label: "Синоним".into(),
+                    value: synonym.clone(),
+                });
+                out.push(PLine::Section("Реквизиты".into()));
+                out.push(PLine::Buttons(vec![(
+                    PropAction::AddAttribute,
+                    "Добавить".into(),
+                )]));
+                for a in attributes {
+                    out.push(PLine::Item {
+                        key: format!("{}:attr:{}", key, a.name),
+                        label: a.name.clone(),
+                        value: dtype_name(&a.ty),
+                    });
+                }
+                out.push(PLine::Section("Табличные части".into()));
+                out.push(PLine::Buttons(vec![(PropAction::AddTabular, "Добавить".into())]));
+                for s in sections {
+                    out.push(PLine::Item {
+                        key: format!("{}:tab:{}", key, s.name),
+                        label: s.name.clone(),
+                        value: format!("{} реквизит(ов)", s.attributes.len()),
+                    });
+                }
+                if !forms.is_empty() {
+                    out.push(PLine::Section("Формы".into()));
+                    for f in forms {
+                        out.push(PLine::Item {
+                            key: format!("{}:form:{}", key, f.name),
+                            label: f.name.clone(),
+                            value: dform_kind_label(&f.kind),
+                        });
+                    }
+                }
+                out.push(PLine::Section("Модуль объекта".into()));
+                out.push(PLine::Module {
+                    field: PropField::ObjectModule,
+                    label: String::new(),
+                    text: module.clone(),
+                });
+                out.push(PLine::Note(
+                    "Enter - перенос строки, Ctrl+Enter - применить".into(),
+                ));
+                out.push(PLine::Buttons(vec![(
+                    PropAction::ApplyModule,
+                    "Применить".into(),
+                )]));
+            }
+            NodeTarget::Attribute {
+                object,
+                section,
+                attribute,
+            } => {
+                let Some(attr) = dattr(model, object, section.as_deref(), attribute) else {
+                    return Vec::new();
+                };
+                out.push(PLine::Section(
+                    if section.is_some() {
+                        "Реквизит табличной части"
+                    } else {
+                        "Реквизит"
+                    }
+                    .into(),
+                ));
+                out.push(PLine::Edit {
+                    field: PropField::AttrName,
+                    label: "Имя".into(),
+                    value: attr.name.clone(),
+                });
+                out.push(PLine::Edit {
+                    field: PropField::AttrSynonym,
+                    label: "Синоним".into(),
+                    value: attr.synonym.clone(),
+                });
+                out.push(PLine::Type {
+                    label: "Тип".into(),
+                    value: dtype_name(&attr.ty),
+                });
+                out.push(PLine::Check {
+                    label: "Обязательный".into(),
+                    checked: attr.required,
+                });
+                out.push(PLine::Buttons(vec![
+                    (PropAction::RemoveAttribute, "Удалить".into()),
+                    (PropAction::RenameAttribute, "Переименовать".into()),
+                ]));
+            }
+            NodeTarget::Tabular { object, section } => {
+                let Some(ts) = dsection(model, object, section) else {
+                    return Vec::new();
+                };
+                out.push(PLine::Section("Табличная часть".into()));
+                out.push(PLine::Edit {
+                    field: PropField::TabName,
+                    label: "Имя".into(),
+                    value: ts.name.clone(),
+                });
+                out.push(PLine::Edit {
+                    field: PropField::TabSynonym,
+                    label: "Синоним".into(),
+                    value: ts.synonym.clone(),
+                });
+                out.push(PLine::Section("Реквизиты".into()));
+                out.push(PLine::Buttons(vec![(
+                    PropAction::AddTabularAttribute,
+                    "Добавить".into(),
+                )]));
+                for a in &ts.attributes {
+                    out.push(PLine::Item {
+                        key: format!("{}:attr:{}", key, a.name),
+                        label: a.name.clone(),
+                        value: dtype_name(&a.ty),
+                    });
+                }
+                out.push(PLine::Buttons(vec![
+                    (PropAction::RemoveTabular, "Удалить табличную часть".into()),
+                    (PropAction::RenameTabular, "Переименовать".into()),
+                ]));
+            }
+            NodeTarget::Form { object, form } => {
+                let Some(f) = dform(model, object, form) else {
+                    return Vec::new();
+                };
+                out.push(PLine::Section("Форма".into()));
+                out.push(PLine::Edit {
+                    field: PropField::FormName,
+                    label: "Имя".into(),
+                    value: f.name.clone(),
+                });
+                out.push(PLine::Edit {
+                    field: PropField::FormSynonym,
+                    label: "Синоним".into(),
+                    value: f.synonym.clone(),
+                });
+                out.push(PLine::Section("Модуль формы".into()));
+                out.push(PLine::Module {
+                    field: PropField::FormModule,
+                    label: String::new(),
+                    text: f.module.clone(),
+                });
+                out.push(PLine::Note(
+                    "Enter - перенос строки, Ctrl+Enter - применить".into(),
+                ));
+                out.push(PLine::Buttons(vec![(
+                    PropAction::ApplyModule,
+                    "Применить".into(),
+                )]));
+            }
+        }
+        out
+    }
+
+    fn attribute_names(&self, object: &ObjectRef, section: Option<&str>) -> Vec<String> {
+        let Some(project) = self.project.as_ref() else {
+            return Vec::new();
+        };
+        let attrs = match (section, object) {
+            (None, ObjectRef::Catalog(n)) => project.model.catalog(n).map(|c| &c.attributes),
+            (None, ObjectRef::Document(n)) => project.model.document(n).map(|d| &d.attributes),
+            (Some(s), ObjectRef::Catalog(n)) => project
+                .model
+                .catalog(n)
+                .and_then(|c| c.tabular_sections.iter().find(|t| t.name == s))
+                .map(|t| &t.attributes),
+            (Some(s), ObjectRef::Document(n)) => project
+                .model
+                .document(n)
+                .and_then(|d| d.tabular_sections.iter().find(|t| t.name == s))
+                .map(|t| &t.attributes),
+        };
+        attrs
+            .map(|a| a.iter().map(|x| x.name.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    fn section_names(&self, object: &ObjectRef) -> Vec<String> {
+        let Some(project) = self.project.as_ref() else {
+            return Vec::new();
+        };
+        let sections = match object {
+            ObjectRef::Catalog(n) => project.model.catalog(n).map(|c| &c.tabular_sections),
+            ObjectRef::Document(n) => project.model.document(n).map(|d| &d.tabular_sections),
+        };
+        sections
+            .map(|s| s.iter().map(|x| x.name.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Rebuild the session configuration from the project model, keeping the
+    /// object kinds the editable model does not represent (registers, reports,
+    /// enumerations, ...) so the tree does not lose them after an edit.
+    fn refresh_project_view(&mut self) {
+        let Some(project) = self.project.as_ref() else {
+            return;
+        };
+        let mut cfg = project.model.to_configuration();
+        for obj in &self.session.db.config.objects {
+            if !matches!(obj.kind, ObjectKind::Catalog | ObjectKind::Document) {
+                cfg.objects.push(obj.clone());
+            }
+        }
+        cfg.version = self.session.db.config.version.clone();
+        cfg.subsystems = self.session.db.config.subsystems.clone();
+        self.session.db.config = cfg;
+    }
+
+    fn expand_for(&mut self, target: &NodeTarget) {
+        let (object, extra) = match target {
+            NodeTarget::Object(o) => (o, None),
+            NodeTarget::Attribute { object, section, .. } => (
+                object,
+                Some(match section {
+                    None => "attrs".to_string(),
+                    Some(s) => format!("tab:{}", s),
+                }),
+            ),
+            NodeTarget::Tabular { object, section } => (object, Some(format!("tab:{}", section))),
+            NodeTarget::Form { object, .. } => (object, Some("forms".to_string())),
+        };
+        let base = format!("obj:{}", object_ref_name(object));
+        self.designer_expanded.insert(base.clone());
+        match extra.as_deref() {
+            None => {}
+            Some("attrs") => {
+                self.designer_expanded.insert(format!("{}:attrs", base));
+            }
+            Some("forms") => {
+                self.designer_expanded.insert(format!("{}:forms", base));
+            }
+            Some(extra) => {
+                self.designer_expanded.insert(format!("{}:tabs", base));
+                self.designer_expanded.insert(format!("{}:{}", base, extra));
+            }
+        }
+    }
+
+    fn select_node(&mut self, key: String) {
+        if let Some(target) = self.parse_node_target(&key) {
+            self.expand_for(&target);
+        }
+        self.designer_sel = key.clone();
+        self.designer_props = Some(key);
+        self.props_scroll = 0.0;
+        self.designer_type_menu = None;
+    }
+
+    /// Commit the focused text field. Returns false when the edit failed (the
+    /// field keeps the focus and the buffer so it can be corrected).
+    fn try_commit_focus(&mut self, now: f64) -> bool {
+        let Some((node, field)) = self.designer_focus.clone() else {
+            return true;
+        };
+        let Some(target) = self.parse_node_target(&node) else {
+            self.designer_focus = None;
+            return true;
+        };
+        let text = self.designer_edit.clone();
+        let result = {
+            let Some(project) = self.project.as_mut() else {
+                return false;
+            };
+            match (field, &target) {
+                (PropField::ObjectSynonym, NodeTarget::Object(o)) => {
+                    editor::set_object_synonym(project, o, &text)
+                }
+                (
+                    PropField::AttrSynonym,
+                    NodeTarget::Attribute {
+                        object,
+                        section,
+                        attribute,
+                    },
+                ) => editor::set_attribute_synonym(
+                    project,
+                    object,
+                    section.as_deref(),
+                    attribute,
+                    &text,
+                ),
+                (
+                    PropField::AttrName,
+                    NodeTarget::Attribute {
+                        object,
+                        section,
+                        attribute,
+                    },
+                ) => match section {
+                    None => editor::rename_attribute(project, object, attribute, &text),
+                    Some(s) => editor::rename_tabular_attribute(project, object, s, attribute, &text),
+                },
+                (PropField::TabName, NodeTarget::Tabular { object, section }) => {
+                    editor::rename_tabular_section(project, object, section, &text)
+                }
+                (PropField::TabSynonym, NodeTarget::Tabular { object, section }) => {
+                    editor::set_tabular_section_synonym(project, object, section, &text)
+                }
+                (PropField::FormName, NodeTarget::Form { object, form }) => {
+                    editor::rename_form(project, object, form, &text)
+                }
+                (PropField::FormSynonym, NodeTarget::Form { object, form }) => {
+                    editor::set_form_synonym(project, object, form, &text)
+                }
+                (PropField::ObjectModule, NodeTarget::Object(o)) => {
+                    editor::set_object_module(project, o, &text)
+                }
+                (PropField::FormModule, NodeTarget::Form { object, form }) => {
+                    editor::set_form_module(project, object, form, &text)
+                }
+                _ => Ok(()),
+            }
+        };
+        match result {
+            Ok(()) => {
+                self.designer_focus = None;
+                self.designer_edit.clear();
+                self.refresh_project_view();
+                let renamed = match (&target, field) {
+                    (
+                        NodeTarget::Attribute {
+                            object,
+                            section,
+                            attribute: _,
+                        },
+                        PropField::AttrName,
+                    ) => {
+                        let base = format!("obj:{}", object_ref_name(object));
+                        Some(match section {
+                            None => format!("{}:attr:{}", base, text),
+                            Some(s) => format!("{}:tab:{}:attr:{}", base, s, text),
+                        })
+                    }
+                    (NodeTarget::Tabular { object, section: _ }, PropField::TabName) => Some(format!(
+                        "obj:{}:tab:{}",
+                        object_ref_name(object),
+                        text
+                    )),
+                    (NodeTarget::Form { object, form: _ }, PropField::FormName) => {
+                        Some(format!("obj:{}:form:{}", object_ref_name(object), text))
+                    }
+                    _ => None,
+                };
+                if let Some(key) = renamed {
+                    self.select_node(key);
+                }
+                true
+            }
+            Err(e) => {
+                self.notify(format!("Не удалось изменить: {}", e), now);
+                false
+            }
+        }
+    }
+
+    fn type_options(&self) -> Vec<(String, DType)> {
+        let mut out = vec![
+            ("Строка".to_string(), DType::String),
+            (
+                "Число(10,2)".to_string(),
+                DType::Number {
+                    precision: 10,
+                    scale: 2,
+                },
+            ),
+            ("Дата".to_string(), DType::Date),
+            ("Булево".to_string(), DType::Bool),
+            ("Любой".to_string(), DType::Any),
+        ];
+        if let Some(project) = self.project.as_ref() {
+            for c in &project.model.catalogs {
+                out.push((
+                    format!("Ссылка: {}", c.name),
+                    DType::Ref { to: c.name.clone() },
+                ));
+            }
+            for d in &project.model.documents {
+                out.push((
+                    format!("Ссылка: {}", d.name),
+                    DType::Ref { to: d.name.clone() },
+                ));
+            }
+        }
+        out
+    }
+
+    fn apply_type_change(&mut self, ty: DType, now: f64) {
+        let Some(node) = self.designer_props.clone() else {
+            return;
+        };
+        let Some(target) = self.parse_node_target(&node) else {
+            return;
+        };
+        let result = match &target {
+            NodeTarget::Attribute {
+                object,
+                section,
+                attribute,
+            } => match self.project.as_mut() {
+                Some(project) => match section {
+                    None => editor::set_attribute_type(project, object, attribute, ty),
+                    Some(s) => editor::set_tabular_attribute_type(project, object, s, attribute, ty),
+                },
+                None => return,
+            },
+            _ => Ok(()),
+        };
+        match result {
+            Ok(()) => self.refresh_project_view(),
+            Err(e) => self.notify(format!("Не удалось изменить тип: {}", e), now),
+        }
+    }
+
+    fn handle_prop_action(&mut self, action: PropAction, now: f64) {
+        let Some(node) = self.designer_props.clone() else {
+            return;
+        };
+        let Some(target) = self.parse_node_target(&node) else {
+            return;
+        };
+        let mut select: Option<String> = None;
+        let mut result = Ok(());
+        match (&action, &target) {
+            (PropAction::AddAttribute, NodeTarget::Object(object)) => {
+                let name = unique_name("Реквизит", &self.attribute_names(object, None));
+                if let Some(project) = self.project.as_mut() {
+                    result = editor::add_attribute(
+                        project,
+                        object,
+                        AttrDef::new(&name, &name, DType::String),
+                    );
+                }
+                if result.is_ok() {
+                    select = Some(format!("{}:attr:{}", node, name));
+                }
+            }
+            (
+                PropAction::RemoveAttribute,
+                NodeTarget::Attribute {
+                    object,
+                    section,
+                    attribute,
+                },
+            ) => {
+                if let Some(project) = self.project.as_mut() {
+                    result = match section {
+                        None => editor::remove_attribute(project, object, attribute),
+                        Some(s) => editor::remove_tabular_attribute(project, object, s, attribute),
+                    };
+                }
+                if result.is_ok() {
+                    select = Some(match section {
+                        None => format!("obj:{}", object_ref_name(object)),
+                        Some(s) => format!("obj:{}:tab:{}", object_ref_name(object), s),
+                    });
+                }
+            }
+            (PropAction::RenameAttribute, NodeTarget::Attribute { attribute, .. }) => {
+                self.designer_focus = Some((node.clone(), PropField::AttrName));
+                self.designer_edit = attribute.clone();
+                return;
+            }
+            (PropAction::AddTabular, NodeTarget::Object(object)) => {
+                let name = unique_name("ТабличнаяЧасть", &self.section_names(object));
+                if let Some(project) = self.project.as_mut() {
+                    result = editor::add_tabular_section(project, object, TabularDef::new(&name, &name));
+                }
+                if result.is_ok() {
+                    select = Some(format!("{}:tab:{}", node, name));
+                }
+            }
+            (PropAction::RemoveTabular, NodeTarget::Tabular { object, section }) => {
+                if let Some(project) = self.project.as_mut() {
+                    result = editor::remove_tabular_section(project, object, section);
+                }
+                if result.is_ok() {
+                    select = Some(format!("obj:{}", object_ref_name(object)));
+                }
+            }
+            (PropAction::RenameTabular, NodeTarget::Tabular { section, .. }) => {
+                self.designer_focus = Some((node.clone(), PropField::TabName));
+                self.designer_edit = section.clone();
+                return;
+            }
+            (PropAction::AddTabularAttribute, NodeTarget::Tabular { object, section }) => {
+                let name = unique_name("Реквизит", &self.attribute_names(object, Some(section)));
+                if let Some(project) = self.project.as_mut() {
+                    result = editor::add_tabular_attribute(
+                        project,
+                        object,
+                        section,
+                        AttrDef::new(&name, &name, DType::String),
+                    );
+                }
+                if result.is_ok() {
+                    select = Some(format!("{}:attr:{}", node, name));
+                }
+            }
+            (PropAction::ApplyModule, _) => {
+                let _ = self.try_commit_focus(now);
+                return;
+            }
+            (
+                PropAction::ToggleRequired,
+                NodeTarget::Attribute {
+                    object,
+                    section,
+                    attribute,
+                },
+            ) => {
+                let required = self
+                    .project
+                    .as_ref()
+                    .and_then(|p| dattr(&p.model, object, section.as_deref(), attribute))
+                    .map(|a| a.required)
+                    .unwrap_or(false);
+                if let Some(project) = self.project.as_mut() {
+                    result = match section {
+                        None => editor::set_attribute_required(project, object, attribute, !required),
+                        Some(s) => editor::set_tabular_attribute_required(
+                            project,
+                            object,
+                            s,
+                            attribute,
+                            !required,
+                        ),
+                    };
+                }
+            }
+            _ => {}
+        }
+        match result {
+            Ok(()) => {
+                self.refresh_project_view();
+                if let Some(key) = select {
+                    self.select_node(key);
+                }
+            }
+            Err(e) => self.notify(format!("Не удалось изменить: {}", e), now),
+        }
+    }
+
+    fn handle_props_click(&mut self, hit: &PropsHit, pos: egui::Pos2, now: f64) {
+        if hit.close.contains(pos) {
+            self.designer_focus = None;
+            self.designer_edit.clear();
+            self.designer_type_menu = None;
+            self.designer_props = None;
+            return;
+        }
+        if hit.editor_btn.contains(pos) {
+            self.open_designer_editor();
+            return;
+        }
+        if self.designer_type_menu.is_some() {
+            if let Some((_, ty)) = hit
+                .type_entries
+                .iter()
+                .find(|(r, _)| r.contains(pos))
+                .map(|(r, t)| (*r, t.clone()))
+            {
+                self.designer_type_menu = None;
+                self.apply_type_change(ty, now);
+                return;
+            }
+            if !hit.type_row.map(|r| r.contains(pos)).unwrap_or(false) {
+                self.designer_type_menu = None;
+            } else {
+                return;
+            }
+        }
+        if hit.type_row.map(|r| r.contains(pos)).unwrap_or(false) {
+            self.designer_type_menu = self.designer_props.clone();
+            return;
+        }
+        if let Some((_, action)) = hit
+            .actions
+            .iter()
+            .find(|(r, _)| r.contains(pos))
+            .map(|(r, a)| (*r, a.clone()))
+        {
+            if self.try_commit_focus(now) {
+                self.handle_prop_action(action, now);
+            }
+            return;
+        }
+        if let Some((_, key)) = hit
+            .nodes
+            .iter()
+            .find(|(r, _)| r.contains(pos))
+            .map(|(r, k)| (*r, k.clone()))
+        {
+            if self.try_commit_focus(now) {
+                self.select_node(key);
+            }
+            return;
+        }
+        if let Some((_, field, value)) = hit
+            .fields
+            .iter()
+            .find(|(r, _, _)| r.contains(pos))
+            .map(|(r, f, v)| (*r, *f, v.clone()))
+        {
+            let key = self.designer_props.clone().unwrap_or_default();
+            let same = self
+                .designer_focus
+                .as_ref()
+                .map(|(k, f)| *k == key && *f == field)
+                .unwrap_or(false);
+            if !same {
+                if !self.try_commit_focus(now) {
+                    return;
+                }
+                self.designer_focus = Some((key, field));
+                self.designer_edit = value;
+            }
+            return;
+        }
+        let _ = self.try_commit_focus(now);
+    }
+
+    fn draw_props_view(
+        &mut self,
+        p: &egui::Painter,
+        rows: &[DRow],
+        props_rect: egui::Rect,
+        pointer: Option<egui::Pos2>,
+        ctx: &egui::Context,
+    ) -> PropsHit {
+        let mut hit = PropsHit {
+            rect: props_rect,
+            ..PropsHit::default()
+        };
+        let Some(pkey) = self.designer_props.clone() else {
+            return hit;
+        };
+        let label = rows
+            .iter()
+            .find(|r| r.key == pkey)
+            .map(|r| r.label.clone())
+            .unwrap_or_default();
+        let lines = self.designer_props_lines(&pkey);
+        p.rect_filled(props_rect, 0.0, egui::Color32::WHITE);
+        let hdr = egui::Rect::from_min_size(props_rect.min, egui::vec2(props_rect.width(), 21.0));
+        p.rect_filled(hdr, 0.0, egui::Color32::from_rgb(0xCC, 0xCC, 0xCC));
+        let title = if label.is_empty() {
+            "Свойства".to_string()
+        } else {
+            format!("Свойства: {}", label)
+        };
+        text(p, hdr.left() + 6.0, hdr.top() + 4.0, &title, 13.0, egui::Color32::BLACK);
+        hit.close = egui::Rect::from_min_size(
+            egui::pos2(hdr.right() - 21.0, hdr.top()),
+            egui::vec2(21.0, 21.0),
+        );
+        p.text(
+            hit.close.center(),
+            egui::Align2::CENTER_CENTER,
+            "✕",
+            egui::FontId::proportional(12.0),
+            egui::Color32::BLACK,
+        );
+        hit.editor_btn = egui::Rect::from_min_size(
+            egui::pos2(props_rect.left() + 6.0, props_rect.bottom() - 29.0),
+            egui::vec2(120.0, 23.0),
+        );
+        btn(
+            p,
+            hit.editor_btn,
+            "Редактор объекта",
+            egui::Color32::WHITE,
+            BTN_BORDER,
+            false,
+        );
+        let body = egui::Rect::from_min_max(
+            egui::pos2(props_rect.left() + 1.0, hdr.bottom()),
+            egui::pos2(props_rect.right() - 1.0, hit.editor_btn.top() - 3.0),
+        );
+        let content_h: f32 = lines.iter().map(pline_height).sum();
+        let pmax = (content_h - body.height()).max(0.0);
+        if let Some(pt) = pointer {
+            if body.contains(pt) {
+                let dy = ctx.input(|i| i.smooth_scroll_delta.y);
+                if dy != 0.0 {
+                    self.props_scroll -= dy;
+                }
+            }
+        }
+        self.props_scroll = self.props_scroll.clamp(0.0, pmax);
+        let bp = p.with_clip_rect(body);
+        let label_w = 170.0;
+        let focus = self.designer_focus.clone();
+        let pair_label = egui::Color32::from_rgb(0x4D, 0x4D, 0x4D);
+        let mut ly = body.top() + 2.0 - self.props_scroll;
+        for line in &lines {
+            let h = pline_height(line);
+            if ly + h >= body.top() && ly <= body.bottom() {
+                match line {
+                    PLine::Section(s) => {
+                        bp.rect_filled(
+                            egui::Rect::from_min_size(
+                                egui::pos2(body.left(), ly),
+                                egui::vec2(body.width(), TREE_ROW_H),
+                            ),
+                            0.0,
+                            egui::Color32::from_rgb(0xF2, 0xF2, 0xF2),
+                        );
+                        text(&bp, body.left() + 6.0, ly + 3.0, s, 13.0, egui::Color32::BLACK);
+                        text(&bp, body.left() + 6.6, ly + 3.0, s, 13.0, egui::Color32::BLACK);
+                    }
+                    PLine::Pair(k, v) => {
+                        text(&bp, body.left() + 6.0, ly + 3.0, k, 13.0, pair_label);
+                        text(&bp, body.left() + label_w, ly + 3.0, v, 13.0, egui::Color32::BLACK);
+                    }
+                    PLine::Note(s) => {
+                        text(&bp, body.left() + label_w, ly + 3.0, s, 11.0, egui::Color32::GRAY);
+                    }
+                    PLine::Edit {
+                        field,
+                        label,
+                        value,
+                    } => {
+                        text(&bp, body.left() + 6.0, ly + 3.0, label, 13.0, pair_label);
+                        let input = egui::Rect::from_min_size(
+                            egui::pos2(body.left() + label_w, ly + 1.0),
+                            egui::vec2((body.width() - label_w - 24.0).max(60.0), 17.0),
+                        );
+                        let focused = focus
+                            .as_ref()
+                            .map(|(k, f)| k == &pkey && f == field)
+                            .unwrap_or(false);
+                        let shown = if focused {
+                            self.designer_edit.as_str()
+                        } else {
+                            value.as_str()
+                        };
+                        draw_prop_input(&bp, input, shown, focused);
+                        hit.fields.push((input, *field, value.clone()));
+                    }
+                    PLine::Module {
+                        field,
+                        label,
+                        text: source,
+                    } => {
+                        let top = if label.is_empty() {
+                            ly + 1.0
+                        } else {
+                            text(&bp, body.left() + 6.0, ly + 3.0, label, 13.0, pair_label);
+                            ly + 19.0
+                        };
+                        let boxr = egui::Rect::from_min_size(
+                            egui::pos2(body.left() + 6.0, top),
+                            egui::vec2((body.width() - 30.0).max(100.0), 84.0),
+                        );
+                        let focused = focus
+                            .as_ref()
+                            .map(|(k, f)| k == &pkey && f == field)
+                            .unwrap_or(false);
+                        let shown = if focused {
+                            self.designer_edit.as_str()
+                        } else {
+                            source.as_str()
+                        };
+                        draw_prop_module(&bp, boxr, shown, focused);
+                        hit.fields.push((boxr, *field, source.clone()));
+                    }
+                    PLine::Type { label, value } => {
+                        text(&bp, body.left() + 6.0, ly + 3.0, label, 13.0, pair_label);
+                        let r = egui::Rect::from_min_size(
+                            egui::pos2(body.left() + label_w, ly + 1.0),
+                            egui::vec2(260.0, 17.0),
+                        );
+                        bp.rect_filled(r, 0.0, egui::Color32::WHITE);
+                        bp.rect_stroke(
+                            r,
+                            0.0,
+                            egui::Stroke::new(1.0, BTN_BORDER_A0),
+                            egui::StrokeKind::Inside,
+                        );
+                        text(&bp, r.left() + 4.0, r.top() + 2.0, value, 13.0, egui::Color32::BLACK);
+                        text(&bp, r.right() - 14.0, r.top() + 2.0, "▾", 12.0, egui::Color32::BLACK);
+                        hit.type_row = Some(r);
+                    }
+                    PLine::Check { label, checked } => {
+                        text(&bp, body.left() + 6.0, ly + 3.0, label, 13.0, pair_label);
+                        let r = egui::Rect::from_min_size(
+                            egui::pos2(body.left() + label_w, ly + 2.0),
+                            egui::vec2(14.0, 14.0),
+                        );
+                        bp.rect_filled(r, 0.0, egui::Color32::WHITE);
+                        bp.rect_stroke(
+                            r,
+                            0.0,
+                            egui::Stroke::new(1.0, BTN_BORDER_A0),
+                            egui::StrokeKind::Inside,
+                        );
+                        if *checked {
+                            bp.line_segment(
+                                [egui::pos2(r.left() + 3.0, r.center().y), egui::pos2(r.center().x, r.bottom() - 3.0)],
+                                egui::Stroke::new(1.5, egui::Color32::from_rgb(0x2E, 0x6D, 0xB5)),
+                            );
+                            bp.line_segment(
+                                [egui::pos2(r.center().x, r.bottom() - 3.0), egui::pos2(r.right() - 2.0, r.top() + 3.0)],
+                                egui::Stroke::new(1.5, egui::Color32::from_rgb(0x2E, 0x6D, 0xB5)),
+                            );
+                        }
+                        hit.actions.push((
+                            egui::Rect::from_min_size(
+                                egui::pos2(body.left() + label_w, ly),
+                                egui::vec2(220.0, TREE_ROW_H),
+                            ),
+                            PropAction::ToggleRequired,
+                        ));
+                    }
+                    PLine::Buttons(items) => {
+                        let mut bx = body.left() + 6.0;
+                        for (action, label) in items {
+                            let bw = (label.chars().count() as f32 * 7.0 + 18.0).max(64.0);
+                            let r = egui::Rect::from_min_size(
+                                egui::pos2(bx, ly + 2.0),
+                                egui::vec2(bw, 19.0),
+                            );
+                            btn(&bp, r, label, egui::Color32::WHITE, BTN_BORDER, false);
+                            hit.actions.push((r, action.clone()));
+                            bx += bw + 4.0;
+                        }
+                    }
+                    PLine::Item { key, label, value } => {
+                        let r = egui::Rect::from_min_size(
+                            egui::pos2(body.left(), ly),
+                            egui::vec2(body.width(), TREE_ROW_H),
+                        );
+                        text(&bp, body.left() + 6.0, ly + 3.0, label, 13.0, egui::Color32::BLACK);
+                        text(
+                            &bp,
+                            body.left() + label_w,
+                            ly + 3.0,
+                            value,
+                            13.0,
+                            egui::Color32::from_rgb(0x4D, 0x4D, 0x4D),
+                        );
+                        hit.nodes.push((r, key.clone()));
+                    }
+                }
+            }
+            ly += h;
+        }
+        if self.designer_type_menu.is_some() {
+            if let Some(anchor) = hit.type_row {
+                let options = self.type_options();
+                let menu_h = options.len() as f32 * TREE_ROW_H + 4.0;
+                let menu = egui::Rect::from_min_size(
+                    egui::pos2(
+                        anchor.left(),
+                        anchor.bottom().min((body.bottom() - menu_h).max(body.top())),
+                    ),
+                    egui::vec2(260.0, menu_h),
+                );
+                p.rect_filled(menu, 0.0, egui::Color32::WHITE);
+                p.rect_stroke(
+                    menu,
+                    0.0,
+                    egui::Stroke::new(1.0, BTN_BORDER_A0),
+                    egui::StrokeKind::Inside,
+                );
+                for (i, (label, ty)) in options.into_iter().enumerate() {
+                    let r = egui::Rect::from_min_size(
+                        egui::pos2(menu.left() + 2.0, menu.top() + 2.0 + i as f32 * TREE_ROW_H),
+                        egui::vec2(menu.width() - 4.0, TREE_ROW_H),
+                    );
+                    text(p, r.left() + 4.0, r.top() + 3.0, &label, 13.0, egui::Color32::BLACK);
+                    hit.type_entries.push((r, ty));
+                }
+            }
+        }
+        if pmax > 0.0 {
+            let sb = egui::Rect::from_min_size(
+                egui::pos2(props_rect.right() - 15.0, body.top()),
+                egui::vec2(14.0, body.height()),
+            );
+            p.rect_filled(sb, 0.0, egui::Color32::from_rgb(0xF0, 0xF0, 0xF0));
+            let th = (body.height() * body.height() / content_h).clamp(24.0, body.height());
+            let ty = body.top() + (self.props_scroll / pmax) * (body.height() - th);
+            let thumb = egui::Rect::from_min_size(egui::pos2(sb.left(), ty), egui::vec2(14.0, th));
+            p.rect_filled(thumb, 0.0, egui::Color32::from_rgb(0xB5, 0xB5, 0xB5));
+            p.rect_stroke(
+                thumb,
+                0.0,
+                egui::Stroke::new(1.0, egui::Color32::from_rgb(0x80, 0x80, 0x80)),
+                egui::StrokeKind::Inside,
+            );
+        }
+        p.rect_stroke(
+            props_rect,
+            0.0,
+            egui::Stroke::new(1.0, BTN_BORDER_A0),
+            egui::StrokeKind::Inside,
+        );
+        hit
+    }
+
     // Open the measured object-editor window for the object owning the
     // properties node (the editor is still the full "Основные" page window).
     fn open_designer_editor(&mut self) {
@@ -1762,6 +3055,9 @@ impl App {
         self.designer_props = None;
         self.designer_scroll = 0.0;
         self.props_scroll = 0.0;
+        self.designer_focus = None;
+        self.designer_edit.clear();
+        self.designer_type_menu = None;
         self.project = Some(project);
     }
 
@@ -1825,6 +3121,8 @@ impl App {
             text,
             error: None,
         });
+        self.designer_focus = None;
+        self.designer_type_menu = None;
         self.file_menu_open = false;
     }
 
@@ -2127,10 +3425,23 @@ impl App {
 
     fn handle_project_keys(&mut self, ctx: &egui::Context, now: f64) {
         let dialog_open = self.path_dialog.is_some();
+        let focused = if dialog_open {
+            None
+        } else {
+            self.designer_focus.clone()
+        };
+        let editing = focused.is_some();
+        let module_focus = focused.map(|(_, f)| f.is_module()).unwrap_or(false);
         let mut typed = String::new();
+        let mut edit_typed = String::new();
         let mut backspaces = 0usize;
+        let mut edit_backspaces = 0usize;
         let mut clear = false;
+        let mut edit_clear = false;
         let mut commit = false;
+        let mut edit_commit = false;
+        let mut edit_newline = false;
+        let mut edit_cancel = false;
         let mut cancel = false;
         let mut new = false;
         let mut open = false;
@@ -2139,11 +3450,18 @@ impl App {
             for ev in &i.events {
                 match ev {
                     egui::Event::Text(t) if dialog_open => typed.push_str(t),
+                    egui::Event::Text(t) if editing => edit_typed.push_str(t),
+                    egui::Event::Paste(t) if editing => edit_typed.push_str(t),
                     egui::Event::Key {
                         key: egui::Key::Backspace,
                         pressed: true,
                         ..
                     } if dialog_open => backspaces += 1,
+                    egui::Event::Key {
+                        key: egui::Key::Backspace,
+                        pressed: true,
+                        ..
+                    } if editing => edit_backspaces += 1,
                     egui::Event::Key {
                         key: egui::Key::A,
                         pressed: true,
@@ -2151,24 +3469,48 @@ impl App {
                         ..
                     } if dialog_open && modifiers.command => clear = true,
                     egui::Event::Key {
+                        key: egui::Key::A,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if editing && modifiers.command => edit_clear = true,
+                    egui::Event::Key {
                         key: egui::Key::Enter,
                         pressed: true,
                         ..
                     } if dialog_open => commit = true,
                     egui::Event::Key {
+                        key: egui::Key::Enter,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if editing => {
+                        if module_focus && !modifiers.command {
+                            edit_newline = true;
+                        } else {
+                            edit_commit = true;
+                        }
+                    }
+                    egui::Event::Key {
                         key: egui::Key::Escape,
                         pressed: true,
                         ..
-                    } => cancel = true,
+                    } => {
+                        if editing {
+                            edit_cancel = true;
+                        } else {
+                            cancel = true;
+                        }
+                    }
                     egui::Event::Key {
                         key,
                         pressed: true,
                         modifiers,
                         ..
-                    } if !dialog_open && modifiers.command => match key {
-                        egui::Key::N => new = true,
-                        egui::Key::O => open = true,
+                    } if modifiers.command => match key {
                         egui::Key::S => save = true,
+                        egui::Key::N if !editing => new = true,
+                        egui::Key::O if !editing => open = true,
                         _ => {}
                     },
                     _ => {}
@@ -2192,6 +3534,30 @@ impl App {
                 self.path_dialog = None;
             } else if commit {
                 self.commit_path_dialog(now);
+            }
+        } else if editing {
+            if edit_clear {
+                self.designer_edit.clear();
+            }
+            let filtered: String = if module_focus {
+                edit_typed
+            } else {
+                edit_typed.chars().filter(|c| !c.is_control()).collect()
+            };
+            self.designer_edit.push_str(&filtered);
+            for _ in 0..edit_backspaces {
+                self.designer_edit.pop();
+            }
+            if edit_newline {
+                self.designer_edit.push('\n');
+            }
+            if edit_cancel {
+                self.designer_focus = None;
+                self.designer_edit.clear();
+            } else if edit_commit {
+                let _ = self.try_commit_focus(now);
+            } else if save && self.try_commit_focus(now) {
+                self.do_file_action(FileAction::Save, now);
             }
         } else {
             if cancel {
@@ -2390,83 +3756,8 @@ impl App {
             egui::pos2(x + w, client_bottom),
         );
         let props_rect = work_rect.shrink2(egui::vec2(4.0, 4.0));
-        let mut props_close = egui::Rect::NOTHING;
-        let mut props_editor_btn = egui::Rect::NOTHING;
-        if let Some(pkey) = self.designer_props.clone() {
-            let label = rows
-                .iter()
-                .find(|r| r.key == pkey)
-                .map(|r| r.label.clone())
-                .unwrap_or_default();
-            let lines = self.designer_props_lines(&pkey);
-            p.rect_filled(props_rect, 0.0, egui::Color32::WHITE);
-            let hdr = egui::Rect::from_min_size(props_rect.min, egui::vec2(props_rect.width(), 21.0));
-            p.rect_filled(hdr, 0.0, egui::Color32::from_rgb(0xCC, 0xCC, 0xCC));
-            let title = if label.is_empty() {
-                "Свойства".to_string()
-            } else {
-                format!("Свойства: {}", label)
-            };
-            text(p, hdr.left() + 6.0, hdr.top() + 4.0, &title, 13.0, egui::Color32::BLACK);
-            props_close = egui::Rect::from_min_size(egui::pos2(hdr.right() - 21.0, hdr.top()), egui::vec2(21.0, 21.0));
-            p.text(props_close.center(), egui::Align2::CENTER_CENTER, "✕", egui::FontId::proportional(12.0), egui::Color32::BLACK);
-            props_editor_btn = egui::Rect::from_min_size(
-                egui::pos2(props_rect.left() + 6.0, props_rect.bottom() - 29.0),
-                egui::vec2(120.0, 23.0),
-            );
-            btn(p, props_editor_btn, "Редактор объекта", egui::Color32::WHITE, BTN_BORDER, false);
-            let body = egui::Rect::from_min_max(
-                egui::pos2(props_rect.left() + 1.0, hdr.bottom()),
-                egui::pos2(props_rect.right() - 1.0, props_editor_btn.top() - 3.0),
-            );
-            let pcontent_h = lines.len() as f32 * TREE_ROW_H;
-            let pmax = (pcontent_h - body.height()).max(0.0);
-            if let Some(pt) = pointer {
-                if body.contains(pt) {
-                    let dy = ctx.input(|i| i.smooth_scroll_delta.y);
-                    if dy != 0.0 {
-                        self.props_scroll -= dy;
-                    }
-                }
-            }
-            self.props_scroll = self.props_scroll.clamp(0.0, pmax);
-            let bp = p.with_clip_rect(body);
-            let label_w = 170.0;
-            for (i, line) in lines.iter().enumerate() {
-                let ly = body.top() + 2.0 + i as f32 * TREE_ROW_H - self.props_scroll;
-                if ly + TREE_ROW_H < body.top() || ly > body.bottom() {
-                    continue;
-                }
-                match line {
-                    PLine::Section(s) => {
-                        bp.rect_filled(
-                            egui::Rect::from_min_size(egui::pos2(body.left(), ly), egui::vec2(body.width(), TREE_ROW_H)),
-                            0.0,
-                            egui::Color32::from_rgb(0xF2, 0xF2, 0xF2),
-                        );
-                        // bold approximated by double-strike (same as tree header)
-                        text(&bp, body.left() + 6.0, ly + 3.0, s, 13.0, egui::Color32::BLACK);
-                        text(&bp, body.left() + 6.6, ly + 3.0, s, 13.0, egui::Color32::BLACK);
-                    }
-                    PLine::Pair(k, v) => {
-                        text(&bp, body.left() + 6.0, ly + 3.0, k, 13.0, egui::Color32::from_rgb(0x4D, 0x4D, 0x4D));
-                        text(&bp, body.left() + label_w, ly + 3.0, v, 13.0, egui::Color32::BLACK);
-                    }
-                    PLine::Note(s) => {
-                        text(&bp, body.left() + label_w, ly + 3.0, s, 13.0, egui::Color32::BLACK);
-                    }
-                }
-            }
-            if pmax > 0.0 {
-                let sb = egui::Rect::from_min_size(egui::pos2(props_rect.right() - 15.0, body.top()), egui::vec2(14.0, body.height()));
-                p.rect_filled(sb, 0.0, egui::Color32::from_rgb(0xF0, 0xF0, 0xF0));
-                let th = (body.height() * body.height() / pcontent_h).clamp(24.0, body.height());
-                let ty = body.top() + (self.props_scroll / pmax) * (body.height() - th);
-                let thumb = egui::Rect::from_min_size(egui::pos2(sb.left(), ty), egui::vec2(14.0, th));
-                p.rect_filled(thumb, 0.0, egui::Color32::from_rgb(0xB5, 0xB5, 0xB5));
-                p.rect_stroke(thumb, 0.0, egui::Stroke::new(1.0, gray_dark), egui::StrokeKind::Inside);
-            }
-            p.rect_stroke(props_rect, 0.0, egui::Stroke::new(1.0, BTN_BORDER_A0), egui::StrokeKind::Inside);
+        let props_hit = if self.designer_props.is_some() {
+            self.draw_props_view(p, &rows, props_rect, pointer, ctx)
         } else {
             text(
                 p,
@@ -2484,7 +3775,11 @@ impl App {
                 13.0,
                 egui::Color32::from_rgb(0x80, 0x80, 0x80),
             );
-        }
+            PropsHit {
+                rect: props_rect,
+                ..PropsHit::default()
+            }
+        };
 
         // status bar y=bottom-17 h17
         p.rect_filled(egui::Rect::from_min_size(egui::pos2(x, client_bottom), egui::vec2(w, 17.0)), 0.0, cream);
@@ -2645,6 +3940,9 @@ impl App {
                 } else if pos.y >= y && pos.y < y + 23.0 && pos.x < x + w - 84.0 {
                     ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 } else if pos.x >= x && pos.x < x + 250.0 && pos.y >= tree_top && pos.y < client_bottom {
+                    if !self.try_commit_focus(now) {
+                        return;
+                    }
                     let idx = ((pos.y - tree_top + self.designer_scroll) / TREE_ROW_H).floor() as i32;
                     if idx >= 0 && (idx as usize) < rows.len() {
                         let row = rows[idx as usize].clone();
@@ -2674,12 +3972,8 @@ impl App {
                             }
                         }
                     }
-                } else if self.designer_props.is_some() && props_rect.contains(pos) {
-                    if props_close.contains(pos) {
-                        self.designer_props = None;
-                    } else if props_editor_btn.contains(pos) {
-                        self.open_designer_editor();
-                    }
+                } else if self.designer_props.is_some() && props_hit.rect.contains(pos) {
+                    self.handle_props_click(&props_hit, pos, now);
                 }
             }
         }
