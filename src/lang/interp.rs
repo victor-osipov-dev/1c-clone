@@ -7,11 +7,13 @@
 //! string/array/structure/map/query methods and core builtins (`Сообщить`,
 //! `Строка`, `Число`, `Дата`, `ЗначениеЗаполнено`, string/date functions,
 //! `Окр`, `Формат`, ...). Query objects execute against an optional read-only
-//! `Db` context passed via [`Interp::run_with_db`].
+//! `Db` context passed via [`Interp::run_with_db`]. Server form events and
+//! command procedures run through [`Interp::run_form_event`] (read-only),
+//! [`Interp::run_form_event_mut`] and [`Interp::run_form_procedure`].
 //! Identifiers and builtins are matched case-insensitively (1C rule).
 
 use super::ast::*;
-use crate::core::{Db, DocumentObject, Ref, Value};
+use crate::core::{CatalogItem, Db, DocumentObject, Ref, Value};
 use crate::meta::{MetadataObject, ObjectKind, TypeDef};
 use crate::query::QueryResult as EngineQueryResult;
 use std::collections::{BTreeMap, HashMap};
@@ -85,6 +87,97 @@ pub struct DocumentEventOutcome {
     /// The object as the handler left it; the caller applies the changes.
     pub document: DocumentObject,
     /// `Отказ` was set to a truthy value (always false for `ПриЗаписи`).
+    pub cancel: bool,
+}
+
+/// Standard server-side form events executed by the logical form runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormEvent {
+    /// `ПриСозданииНаСервере(Отказ, СтандартнаяОбработка)`.
+    CreateAtServer,
+    /// `ПриЧтенииНаСервере(ТекущийОбъект)`.
+    ReadAtServer,
+    /// `ПередЗаписьюНаСервере(Отказ, ТекущийОбъект)`.
+    BeforeWriteAtServer,
+    /// `ПриЗаписиНаСервере(Отказ, ТекущийОбъект)`.
+    OnWriteAtServer,
+    /// `ПослеЗаписиНаСервере(ТекущийОбъект, ПараметрыЗаписи)`.
+    AfterWriteAtServer,
+    /// `ПриОткрытии(Отказ)`.
+    OnOpen,
+}
+
+impl FormEvent {
+    /// All standard server form events in 1C execution order.
+    pub const ALL: [FormEvent; 6] = [
+        FormEvent::CreateAtServer,
+        FormEvent::ReadAtServer,
+        FormEvent::BeforeWriteAtServer,
+        FormEvent::OnWriteAtServer,
+        FormEvent::AfterWriteAtServer,
+        FormEvent::OnOpen,
+    ];
+
+    /// Canonical Russian 1C handler name (used as the form model event key).
+    pub fn handler_name(self) -> &'static str {
+        match self {
+            FormEvent::CreateAtServer => "ПриСозданииНаСервере",
+            FormEvent::ReadAtServer => "ПриЧтенииНаСервере",
+            FormEvent::BeforeWriteAtServer => "ПередЗаписьюНаСервере",
+            FormEvent::OnWriteAtServer => "ПриЗаписиНаСервере",
+            FormEvent::AfterWriteAtServer => "ПослеЗаписиНаСервере",
+            FormEvent::OnOpen => "ПриОткрытии",
+        }
+    }
+
+    /// Russian and English names accepted when looking up the handler.
+    pub fn aliases(self) -> &'static [&'static str] {
+        match self {
+            FormEvent::CreateAtServer => &["ПриСозданииНаСервере", "OnCreateAtServer"],
+            FormEvent::ReadAtServer => &["ПриЧтенииНаСервере", "OnReadAtServer"],
+            FormEvent::BeforeWriteAtServer => &["ПередЗаписьюНаСервере", "BeforeWriteAtServer"],
+            FormEvent::OnWriteAtServer => &["ПриЗаписиНаСервере", "OnWriteAtServer"],
+            FormEvent::AfterWriteAtServer => {
+                &["ПослеЗаписиНаСервере", "AfterWriteAtServer"]
+            }
+            FormEvent::OnOpen => &["ПриОткрытии", "OnOpen"],
+        }
+    }
+
+    /// Events whose handler has an `Отказ` parameter that can cancel the
+    /// operation (`ПриЗаписиНаСервере` also accepts `Отказ` in 1C forms).
+    pub fn passes_cancel(self) -> bool {
+        matches!(
+            self,
+            FormEvent::CreateAtServer
+                | FormEvent::BeforeWriteAtServer
+                | FormEvent::OnWriteAtServer
+                | FormEvent::OnOpen
+        )
+    }
+}
+
+/// State passed into a form module procedure: the owner object (catalog item
+/// or document) and the form attributes/variables visible in the module.
+#[derive(Debug, Clone)]
+pub struct FormEventInput {
+    pub object_kind: ObjectKind,
+    pub object_name: String,
+    /// Document state (documents only).
+    pub document: Option<DocumentObject>,
+    /// Catalog item state (catalogs only).
+    pub catalog: Option<CatalogItem>,
+    /// Form attributes and special variables keyed by lowercase 1C name.
+    pub variables: BTreeMap<String, Value>,
+}
+
+/// State returned by a form module procedure after the handler ran.
+#[derive(Debug, Clone)]
+pub struct FormEventOutcome {
+    pub document: Option<DocumentObject>,
+    pub catalog: Option<CatalogItem>,
+    pub variables: BTreeMap<String, Value>,
+    /// `Отказ` was set to a truthy value by a cancelling event handler.
     pub cancel: bool,
 }
 
@@ -359,6 +452,204 @@ impl Interp {
             *db = working;
         }
         Ok(DocumentEventOutcome { document, cancel })
+    }
+
+    /// Run one server form event (`ПриСозданииНаСервере`, `ПриЧтенииНаСервере`,
+    /// `ПередЗаписьюНаСервере`, `ПриЗаписиНаСервере`, `ПослеЗаписиНаСервере`
+    /// or `ПриОткрытии`) against a **read-only** copy of `db` (constructor /
+    /// form opening phase). Handlers attempting to write data get a runtime
+    /// error. The handler may modify the owner object and form variables; the
+    /// resulting state is returned in [`FormEventOutcome`].
+    pub fn run_form_event(
+        db: &Db,
+        input: FormEventInput,
+        module_source: &str,
+        event: FormEvent,
+    ) -> Result<FormEventOutcome, LangError> {
+        let mut interp = Interp::new();
+        interp.db = Some(db.clone());
+        interp.db_writable = false;
+        interp.run_form_module_proc(&input, module_source, Some(event), None)
+    }
+
+    /// Run one server form event with a writable working copy of `db`. The
+    /// working copy is committed back to `db` only when the handler succeeds
+    /// and does not set `Отказ` (cancel rolls the transaction back).
+    pub fn run_form_event_mut(
+        db: &mut Db,
+        input: FormEventInput,
+        module_source: &str,
+        event: FormEvent,
+    ) -> Result<FormEventOutcome, LangError> {
+        let mut interp = Interp::new();
+        interp.db = Some(db.clone());
+        interp.db_writable = true;
+        let outcome = interp.run_form_module_proc(&input, module_source, Some(event), None)?;
+        if !outcome.cancel {
+            if let Some(working) = interp.db.take() {
+                *db = working;
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Run a user form command handler procedure (`Команда...`) with a
+    /// writable working copy of `db`; commits only on success.
+    pub fn run_form_procedure(
+        db: &mut Db,
+        input: FormEventInput,
+        module_source: &str,
+        procedure: &str,
+    ) -> Result<FormEventOutcome, LangError> {
+        let mut interp = Interp::new();
+        interp.db = Some(db.clone());
+        interp.db_writable = true;
+        let outcome =
+            interp.run_form_module_proc(&input, module_source, None, Some(procedure))?;
+        if !outcome.cancel {
+            if let Some(working) = interp.db.take() {
+                *db = working;
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// Shared runner for form event handlers and command procedures.
+    ///
+    /// Binds `ЭтотОбъект`/`ThisObject`/`Объект`/`Object` to the document or
+    /// catalog object state, form variables into the module frame (lowercase
+    /// 1C names), executes the module body once, then the handler with
+    /// parameters bound by convention names:
+    /// `Отказ`/`Cancel` = `Ложь`, `ТекущийОбъект`/`CurrentObject` = object,
+    /// `СтандартнаяОбработка`/`StandardProcessing` = `Истина`,
+    /// `ПараметрыЗаписи`/`WriteParameters` and `Команда`/`Command` =
+    /// `Неопределено` (modeled: no command/write-parameters object yet).
+    fn run_form_module_proc(
+        &mut self,
+        input: &FormEventInput,
+        module_source: &str,
+        event: Option<FormEvent>,
+        procedure: Option<&str>,
+    ) -> Result<FormEventOutcome, LangError> {
+        let module = super::parser::parse_module(module_source).map_err(LangError::Parse)?;
+        let meta = self
+            .db
+            .as_ref()
+            .ok_or_else(|| LangError::Runtime("нет контекста базы данных".into()))?
+            .config
+            .objects
+            .iter()
+            .find(|o| o.kind == input.object_kind && names_eq(&o.name, &input.object_name))
+            .cloned()
+            .ok_or_else(|| {
+                LangError::Runtime(format!("объект не найден: {}", input.object_name))
+            })?;
+
+        let (object_value, object_id) = match input.object_kind {
+            ObjectKind::Document => {
+                let doc = input.document.clone().unwrap_or_default();
+                let id = self.register_document_state(&meta, &doc);
+                (Value::DocumentObject(id), id)
+            }
+            ObjectKind::Catalog => {
+                let item = input.catalog.clone().unwrap_or(CatalogItem {
+                    code: String::new(),
+                    description: String::new(),
+                    attrs: BTreeMap::new(),
+                    marked: false,
+                });
+                let id = self.register_catalog_state(&meta, &item);
+                (Value::CatalogObject(id), id)
+            }
+            _ => {
+                return Err(LangError::Runtime(format!(
+                    "форма для объекта типа {:?} не поддерживается",
+                    input.object_kind
+                )))
+            }
+        };
+
+        for f in &module.functions {
+            self.funcs.insert(norm(&f.name), f.clone());
+        }
+        for v in &module.vars {
+            self.frames[0].entry(norm(v)).or_insert(Value::Undefined);
+        }
+        for (k, v) in &input.variables {
+            self.frames[0].insert(norm(k), v.clone());
+        }
+        for alias in ["этотобъект", "thisobject", "объект", "object"] {
+            self.frames[0].insert(alias.to_string(), object_value.clone());
+        }
+        match self.exec_block(&module.body)? {
+            Flow::None | Flow::Return(_) => {}
+            Flow::Break | Flow::Continue => {
+                return Err(LangError::Runtime("Прервать/Продолжить вне цикла".into()))
+            }
+        }
+
+        let handler = if let Some(event) = event {
+            event
+                .aliases()
+                .iter()
+                .find_map(|name| self.funcs.get(&norm(name)).cloned())
+        } else if let Some(procedure) = procedure {
+            Some(self.funcs.get(&norm(procedure)).cloned().ok_or_else(|| {
+                LangError::Runtime(format!("процедура не найдена: {}", procedure))
+            })?)
+        } else {
+            None
+        };
+
+        let mut cancel = false;
+        if let Some(f) = handler {
+            let mut frame = HashMap::new();
+            let mut cancel_key = None;
+            for p in &f.params {
+                let key = norm(p);
+                let value = match key.as_str() {
+                    "отказ" | "cancel" => {
+                        cancel_key = Some(key.clone());
+                        Value::Bool(false)
+                    }
+                    "текущийобъект" | "currentobject" => object_value.clone(),
+                    "стандартнаяобработка" | "standardprocessing" => Value::Bool(true),
+                    _ => Value::Undefined,
+                };
+                frame.insert(key, value);
+            }
+            self.frames.push(frame);
+            let result = self.exec_block(&f.body);
+            let final_frame = self.frames.pop().unwrap_or_default();
+            result?;
+            if event.map(|e| e.passes_cancel()).unwrap_or(false) {
+                if let Some(key) = cancel_key {
+                    cancel = final_frame
+                        .get(&key)
+                        .map(|v| v.truthy())
+                        .unwrap_or(false);
+                }
+            }
+        }
+
+        let (document, catalog) = match input.object_kind {
+            ObjectKind::Document => (Some(self.document_state_to_object(object_id)?), None),
+            ObjectKind::Catalog => (None, Some(self.catalog_state_to_item(object_id)?)),
+            _ => (None, None),
+        };
+        let mut variables: BTreeMap<String, Value> = self.frames[0]
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for alias in ["этотобъект", "thisobject", "объект", "object"] {
+            variables.remove(alias);
+        }
+        Ok(FormEventOutcome {
+            document,
+            catalog,
+            variables,
+            cancel,
+        })
     }
 
     // ---- Variable access --------------------------------------------------
@@ -1529,6 +1820,43 @@ impl Interp {
             marked: doc.marked,
             attrs: doc.attrs.clone(),
             tabular: doc.sections.clone(),
+        })
+    }
+
+    /// Seed the interpreter's catalog object registry from a core catalog item.
+    fn register_catalog_state(&mut self, meta: &MetadataObject, item: &CatalogItem) -> usize {
+        let mut attrs = item.attrs.clone();
+        for a in &meta.attributes {
+            if names_eq(&a.name, "Наименование") {
+                continue;
+            }
+            attrs
+                .entry(a.name.clone())
+                .or_insert_with(|| a.ty.default_value());
+        }
+        let id = self.catalog_objects.len();
+        self.catalog_objects.push(CatalogObjectState {
+            meta: meta.clone(),
+            code: item.code.clone(),
+            description: item.description.clone(),
+            marked: item.marked,
+            attrs,
+            written: !item.code.is_empty(),
+        });
+        id
+    }
+
+    /// Read a catalog object registry entry back as a core catalog item.
+    fn catalog_state_to_item(&self, id: usize) -> Result<CatalogItem, LangError> {
+        let obj = self
+            .catalog_objects
+            .get(id)
+            .ok_or_else(|| LangError::Runtime("элемент справочника не найден".into()))?;
+        Ok(CatalogItem {
+            code: obj.code.clone(),
+            description: obj.description.clone(),
+            attrs: obj.attrs.clone(),
+            marked: obj.marked,
         })
     }
 

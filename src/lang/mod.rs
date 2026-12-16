@@ -15,7 +15,10 @@ mod tests_slice5;
 #[cfg(test)]
 mod tests_object_module;
 
-pub use interp::{DocumentEvent, DocumentEventOutcome, Interp, LangError, RunResult};
+pub use interp::{
+    DocumentEvent, DocumentEventOutcome, FormEvent, FormEventInput, FormEventOutcome, Interp,
+    LangError, RunResult,
+};
 pub use lexer::{tokenize, Kw, Token};
 pub use parser::parse_module;
 
