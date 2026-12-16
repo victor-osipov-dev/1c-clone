@@ -23,6 +23,7 @@
 - [ ] `src/designer/model.rs` — модель конфигурации, slice 2 (формы и модули). `[claimed by agent-a]`
 - [ ] `src/bin/gui.rs`, `src/designer/project.rs`, `src/designer/mod.rs` — управление проектами конфигуратора. `[claimed by agent-b]`
 - [ ] `src/designer/model.rs` в ветке `victor` (`9e4fc29`) — альтернативная модель. Не вливается: наша модель (agent-a) выбрана как основная. `project.rs` из `victor` (`6178fcb`) используется только как референс.
+- [ ] `src/ui/*` — аудит интерфейса против живого 1С (текст, обрезка, отступы). `[claimed by agent-a]` (gui.rs остаётся за agent-b до мержа проекта)
 
 ## Configurator backlog
 

@@ -7,13 +7,15 @@
 // column proportions 5.2/67.5/7.4/6.4/6.4/rest.
 use clone1c_rust::api::Session;
 use clone1c_rust::core::Value;
+use clone1c_rust::designer::model::ConfigModel;
+use clone1c_rust::designer::project::{default_recent_path, Project, RecentProjects};
 use clone1c_rust::meta::{Attribute, AttributeRole, Configuration, FormKind, MetadataObject, ObjectKind, TypeDef};
 use clone1c_rust::ui::kit::*;
 use clone1c_rust::ui::skin::*;
 use clone1c_rust::{fmt_money, fmt_num};
 use eframe::egui;
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Default)]
 struct GuiLine {
@@ -52,6 +54,94 @@ enum PLine {
     Section(String),
     Pair(String, String),
     Note(String),
+}
+
+// ---- Configurator project management ---------------------------------------
+// The "Файл" menu is data-driven like the enterprise "Еще" menus: rows are
+// rebuilt every frame from the project state, so recently opened projects show
+// up without touching any measured geometry.
+#[derive(Clone, PartialEq, Eq)]
+enum FileAction {
+    New,
+    Open,
+    Save,
+    SaveAs,
+    OpenRecent(PathBuf),
+}
+
+enum FileRow {
+    Sep,
+    Action(FileAction, String),
+    Header(String),
+    Hint(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DialogAction {
+    Open,
+    SaveAs,
+}
+
+/// Inline path prompt (the GUI has no native file dialog).
+struct PathDialog {
+    action: DialogAction,
+    text: String,
+    error: Option<String>,
+}
+
+const FILE_MENU_W: f32 = 340.0;
+
+fn file_action_hint(action: &FileAction) -> &'static str {
+    match action {
+        FileAction::New => "Ctrl+N",
+        FileAction::Open => "Ctrl+O",
+        FileAction::Save => "Ctrl+S",
+        FileAction::SaveAs | FileAction::OpenRecent(_) => "",
+    }
+}
+
+/// Shorten a long path for a menu row, keeping the (most useful) tail.
+fn ellipsize(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    let tail: String = text.chars().skip(count - (max_chars - 1)).collect();
+    format!("…{}", tail)
+}
+
+// Geometry of the inline path prompt, shared by drawing and hit-testing.
+fn path_dialog_rect(x: f32, y: f32, w: f32, bottom: f32) -> egui::Rect {
+    let dw = 560.0_f32.min((w - 40.0).max(320.0));
+    let dh = 142.0;
+    egui::Rect::from_min_size(
+        egui::pos2(
+            x + ((w - dw) / 2.0).max(8.0),
+            y + ((bottom - y - dh) / 2.0).max(8.0),
+        ),
+        egui::vec2(dw, dh),
+    )
+}
+
+fn path_dialog_input_rect(rect: egui::Rect) -> egui::Rect {
+    egui::Rect::from_min_size(
+        egui::pos2(rect.left() + 12.0, rect.top() + 48.0),
+        egui::vec2(rect.width() - 24.0, 22.0),
+    )
+}
+
+fn path_dialog_ok_rect(rect: egui::Rect) -> egui::Rect {
+    egui::Rect::from_min_size(
+        egui::pos2(rect.right() - 186.0, rect.bottom() - 30.0),
+        egui::vec2(80.0, 24.0),
+    )
+}
+
+fn path_dialog_cancel_rect(rect: egui::Rect) -> egui::Rect {
+    egui::Rect::from_min_size(
+        egui::pos2(rect.right() - 98.0, rect.bottom() - 30.0),
+        egui::vec2(88.0, 24.0),
+    )
 }
 
 fn tree_text_x(level: u8) -> f32 {
@@ -689,6 +779,14 @@ struct App {
     designer_props: Option<String>,
     props_scroll: f32,
     designer_last_key: String,
+    // Configurator project (lazily built from the session configuration)
+    project: Option<Project>,
+    recent: RecentProjects,
+    recent_loaded: bool,
+    file_menu_open: bool,
+    path_dialog: Option<PathDialog>,
+    project_notice: Option<(String, f64)>,
+    last_window_title: String,
     editor_open: bool,
     editor_is_catalog: bool,
     editor_object: String,
@@ -775,6 +873,13 @@ impl Default for App {
             designer_props: None,
             props_scroll: 0.0,
             designer_last_key: String::new(),
+            project: None,
+            recent: RecentProjects::new(),
+            recent_loaded: false,
+            file_menu_open: false,
+            path_dialog: None,
+            project_notice: None,
+            last_window_title: String::new(),
             editor_open: false,
             editor_is_catalog: true,
             editor_object: "Номенклатура".into(),
@@ -1606,6 +1711,493 @@ impl App {
         }
     }
 
+    // ---- project management ------------------------------------------------
+    // Slice 1 wiring: the project mirrors the session configuration on entry;
+    // opening/creating a project replaces the session configuration so the
+    // read-only designer tree shows the project content. Editing is not wired
+    // to the model yet, so only "Создать проект" (never saved) sets the dirty
+    // flag, and saving clears it.
+
+    fn ensure_project(&mut self) {
+        if self.project.is_none() {
+            self.project = Some(Project::new(ConfigModel::from_configuration(
+                &self.session.db.config,
+            )));
+        }
+        if !self.recent_loaded {
+            self.recent = default_recent_path()
+                .map(RecentProjects::load)
+                .unwrap_or_default();
+            self.recent_loaded = true;
+        }
+    }
+
+    fn notify(&mut self, message: impl Into<String>, now: f64) {
+        self.project_notice = Some((message.into(), now));
+    }
+
+    fn save_recent_list(&self) {
+        if let Some(path) = default_recent_path() {
+            // A recent list that cannot be written is not fatal.
+            let _ = self.recent.save(path);
+        }
+    }
+
+    /// Make `project` the current one and mirror it into the designer tree.
+    fn adopt_project(&mut self, project: Project) {
+        self.session.db.config = project.model.to_configuration();
+        self.designer_sel = "root".into();
+        self.designer_expanded = HashSet::from(["root".to_string()]);
+        self.designer_props = None;
+        self.designer_scroll = 0.0;
+        self.props_scroll = 0.0;
+        self.project = Some(project);
+    }
+
+    fn open_project_path(&mut self, path: &Path, now: f64) {
+        match Project::open(path) {
+            Ok(project) => {
+                self.recent.add_prune(path.to_path_buf());
+                self.save_recent_list();
+                self.adopt_project(project);
+                self.notify(format!("Проект открыт: {}", path.display()), now);
+            }
+            Err(e) => {
+                if !path.exists() {
+                    self.recent.remove(path);
+                    self.save_recent_list();
+                }
+                self.notify(format!("Не удалось открыть: {}", e), now);
+            }
+        }
+    }
+
+    fn save_current(&mut self, now: f64) {
+        let result = match self.project.as_mut() {
+            Some(project) => project.save(),
+            None => return,
+        };
+        match result {
+            Ok(()) => {
+                if let Some(path) = self.project.as_ref().and_then(|p| p.path.clone()) {
+                    self.recent.add_prune(path);
+                    self.save_recent_list();
+                }
+                self.notify("Проект сохранён", now);
+            }
+            Err(e) => self.notify(format!("Не удалось сохранить: {}", e), now),
+        }
+    }
+
+    fn open_path_dialog(&mut self, action: DialogAction) {
+        let current = self.project.as_ref().and_then(|p| p.path.clone());
+        let text = match action {
+            DialogAction::SaveAs => current
+                .or_else(|| {
+                    std::env::current_dir()
+                        .ok()
+                        .map(|d| d.join("configuration.txt"))
+                })
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            DialogAction::Open => self
+                .recent
+                .items()
+                .first()
+                .cloned()
+                .or(current)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        };
+        self.path_dialog = Some(PathDialog {
+            action,
+            text,
+            error: None,
+        });
+        self.file_menu_open = false;
+    }
+
+    fn commit_path_dialog(&mut self, now: f64) {
+        let Some(dialog) = self.path_dialog.take() else {
+            return;
+        };
+        let text = dialog.text.trim().to_string();
+        if text.is_empty() {
+            self.path_dialog = Some(PathDialog {
+                action: dialog.action,
+                text: dialog.text,
+                error: Some("Укажите путь к файлу".into()),
+            });
+            return;
+        }
+        let path = PathBuf::from(&text);
+        match dialog.action {
+            DialogAction::Open => match Project::open(&path) {
+                Ok(project) => {
+                    self.recent.add_prune(path);
+                    self.save_recent_list();
+                    self.adopt_project(project);
+                    self.notify(format!("Проект открыт: {}", text), now);
+                }
+                Err(e) => {
+                    self.path_dialog = Some(PathDialog {
+                        action: dialog.action,
+                        text: dialog.text,
+                        error: Some(e.to_string()),
+                    });
+                }
+            },
+            DialogAction::SaveAs => {
+                let result = match self.project.as_mut() {
+                    Some(project) => project.save_as(&path),
+                    None => return,
+                };
+                match result {
+                    Ok(()) => {
+                        self.recent.add_prune(path);
+                        self.save_recent_list();
+                        self.notify(format!("Проект сохранён: {}", text), now);
+                    }
+                    Err(e) => {
+                        self.path_dialog = Some(PathDialog {
+                            action: dialog.action,
+                            text: dialog.text,
+                            error: Some(e.to_string()),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn do_file_action(&mut self, action: FileAction, now: f64) {
+        match action {
+            FileAction::New => {
+                let mut project =
+                    Project::new(ConfigModel::new("Новая конфигурация", "Новая конфигурация"));
+                // A project that was never saved has changes to save.
+                project.mark_dirty();
+                self.adopt_project(project);
+                self.notify("Создан новый проект (не сохранён)", now);
+            }
+            FileAction::Open => self.open_path_dialog(DialogAction::Open),
+            FileAction::Save => {
+                if self.project.as_ref().and_then(|p| p.path.as_ref()).is_some() {
+                    self.save_current(now);
+                } else {
+                    self.open_path_dialog(DialogAction::SaveAs);
+                }
+            }
+            FileAction::SaveAs => self.open_path_dialog(DialogAction::SaveAs),
+            FileAction::OpenRecent(path) => self.open_project_path(&path, now),
+        }
+    }
+
+    /// Project menu rows: fixed commands, then the recent list (newest first).
+    fn designer_file_rows(&self) -> Vec<FileRow> {
+        let mut rows = vec![
+            FileRow::Action(FileAction::New, "Создать проект".into()),
+            FileRow::Action(FileAction::Open, "Открыть проект...".into()),
+            FileRow::Sep,
+            FileRow::Action(FileAction::Save, "Сохранить".into()),
+            FileRow::Action(FileAction::SaveAs, "Сохранить как...".into()),
+            FileRow::Sep,
+            FileRow::Header("Недавние проекты".into()),
+        ];
+        if self.recent.is_empty() {
+            rows.push(FileRow::Hint("нет недавних проектов".into()));
+        } else {
+            for path in self.recent.items() {
+                rows.push(FileRow::Action(
+                    FileAction::OpenRecent(path.clone()),
+                    ellipsize(&path.to_string_lossy(), 52),
+                ));
+            }
+        }
+        rows
+    }
+
+    fn designer_file_menu_rect(&self, x: f32, y: f32) -> egui::Rect {
+        let height: f32 = self
+            .designer_file_rows()
+            .iter()
+            .map(|row| match row {
+                FileRow::Sep => MENU_SEP_H,
+                _ => MENU_ROW_H,
+            })
+            .sum();
+        egui::Rect::from_min_size(
+            egui::pos2(x + 8.0, y + 45.0),
+            egui::vec2(FILE_MENU_W, height + 4.0),
+        )
+    }
+
+    fn designer_file_row_at(&self, pos: egui::Pos2, rect: egui::Rect) -> Option<FileAction> {
+        if !rect.contains(pos) {
+            return None;
+        }
+        let mut top = rect.top() + 2.0;
+        for row in self.designer_file_rows() {
+            let height = match row {
+                FileRow::Sep => MENU_SEP_H,
+                _ => MENU_ROW_H,
+            };
+            let row_rect = egui::Rect::from_min_size(
+                egui::pos2(rect.left(), top),
+                egui::vec2(rect.width(), height),
+            );
+            if row_rect.contains(pos) {
+                return match row {
+                    FileRow::Action(action, _) => Some(action),
+                    _ => None,
+                };
+            }
+            top += height;
+        }
+        None
+    }
+
+    fn draw_designer_file_menu(
+        &self,
+        p: &egui::Painter,
+        x: f32,
+        y: f32,
+        pointer: Option<egui::Pos2>,
+    ) {
+        let rect = self.designer_file_menu_rect(x, y);
+        p.rect_filled(rect, 0.0, egui::Color32::WHITE);
+        p.rect_stroke(
+            rect,
+            0.0,
+            egui::Stroke::new(1.0, MENU_BORDER),
+            egui::StrokeKind::Inside,
+        );
+        let mut top = rect.top() + 2.0;
+        for row in self.designer_file_rows() {
+            match row {
+                FileRow::Sep => {
+                    p.line_segment(
+                        [
+                            egui::pos2(rect.left() + 4.0, top + MENU_SEP_H / 2.0),
+                            egui::pos2(rect.right() - 4.0, top + MENU_SEP_H / 2.0),
+                        ],
+                        egui::Stroke::new(1.0, MENU_SEP),
+                    );
+                    top += MENU_SEP_H;
+                }
+                FileRow::Header(label) => {
+                    text(p, rect.left() + 8.0, top + 6.0, &label, 12.0, MENU_HINT);
+                    top += MENU_ROW_H;
+                }
+                FileRow::Hint(label) => {
+                    text(
+                        p,
+                        rect.left() + 16.0,
+                        top + 6.0,
+                        &label,
+                        13.0,
+                        MENU_DISABLED,
+                    );
+                    top += MENU_ROW_H;
+                }
+                FileRow::Action(action, label) => {
+                    let row_rect = egui::Rect::from_min_size(
+                        egui::pos2(rect.left(), top),
+                        egui::vec2(rect.width(), MENU_ROW_H),
+                    );
+                    if pointer.map(|pt| row_rect.contains(pt)).unwrap_or(false) {
+                        p.rect_filled(row_rect, 0.0, SEL_FILL);
+                    }
+                    text(p, rect.left() + 8.0, top + 6.0, &label, 13.0, egui::Color32::BLACK);
+                    let hint = file_action_hint(&action);
+                    if !hint.is_empty() {
+                        p.text(
+                            egui::pos2(rect.right() - 8.0, top + 6.0),
+                            egui::Align2::RIGHT_TOP,
+                            hint,
+                            egui::FontId::proportional(12.0),
+                            MENU_HINT,
+                        );
+                    }
+                    top += MENU_ROW_H;
+                }
+            }
+        }
+    }
+
+    fn draw_path_dialog(
+        &self,
+        p: &egui::Painter,
+        x: f32,
+        y: f32,
+        w: f32,
+        bottom: f32,
+    ) {
+        let Some(dialog) = &self.path_dialog else {
+            return;
+        };
+        let rect = path_dialog_rect(x, y, w, bottom);
+        let gray = egui::Color32::from_rgb(0xCC, 0xCC, 0xCC);
+        p.rect_filled(rect, 0.0, egui::Color32::from_rgb(252, 250, 235));
+        p.rect_stroke(
+            rect,
+            0.0,
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(0x80, 0x80, 0x80)),
+            egui::StrokeKind::Inside,
+        );
+        let header = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), 22.0));
+        p.rect_filled(header, 0.0, gray);
+        let title = match dialog.action {
+            DialogAction::Open => "Открыть проект",
+            DialogAction::SaveAs => "Сохранить проект как",
+        };
+        text(p, header.left() + 6.0, header.top() + 4.0, title, 13.0, egui::Color32::BLACK);
+        text(
+            p,
+            rect.left() + 12.0,
+            rect.top() + 30.0,
+            "Путь к файлу проекта:",
+            13.0,
+            egui::Color32::BLACK,
+        );
+        let input = path_dialog_input_rect(rect);
+        p.rect_filled(input, 0.0, egui::Color32::WHITE);
+        p.rect_stroke(
+            input,
+            0.0,
+            egui::Stroke::new(1.0, BTN_BORDER_A0),
+            egui::StrokeKind::Inside,
+        );
+        let shown = ellipsize(&dialog.text, 72);
+        text(p, input.left() + 4.0, input.top() + 3.0, &shown, 13.0, egui::Color32::BLACK);
+        let caret_x = input.left()
+            + 4.0
+            + p.layout_no_wrap(
+                shown,
+                egui::FontId::proportional(13.0),
+                egui::Color32::BLACK,
+            )
+            .size()
+            .x;
+        p.line_segment(
+            [
+                egui::pos2(caret_x + 1.0, input.top() + 3.0),
+                egui::pos2(caret_x + 1.0, input.bottom() - 3.0),
+            ],
+            egui::Stroke::new(1.0, egui::Color32::BLACK),
+        );
+        if let Some(error) = &dialog.error {
+            text(
+                p,
+                rect.left() + 12.0,
+                rect.top() + 74.0,
+                &ellipsize(error, 76),
+                12.0,
+                egui::Color32::from_rgb(0xC0, 0x00, 0x00),
+            );
+        }
+        btn(
+            p,
+            path_dialog_ok_rect(rect),
+            "OK",
+            egui::Color32::WHITE,
+            BTN_BORDER,
+            false,
+        );
+        btn(
+            p,
+            path_dialog_cancel_rect(rect),
+            "Отмена",
+            egui::Color32::WHITE,
+            BTN_BORDER,
+            false,
+        );
+    }
+
+    fn handle_project_keys(&mut self, ctx: &egui::Context, now: f64) {
+        let dialog_open = self.path_dialog.is_some();
+        let mut typed = String::new();
+        let mut backspaces = 0usize;
+        let mut clear = false;
+        let mut commit = false;
+        let mut cancel = false;
+        let mut new = false;
+        let mut open = false;
+        let mut save = false;
+        ctx.input(|i| {
+            for ev in &i.events {
+                match ev {
+                    egui::Event::Text(t) if dialog_open => typed.push_str(t),
+                    egui::Event::Key {
+                        key: egui::Key::Backspace,
+                        pressed: true,
+                        ..
+                    } if dialog_open => backspaces += 1,
+                    egui::Event::Key {
+                        key: egui::Key::A,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if dialog_open && modifiers.command => clear = true,
+                    egui::Event::Key {
+                        key: egui::Key::Enter,
+                        pressed: true,
+                        ..
+                    } if dialog_open => commit = true,
+                    egui::Event::Key {
+                        key: egui::Key::Escape,
+                        pressed: true,
+                        ..
+                    } => cancel = true,
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if !dialog_open && modifiers.command => match key {
+                        egui::Key::N => new = true,
+                        egui::Key::O => open = true,
+                        egui::Key::S => save = true,
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+        });
+        if dialog_open {
+            if let Some(dialog) = &mut self.path_dialog {
+                if clear {
+                    dialog.text.clear();
+                }
+                dialog.text.push_str(&typed);
+                for _ in 0..backspaces {
+                    dialog.text.pop();
+                }
+                if !typed.is_empty() || backspaces > 0 || clear {
+                    dialog.error = None;
+                }
+            }
+            if cancel {
+                self.path_dialog = None;
+            } else if commit {
+                self.commit_path_dialog(now);
+            }
+        } else {
+            if cancel {
+                self.file_menu_open = false;
+            }
+            if new {
+                self.do_file_action(FileAction::New, now);
+            }
+            if open {
+                self.open_path_dialog(DialogAction::Open);
+            }
+            if save {
+                self.do_file_action(FileAction::Save, now);
+            }
+        }
+    }
+
     fn draw_designer(&mut self, p: &egui::Painter, rect: egui::Rect, ctx: &egui::Context, pointer: Option<egui::Pos2>, clicked: bool, now: f64) {
         // Configurator shell, measured live in agent-a VM (1024x768 guest, absolute px)
         let x = rect.left();
@@ -1619,12 +2211,29 @@ impl App {
         let gray_border = egui::Color32::from_rgb(0xA0, 0xA0, 0xA0);
         let gray_dark = egui::Color32::from_rgb(0x80, 0x80, 0x80);
 
+        // Project state: lazily built from the session configuration, then
+        // driven by the «Файл» menu (no native file dialog, see path_dialog).
+        self.ensure_project();
+        self.handle_project_keys(ctx, now);
+
         // title bar h23
         p.rect_filled(egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, 23.0)), 0.0, title_fill);
         let icon = egui::Rect::from_min_size(egui::pos2(x + 11.0, y + 5.0), egui::vec2(12.0, 12.0));
         p.rect_filled(icon, 0.0, egui::Color32::from_rgb(0xCC, 0x00, 0x00));
         p.text(icon.center(), egui::Align2::CENTER_CENTER, "1C", egui::FontId::proportional(6.0), egui::Color32::WHITE);
-        text(p, x + 25.0, y + 4.0, "Конфигуратор (учебная версия) - Конфигурация", 13.0, egui::Color32::BLACK);
+        let project_title = self
+            .project
+            .as_ref()
+            .map(|project| project.title())
+            .unwrap_or_default();
+        let caption = format!("Конфигуратор (учебная версия) - {}", project_title);
+        text(p, x + 25.0, y + 4.0, &caption, 13.0, egui::Color32::BLACK);
+        // Keep the OS window title in sync (it also carries the dirty marker).
+        let window_title = format!("Конфигуратор - {}", project_title);
+        if window_title != self.last_window_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(window_title.clone()));
+            self.last_window_title = window_title;
+        }
         let btn_min = egui::Rect::from_min_size(egui::pos2(x + w - 84.0, y), egui::vec2(28.0, 23.0));
         let btn_max = egui::Rect::from_min_size(egui::pos2(x + w - 56.0, y), egui::vec2(28.0, 23.0));
         let btn_close = egui::Rect::from_min_size(egui::pos2(x + w - 28.0, y), egui::vec2(28.0, 23.0));
@@ -1634,6 +2243,11 @@ impl App {
 
         // menu bar y23-45
         p.rect_filled(egui::Rect::from_min_size(egui::pos2(x, y + 23.0), egui::vec2(w, 22.0)), 0.0, cream);
+        let file_menu_btn =
+            egui::Rect::from_min_size(egui::pos2(x + 10.0, y + 23.0), egui::vec2(44.0, 22.0));
+        if self.file_menu_open {
+            p.rect_filled(file_menu_btn, 0.0, SEL_FILL);
+        }
         for (mx, label) in [
             (16.0, "Файл"),
             (58.0, "Правка"),
@@ -1961,10 +2575,44 @@ impl App {
             p.rect_stroke(ed_rect, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(0x80, 0x80, 0x80)), egui::StrokeKind::Inside);
         }
 
-        // interactions: window buttons / drag (title bar), row click select
+        // Project menu and path prompt are topmost overlays.
+        if self.file_menu_open {
+            self.draw_designer_file_menu(p, x, y, pointer);
+        }
+        self.draw_path_dialog(p, x, y, w, bottom);
+
+        // Notice line in the status bar (saved/opened/error), 4 s.
+        if let Some((message, at)) = self.project_notice.clone() {
+            if now - at < 4.0 {
+                text(p, x + 8.0, client_bottom + 2.0, &message, 12.0, egui::Color32::from_rgb(0x20, 0x40, 0x80));
+            } else {
+                self.project_notice = None;
+            }
+        }
+
+        // interactions: overlays are modal; otherwise window buttons, tree rows
+        // and the properties panel.
         if clicked {
             if let Some(pos) = pointer {
-                if self.editor_open {
+                if self.path_dialog.is_some() {
+                    let dialog_rect = path_dialog_rect(x, y, w, bottom);
+                    if path_dialog_ok_rect(dialog_rect).contains(pos) {
+                        self.commit_path_dialog(now);
+                    } else if path_dialog_cancel_rect(dialog_rect).contains(pos) {
+                        self.path_dialog = None;
+                    }
+                } else if self.file_menu_open {
+                    let menu_rect = self.designer_file_menu_rect(x, y);
+                    if let Some(action) = self.designer_file_row_at(pos, menu_rect) {
+                        self.file_menu_open = false;
+                        self.do_file_action(action, now);
+                    } else {
+                        // outside the rows (including the «Файл» label) closes
+                        self.file_menu_open = false;
+                    }
+                } else if file_menu_btn.contains(pos) {
+                    self.file_menu_open = true;
+                } else if self.editor_open {
                     // modal-ish: only editor interactions (close / page select)
                     if ed_close.contains(pos) || ed_btn_close.contains(pos) {
                         self.editor_open = false;
@@ -3585,7 +4233,10 @@ impl eframe::App for App {
         // suppressed and the wheel scrolls the menu content instead.
         let menu_open = self.menu.is_some();
         let overlay_open = menu_open || self.doc_filter_menu;
-        self.handle_keys(&ctx);
+        // The designer owns its keys (project menu / path prompt).
+        if !self.mode_designer {
+            self.handle_keys(&ctx);
+        }
         let pointer = ctx.input(|i| i.pointer.latest_pos());
         let clicked_raw = ctx.input(|i| i.pointer.primary_clicked());
         let now = ui.ctx().input(|i| i.time);

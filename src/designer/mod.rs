@@ -6,6 +6,7 @@
 //! configuration can be changed and saved without touching an infobase.
 
 pub mod model;
+pub mod project;
 
 pub use model::{
     AttrDef, CatalogDef, ConfigModel, DocumentDef, ModelError, ObjectRef, TabularDef, TypeDef,
