@@ -6,6 +6,7 @@
 // lines (pitch 33), table header h=28 no vertical dividers, row pitch 28,
 // column proportions 5.2/67.5/7.4/6.4/6.4/rest.
 use clone1c_rust::api::Session;
+use clone1c_rust::apply_config::ApplyReport;
 use clone1c_rust::core::Value;
 use clone1c_rust::designer::editor;
 use clone1c_rust::designer::model::{
@@ -179,6 +180,11 @@ enum FileAction {
     Save,
     SaveAs,
     OpenRecent(PathBuf),
+    /// Apply the project model to the running database («Применить
+    /// конфигурацию базы данных», modeled on the designer's F7 update).
+    ApplyConfig,
+    /// Start «1С:Предприятие» in this process with the project model.
+    LaunchEnterprise,
 }
 
 enum FileRow {
@@ -209,7 +215,55 @@ fn file_action_hint(action: &FileAction) -> &'static str {
         FileAction::Open => "Ctrl+O",
         FileAction::Save => "Ctrl+S",
         FileAction::SaveAs | FileAction::OpenRecent(_) => "",
+        // No key handling yet: the hints would promise shortcuts that do not work.
+        FileAction::ApplyConfig | FileAction::LaunchEnterprise => "",
     }
+}
+
+/// One-line summary of an apply for the toast: added/removed/changed objects
+/// and attributes (plus modules, forms and dropped posting rules when nonzero).
+fn apply_summary(report: &ApplyReport) -> String {
+    let m = &report.migration;
+    let mut parts: Vec<String> = Vec::new();
+    if !m.added_objects.is_empty() {
+        parts.push(format!("добавлено объектов: {}", m.added_objects.len()));
+    }
+    if !m.removed_objects.is_empty() {
+        parts.push(format!("удалено объектов: {}", m.removed_objects.len()));
+    }
+    if !report.changed_objects.is_empty() {
+        parts.push(format!("изменено объектов: {}", report.changed_objects.len()));
+    }
+    if !m.added_attributes.is_empty() {
+        parts.push(format!("добавлено реквизитов: {}", m.added_attributes.len()));
+    }
+    if !m.removed_attributes.is_empty() {
+        parts.push(format!("удалено реквизитов: {}", m.removed_attributes.len()));
+    }
+    if !report.changed_attributes.is_empty() {
+        parts.push(format!("изменено реквизитов: {}", report.changed_attributes.len()));
+    }
+    if report.applied_modules > 0 {
+        parts.push(format!("модулей: {}", report.applied_modules));
+    }
+    if report.applied_forms > 0 {
+        parts.push(format!("форм: {}", report.applied_forms));
+    }
+    if m.dropped_posting_rules > 0 {
+        parts.push(format!("правил проведения удалено: {}", m.dropped_posting_rules));
+    }
+    if parts.is_empty() {
+        "изменений нет".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// After a successful apply the project is saved (and thus its dirty flag
+/// cleared) only when it already has a file. A never-saved project stays dirty:
+/// applying to the database does not choose a project file for the user.
+fn save_project_after_apply(project: &Project) -> bool {
+    project.path.is_some()
 }
 
 /// Shorten a long path for a menu row, keeping the (most useful) tail.
@@ -254,6 +308,28 @@ fn path_dialog_cancel_rect(rect: egui::Rect) -> egui::Rect {
         egui::pos2(rect.right() - 98.0, rect.bottom() - 30.0),
         egui::vec2(88.0, 24.0),
     )
+}
+
+/// Hit rectangles of the apply-confirmation dialog. Geometry follows the
+/// measured close confirmation (340x150, 69x27 buttons, Да focused yellow).
+struct ApplyConfirmRects {
+    dlg: egui::Rect,
+    yes: egui::Rect,
+    no: egui::Rect,
+    cancel: egui::Rect,
+}
+
+fn apply_confirm_rects(base: egui::Pos2, w: f32, h: f32) -> ApplyConfirmRects {
+    let dw = 340.0_f32;
+    let dh = 150.0_f32;
+    let dx = base.x + ((w - dw) / 2.0).max(0.0);
+    let dy = base.y + ((h - dh) / 2.0).max(0.0);
+    let dlg = egui::Rect::from_min_size(egui::pos2(dx, dy), egui::vec2(dw, dh));
+    let by = dy + dh - 40.0;
+    let cancel = egui::Rect::from_min_size(egui::pos2(dlg.right() - 12.0 - 69.0, by), egui::vec2(69.0, 27.0));
+    let no = egui::Rect::from_min_size(egui::pos2(cancel.left() - 8.0 - 69.0, by), egui::vec2(69.0, 27.0));
+    let yes = egui::Rect::from_min_size(egui::pos2(no.left() - 8.0 - 69.0, by), egui::vec2(69.0, 27.0));
+    ApplyConfirmRects { dlg, yes, no, cancel }
 }
 
 fn object_kind_label(k: &ObjectKind) -> &'static str {
@@ -1048,6 +1124,8 @@ struct App {
     recent_loaded: bool,
     file_menu_open: bool,
     path_dialog: Option<PathDialog>,
+    /// «Применить конфигурацию базы данных» confirmation is showing.
+    apply_confirm: bool,
     project_notice: Option<(String, f64)>,
     last_window_title: String,
     editor_open: bool,
@@ -1172,6 +1250,7 @@ impl Default for App {
             recent_loaded: false,
             file_menu_open: false,
             path_dialog: None,
+            apply_confirm: false,
             project_notice: None,
             last_window_title: String::new(),
             editor_open: false,
@@ -3217,7 +3296,98 @@ impl App {
             }
             FileAction::SaveAs => self.open_path_dialog(DialogAction::SaveAs),
             FileAction::OpenRecent(path) => self.open_project_path(&path, now),
+            FileAction::ApplyConfig => {
+                if self.project.is_some() {
+                    self.apply_confirm = true;
+                } else {
+                    self.notify("Нет открытого проекта", now);
+                }
+            }
+            // Modeled after the designer's «1С:Предприятие» command: run the
+            // enterprise client in this process on the project configuration.
+            FileAction::LaunchEnterprise => self.launch_enterprise(now),
         }
+    }
+
+    /// Apply the project model to the running database and rebuild the view.
+    ///
+    /// On success the designer tree and properties are rebuilt from the
+    /// applied model. The project is saved (clearing its dirty flag) only when
+    /// it already has a path, see [`save_project_after_apply`]; a never-saved
+    /// project keeps its changes marked.
+    fn apply_project_configuration(&mut self, now: f64) {
+        let Some(project) = self.project.take() else {
+            self.notify("Нет открытого проекта", now);
+            return;
+        };
+        match self.session.apply_configuration(&project.model) {
+            Ok(report) => {
+                let mut project = project;
+                let summary = apply_summary(&report);
+                if save_project_after_apply(&project) {
+                    if let Err(e) = project.save() {
+                        self.notify(format!("Не удалось сохранить проект: {}", e), now);
+                    } else if let Some(path) = project.path.clone() {
+                        self.recent.add_prune(path);
+                        self.save_recent_list();
+                    }
+                }
+                // The session now runs the applied configuration; rebuilding
+                // from the project model drops stale tree/properties state.
+                self.adopt_project(project);
+                self.toast_lines =
+                    Some(("Конфигурация применена".to_string(), summary, now));
+            }
+            Err(e) => {
+                self.project = Some(project);
+                self.notify(format!("Не удалось применить конфигурацию: {}", e), now);
+            }
+        }
+    }
+
+    /// Start the enterprise client on the project configuration, in process.
+    fn launch_enterprise(&mut self, now: f64) {
+        let Some(project) = self.project.as_ref() else {
+            self.notify("Нет открытого проекта", now);
+            return;
+        };
+        let model = project.model.clone();
+        let name = project.name();
+        match Session::from_model(&model) {
+            Ok(session) => {
+                self.session = session;
+                self.enter_enterprise_mode();
+                self.toast_lines = Some((
+                    "Запущено 1С:Предприятие".to_string(),
+                    format!("Конфигурация: {}", name),
+                    now,
+                ));
+            }
+            Err(e) => self.notify(format!("Не удалось запустить 1С:Предприятие: {}", e), now),
+        }
+    }
+
+    /// Switch this window from the Configurator to the enterprise client and
+    /// reset transient designer/dialog state (the session is already set).
+    fn enter_enterprise_mode(&mut self) {
+        self.mode_designer = false;
+        self.file_menu_open = false;
+        self.path_dialog = None;
+        self.apply_confirm = false;
+        self.designer_focus = None;
+        self.designer_edit.clear();
+        self.designer_type_menu = None;
+        self.editing = false;
+        self.picker_open = false;
+        self.close_confirm = false;
+        self.del_confirm = false;
+        self.field_focus = 0;
+        self.field_buf.clear();
+        self.calendar_open = false;
+        self.cal_year_list = false;
+        self.menu = None;
+        self.doc_filter_menu = false;
+        self.session.go_home();
     }
 
     /// Project menu rows: fixed commands, then the recent list (newest first).
@@ -3241,6 +3411,17 @@ impl App {
                 ));
             }
         }
+        // Database/launch commands are appended last so every existing row
+        // keeps its measured position.
+        rows.push(FileRow::Sep);
+        rows.push(FileRow::Action(
+            FileAction::ApplyConfig,
+            "Применить конфигурацию базы данных".into(),
+        ));
+        rows.push(FileRow::Action(
+            FileAction::LaunchEnterprise,
+            "1С:Предприятие".into(),
+        ));
         rows
     }
 
@@ -3441,7 +3622,115 @@ impl App {
         );
     }
 
+    /// Measured-style confirmation before applying the configuration
+    /// (same 340x150 white dialog, #A5A5A5 border and Да/Нет/Отмена buttons as
+    /// the close confirmation).
+    fn draw_apply_confirm(&self, p: &egui::Painter, x: f32, y: f32, w: f32, bottom: f32) {
+        let r = apply_confirm_rects(egui::pos2(x, y), w, bottom - y);
+        p.rect_filled(r.dlg, 0.0, egui::Color32::WHITE);
+        p.rect_stroke(
+            r.dlg,
+            0.0,
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(0xA5, 0xA5, 0xA5)),
+            egui::StrokeKind::Inside,
+        );
+        text(
+            p,
+            r.dlg.left() + 16.0,
+            r.dlg.top() + 22.0,
+            "Применить конфигурацию к базе данных?",
+            13.0,
+            egui::Color32::BLACK,
+        );
+        let name = self
+            .project
+            .as_ref()
+            .map(|project| project.name())
+            .unwrap_or_default();
+        text(
+            p,
+            r.dlg.left() + 16.0,
+            r.dlg.top() + 44.0,
+            &ellipsize(&name, 52),
+            12.0,
+            MENU_HINT,
+        );
+        p.rect_stroke(
+            egui::Rect::from_min_size(
+                egui::pos2(r.yes.left() - 3.0, r.yes.top() - 3.0),
+                egui::vec2(r.yes.width() + 6.0, r.yes.height() + 6.0),
+            ),
+            0.0,
+            egui::Stroke::new(1.0, FOCUS_YELLOW),
+            egui::StrokeKind::Inside,
+        );
+        btn(
+            p,
+            r.yes,
+            "Да",
+            egui::Color32::from_rgb(0xFC, 0xE4, 0x1E),
+            egui::Color32::from_rgb(0xAA, 0x96, 0x00),
+            false,
+        );
+        btn(p, r.no, "Нет", egui::Color32::WHITE, BTN_BORDER, false);
+        btn(p, r.cancel, "Отмена", egui::Color32::WHITE, BTN_BORDER, false);
+    }
+
+    /// Transient toast (same measured box as the enterprise one): white 290x76
+    /// at right-300/bottom-92, border #FFC733, "ⓘ" glyph, first line black,
+    /// second line blue, expires after 4 s.
+    fn draw_toast(
+        &mut self,
+        p: &egui::Painter,
+        base: egui::Pos2,
+        w: f32,
+        bottom: f32,
+        now: f64,
+        ctx: &egui::Context,
+    ) {
+        let Some((line1, line2, start)) = self.toast_lines.clone() else {
+            return;
+        };
+        if now - start >= 4.0 {
+            self.toast_lines = None;
+            return;
+        }
+        let remaining = 4.0 - (now - start);
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining.max(0.0)));
+        let tr = egui::Rect::from_min_size(
+            egui::pos2(base.x + w - 300.0, bottom - 92.0),
+            egui::vec2(290.0, 76.0),
+        );
+        p.rect_filled(tr, 0.0, egui::Color32::WHITE);
+        p.rect_stroke(
+            tr,
+            0.0,
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(0xFF, 0xC7, 0x33)),
+            egui::StrokeKind::Inside,
+        );
+        text(p, tr.left() + 12.0, tr.top() + 10.0, "ⓘ", 13.0, egui::Color32::BLACK);
+        text(p, tr.left() + 44.0, tr.top() + 12.0, &line1, 13.0, egui::Color32::BLACK);
+        text(
+            p,
+            tr.left() + 44.0,
+            tr.top() + 12.0 + 18.0,
+            &ellipsize(&line2, 34),
+            13.0,
+            egui::Color32::from_rgb(0x1A, 0x64, 0xC8),
+        );
+    }
+
     fn handle_project_keys(&mut self, ctx: &egui::Context, now: f64) {
+        // Apply confirmation is modal: Esc = Отмена (the click buttons are the
+        // primary way; this matches the path prompt, unlike the live-tested
+        // close confirmation that ignores Esc).
+        if self.apply_confirm {
+            let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            if esc {
+                self.apply_confirm = false;
+            }
+            return;
+        }
         let dialog_open = self.path_dialog.is_some();
         let focused = if dialog_open {
             None
@@ -3813,11 +4102,14 @@ impl App {
             p.rect_stroke(ed_rect, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(0x80, 0x80, 0x80)), egui::StrokeKind::Inside);
         }
 
-        // Project menu and path prompt are topmost overlays.
+        // Project menu, path prompt and apply confirmation are topmost overlays.
         if self.file_menu_open {
             self.draw_designer_file_menu(p, x, y, pointer);
         }
         self.draw_path_dialog(p, x, y, w, bottom);
+        if self.apply_confirm {
+            self.draw_apply_confirm(p, x, y, w, bottom);
+        }
 
         // Notice line in the status bar (saved/opened/error), 4 s.
         if let Some((message, at)) = self.project_notice.clone() {
@@ -3828,11 +4120,22 @@ impl App {
             }
         }
 
+        // Toast of the last apply (summary or nothing); also drawn in enterprise mode.
+        self.draw_toast(p, egui::pos2(x, y), w, bottom, now, ctx);
+
         // interactions: overlays are modal; otherwise window buttons, tree rows
         // and the properties panel.
         if clicked {
             if let Some(pos) = pointer {
-                if self.path_dialog.is_some() {
+                if self.apply_confirm {
+                    let r = apply_confirm_rects(egui::pos2(x, y), w, bottom - y);
+                    if r.yes.contains(pos) {
+                        self.apply_confirm = false;
+                        self.apply_project_configuration(now);
+                    } else if r.no.contains(pos) || r.cancel.contains(pos) {
+                        self.apply_confirm = false;
+                    }
+                } else if self.path_dialog.is_some() {
                     let dialog_rect = path_dialog_rect(x, y, w, bottom);
                     if path_dialog_ok_rect(dialog_rect).contains(pos) {
                         self.commit_path_dialog(now);
@@ -5689,23 +5992,7 @@ impl eframe::App for App {
 
         // transient toast (C# clone Enterprise.cs): white 290x76 at right-300/bottom-92,
         // border #FFC733, "ⓘ" glyph, first line black, second line blue #1A64C8, expires after 4s
-        if let Some((line1, line2, start)) = self.toast_lines.clone() {
-            if now - start >= 4.0 {
-                self.toast_lines = None;
-            } else {
-                let remaining = 4.0 - (now - start);
-                ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining.max(0.0)));
-                let tr = egui::Rect::from_min_size(
-                    egui::pos2(x + w - 300.0, rect.bottom() - 92.0),
-                    egui::vec2(290.0, 76.0),
-                );
-                p.rect_filled(tr, 0.0, egui::Color32::WHITE);
-                p.rect_stroke(tr, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(0xFF, 0xC7, 0x33)), egui::StrokeKind::Inside);
-                text(&p, tr.left() + 12.0, tr.top() + 10.0, "ⓘ", 13.0, egui::Color32::BLACK);
-                text(&p, tr.left() + 44.0, tr.top() + 12.0, &line1, 13.0, egui::Color32::BLACK);
-                text(&p, tr.left() + 44.0, tr.top() + 12.0 + 18.0, &line2, 13.0, egui::Color32::from_rgb(0x1A, 0x64, 0xC8));
-            }
-        }
+        self.draw_toast(&p, egui::pos2(x, y), w, rect.bottom(), now, &ctx);
 
         // "Еще" dropdown menu: topmost modal overlay (above forms and dialogs)
         if menu_open {
@@ -5715,6 +6002,56 @@ impl eframe::App for App {
         if self.doc_filter_menu {
             self.draw_filter_menu(&p, egui::pos2(x, y), w, pointer, clicked_raw);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clone1c_rust::core::migration::MigrationPlan;
+
+    #[test]
+    fn apply_summary_of_an_empty_report_says_nothing_changed() {
+        assert_eq!(apply_summary(&ApplyReport::default()), "изменений нет");
+    }
+
+    #[test]
+    fn apply_summary_counts_objects_attributes_and_metadata() {
+        let mut report = ApplyReport::default();
+        report.migration = MigrationPlan {
+            added_objects: vec!["Справочник1".into()],
+            removed_objects: vec![("Справочник2".into(), 0)],
+            added_attributes: vec![("Справочник1".into(), "Реквизит1".into())],
+            removed_attributes: vec![("Справочник2".into(), "Реквизит2".into())],
+            dropped_posting_rules: 1,
+            ..Default::default()
+        };
+        report.changed_objects = vec!["Документ1".into()];
+        report.changed_attributes = vec![("Документ1".into(), "Сумма".into())];
+        report.applied_modules = 2;
+        report.applied_forms = 3;
+        let summary = apply_summary(&report);
+        for part in [
+            "добавлено объектов: 1",
+            "удалено объектов: 1",
+            "изменено объектов: 1",
+            "добавлено реквизитов: 1",
+            "удалено реквизитов: 1",
+            "изменено реквизитов: 1",
+            "модулей: 2",
+            "форм: 3",
+            "правил проведения удалено: 1",
+        ] {
+            assert!(summary.contains(part), "{:?} missing {:?}", summary, part);
+        }
+    }
+
+    #[test]
+    fn apply_saves_the_project_only_when_it_has_a_path() {
+        let mut project = Project::new(ConfigModel::new("Моя конфигурация", ""));
+        assert!(!save_project_after_apply(&project));
+        project.path = Some(PathBuf::from("configuration.txt"));
+        assert!(save_project_after_apply(&project));
     }
 }
 

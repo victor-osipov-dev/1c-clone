@@ -9,11 +9,15 @@
 //! (open/save/revert, dirty tracking, recent projects).
 
 pub mod check;
+pub mod diff;
 pub mod editor;
 pub mod model;
 pub mod project;
 
 pub use check::{check_model, check_model_to_string, has_errors, CheckIssue, CheckSeverity};
+pub use diff::{
+    diff_model_against_configuration, diff_model_against_db, ConfigDiff, DiffEntry,
+};
 pub use model::{
     AttrDef, CatalogDef, ConfigModel, DocumentDef, ModelError, ObjectRef, TabularDef, TypeDef,
 };
