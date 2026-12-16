@@ -6,5 +6,7 @@
 //! infobase and launching the enterprise mode.
 
 pub mod model;
+pub mod project;
 
 pub use model::{ConfigModel, ProjectError, PROJECT_FORMAT_HEADER};
+pub use project::{Project, RecentProjects};
