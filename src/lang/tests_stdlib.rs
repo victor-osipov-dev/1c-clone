@@ -1,7 +1,58 @@
 //! Tests for the standard library additions kept separate from `interp.rs`.
 
-use super::run_module;
+use super::{parse_module, run_module};
 use crate::core::Value;
+
+#[test]
+fn routine_directives_are_parsed() {
+    let module = parse_module(
+        "&НаКлиенте\nПроцедура Клиент()\nКонецПроцедуры\n&НаСервереБезКонтекста\nФункция Сервер()\nВозврат 1;\nКонецФункции\nПроцедура Без()\nКонецПроцедуры",
+    )
+    .expect("parse module");
+    assert_eq!(
+        module.functions[0].directive,
+        Some(super::ast::RoutineDirective::Client)
+    );
+    assert_eq!(
+        module.functions[1].directive,
+        Some(super::ast::RoutineDirective::ServerNoContext)
+    );
+    assert_eq!(module.functions[2].directive, None);
+}
+
+#[test]
+fn client_call_of_server_routine_switches_and_restores_context() {
+    let module = parse_module(
+        "&НаКлиенте\nПроцедура Клиент()\n\tСообщить(Сервер());\nКонецПроцедуры\n&НаСервере\nФункция Сервер()\n\tВозврат 42;\nКонецФункции\nКлиент();",
+    )
+    .expect("parse module");
+    let mut interp = super::Interp::new();
+    interp.set_context(super::ast::RoutineDirective::Client);
+    interp.run(&module).expect("run module");
+    assert_eq!(interp.output, vec!["42".to_string()]);
+    assert_eq!(
+        interp.context(),
+        super::ast::RoutineDirective::Client,
+        "client context restored after the server call"
+    );
+}
+
+#[test]
+fn server_cannot_call_client_routine() {
+    let module = parse_module(
+        "&НаСервере\nПроцедура Сервер()\n\tКлиент();\nКонецПроцедуры\n&НаКлиенте\nПроцедура Клиент()\nКонецПроцедуры\nСервер();",
+    )
+    .expect("parse module");
+    let mut interp = super::Interp::new();
+    interp.set_context(super::ast::RoutineDirective::Server);
+    let err = interp.run(&module).unwrap_err();
+    match err {
+        super::LangError::Runtime(message) => {
+            assert!(message.contains("клиентская"), "{}", message)
+        }
+        other => panic!("unexpected error: {:?}", other),
+    }
+}
 
 #[test]
 fn string_utility_functions() {

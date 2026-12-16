@@ -276,6 +276,11 @@ pub struct Interp {
     tab_rows: Vec<TabularRowState>,
     value_tables: Vec<ValueTableState>,
     value_table_rows: Vec<ValueTableRowState>,
+    /// Execution context of the running code (client/server boundary).
+    context: RoutineDirective,
+    /// Directives of the routines being executed (innermost last); `None`
+    /// for code without a declared context (module body).
+    routine_stack: Vec<Option<RoutineDirective>>,
 }
 
 impl Default for Interp {
@@ -303,7 +308,18 @@ impl Interp {
             tab_rows: Vec::new(),
             value_tables: Vec::new(),
             value_table_rows: Vec::new(),
+            context: RoutineDirective::Server,
+            routine_stack: Vec::new(),
         }
+    }
+
+    /// Sets the execution context of the running code.
+    pub fn set_context(&mut self, context: RoutineDirective) {
+        self.context = context;
+    }
+
+    pub fn context(&self) -> RoutineDirective {
+        self.context
     }
 
     pub fn into_result(mut self) -> RunResult {
@@ -1265,9 +1281,49 @@ impl Interp {
 
     // ---- Calls and methods ------------------------------------------------
 
+    /// Applies a routine's compilation directive to the execution context.
+    ///
+    /// A client routine calling a server routine crosses the boundary: the
+    /// server routine runs in the server context and the previous context is
+    /// returned so the caller can restore it. A server routine calling client
+    /// code is an error (1C has no direct server -> client call).
+    fn enter_routine(
+        &mut self,
+        name: &str,
+        f: &FunctionDef,
+    ) -> Result<Option<RoutineDirective>, LangError> {
+        let directive = f.directive;
+        // Only an explicit server routine is forbidden to call client code;
+        // the module body has no declared context.
+        if let (Some(caller), Some(callee)) = (self.routine_stack.last().copied().flatten(), directive)
+        {
+            if !caller.is_client() && callee.is_client() {
+                return Err(LangError::Runtime(format!(
+                    "клиентская процедура `{}` не может быть вызвана из серверного контекста",
+                    name
+                )));
+            }
+        }
+        self.routine_stack.push(directive);
+        let Some(directive) = directive else {
+            return Ok(None);
+        };
+        if self.context.is_client() && !directive.is_client() {
+            let previous = self.context;
+            self.context = if directive.can_access_database() {
+                RoutineDirective::Server
+            } else {
+                directive
+            };
+            return Ok(Some(previous));
+        }
+        Ok(None)
+    }
+
     fn call_function(&mut self, name: &str, args: &[Value]) -> Result<Value, LangError> {
         let key = norm(name);
         if let Some(f) = self.funcs.get(&key).cloned() {
+            let previous_context = self.enter_routine(name, &f)?;
             let mut frame = HashMap::new();
             for (i, p) in f.params.iter().enumerate() {
                 frame.insert(norm(p), args.get(i).cloned().unwrap_or(Value::Undefined));
@@ -1275,6 +1331,10 @@ impl Interp {
             self.frames.push(frame);
             let result = self.exec_block(&f.body);
             self.frames.pop();
+            self.routine_stack.pop();
+            if let Some(previous) = previous_context {
+                self.context = previous;
+            }
             return match result? {
                 Flow::Return(v) => Ok(if f.is_function { v } else { Value::Undefined }),
                 _ => Ok(Value::Undefined),

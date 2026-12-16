@@ -112,6 +112,57 @@ pub enum Stmt {
     Raise(Expr),
 }
 
+/// Compilation directive of a procedure/function (`&НаКлиенте`, ...).
+///
+/// Directives decide where the routine runs: client routines cannot access
+/// the infobase directly, while server routines run on the server. A client
+/// routine calling a server routine crosses that boundary (see the
+/// interpreter).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutineDirective {
+    Client,
+    Server,
+    ServerNoContext,
+    ClientAtServerNoContext,
+}
+
+impl RoutineDirective {
+    /// Parses a directive line such as `&НаСервереБезКонтекста`.
+    pub fn from_directive_line(line: &str) -> Option<Self> {
+        let directive = line.trim().strip_prefix('&')?.to_lowercase();
+        match directive.split_whitespace().next().unwrap_or("") {
+            "наклиенте" | "atclient" => Some(RoutineDirective::Client),
+            "насервере" | "atserver" => Some(RoutineDirective::Server),
+            "насерверебезконтекста" | "atservernocontext" => {
+                Some(RoutineDirective::ServerNoContext)
+            }
+            "наклиентенасерверебезконтекста" | "atclientatservernocontext" => {
+                Some(RoutineDirective::ClientAtServerNoContext)
+            }
+            _ => None,
+        }
+    }
+
+    /// `true` when the routine runs in the client context.
+    pub fn is_client(self) -> bool {
+        self == RoutineDirective::Client
+    }
+
+    /// `true` when the routine may access the infobase directly.
+    pub fn can_access_database(self) -> bool {
+        !self.is_client()
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RoutineDirective::Client => "Client",
+            RoutineDirective::Server => "Server",
+            RoutineDirective::ServerNoContext => "ServerNoContext",
+            RoutineDirective::ClientAtServerNoContext => "ClientAtServerNoContext",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FunctionDef {
     pub name: String,
@@ -119,6 +170,8 @@ pub struct FunctionDef {
     pub body: Vec<Stmt>,
     pub is_function: bool,
     pub exported: bool,
+    /// Compilation directive declared before the routine, if any.
+    pub directive: Option<RoutineDirective>,
 }
 
 #[derive(Debug, Clone, Default)]

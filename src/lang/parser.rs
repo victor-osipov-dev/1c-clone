@@ -2,17 +2,28 @@
 
 use super::ast::*;
 use super::lexer::{tokenize, Kw, Tok, Token};
+use std::collections::BTreeMap;
 
 pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    /// Declaration line -> compilation directive of that routine.
+    directives: BTreeMap<usize, RoutineDirective>,
 }
 
 type PResult<T> = Result<T, String>;
 
 impl Parser {
     pub fn new(tokens: Vec<Token>) -> Self {
-        Parser { tokens, pos: 0 }
+        Parser {
+            tokens,
+            pos: 0,
+            directives: BTreeMap::new(),
+        }
+    }
+
+    pub fn set_directives(&mut self, directives: BTreeMap<usize, RoutineDirective>) {
+        self.directives = directives;
     }
 
     fn peek(&self) -> &Tok {
@@ -137,6 +148,7 @@ impl Parser {
     }
 
     fn parse_function(&mut self) -> PResult<FunctionDef> {
+        let directive = self.directives.get(&self.line()).copied();
         let is_function = self.eat_kw(Kw::Function);
         if !is_function {
             self.expect_kw(Kw::Procedure)?;
@@ -175,6 +187,7 @@ impl Parser {
             body,
             is_function,
             exported,
+            directive,
         })
     }
 
@@ -661,7 +674,36 @@ impl Parser {
 pub fn parse_module(src: &str) -> Result<Module, String> {
     let tokens = tokenize(src).map_err(|(m, l, c)| format!("{}:{}: {}", l, c, m))?;
     let mut p = Parser::new(tokens);
+    p.set_directives(directive_map(src));
     p.parse_module()
+}
+
+/// Maps routine declaration lines to the compilation directive above them.
+fn directive_map(src: &str) -> BTreeMap<usize, RoutineDirective> {
+    let mut map = BTreeMap::new();
+    let mut pending = None;
+    for (index, raw) in src.lines().enumerate() {
+        let line = index + 1;
+        if let Some(directive) = RoutineDirective::from_directive_line(raw) {
+            pending = Some(directive);
+            continue;
+        }
+        let mut words = raw.trim().split_whitespace();
+        let mut first = words.next().unwrap_or("").to_lowercase();
+        if first == "асинх" || first == "async" {
+            first = words.next().unwrap_or("").to_lowercase();
+        }
+        match first.as_str() {
+            "процедура" | "procedure" | "функция" | "function" => {
+                if let Some(directive) = pending.take() {
+                    map.insert(line, directive);
+                }
+            }
+            "конецпроцедуры" | "endprocedure" | "конецфункции" | "endfunction" => pending = None,
+            _ => {}
+        }
+    }
+    map
 }
 
 #[cfg(test)]
