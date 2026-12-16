@@ -1712,3 +1712,146 @@ fn turnover_virtual_table_period_bounds() {
     );
     assert!(matches!(too_many_turnover, Err(QueryError::Unsupported(_))));
 }
+
+#[test]
+fn order_by_complex_expressions_and_select_aliases() {
+    let db = demo_db();
+
+    // Order by an expression over an output alias.
+    let by_alias_expr = execute(
+        &db,
+        "ВЫБРАТЬ Код, Цена * 2 КАК Удвоенная ИЗ Номенклатура УПОРЯДОЧИТЬ ПО Удвоенная * -1",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        by_alias_expr.rows,
+        vec![
+            vec![Value::String("000000002".into()), Value::Number(500.0)],
+            vec![Value::String("000000001".into()), Value::Number(200.0)],
+        ]
+    );
+
+    // Plain source-field arithmetic in ORDER BY with DESC.
+    let by_field_expr = execute(
+        &db,
+        "ВЫБРАТЬ Код, Цена ИЗ Номенклатура УПОРЯДОЧИТЬ ПО Цена + 1000 * (1 - 1) УБЫВ",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        by_field_expr.rows,
+        vec![
+            vec![Value::String("000000002".into()), Value::Number(250.0)],
+            vec![Value::String("000000001".into()), Value::Number(100.0)],
+        ]
+    );
+
+    // Multiple ORDER BY keys mixing complex expressions and aliases.
+    let tabular = execute(
+        &db,
+        r#"
+        ВЫБРАТЬ Т.Номер, Т.Цена * Т.Количество КАК Сумма
+        ИЗ Заказы.Товары КАК Т
+        УПОРЯДОЧИТЬ ПО Сумма + 0, Т.Цена УБЫВ
+        "#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        tabular.rows,
+        vec![
+            vec![Value::String("00000001".into()), Value::Number(200.0)],
+            vec![Value::String("00000002".into()), Value::Number(200.0)],
+            vec![Value::String("00000002".into()), Value::Number(1000.0)],
+        ]
+    );
+
+    // An unknown name inside a complex ORDER BY expression is still rejected.
+    let bad = execute(
+        &db,
+        "ВЫБРАТЬ Код ИЗ Номенклатура УПОРЯДОЧИТЬ ПО НетПоля + 1",
+        &params(&[]),
+    );
+    assert!(matches!(bad, Err(QueryError::UnknownField(_))));
+}
+
+#[test]
+fn order_by_grouped_aggregate_aliases_in_expressions() {
+    let db = demo_db();
+    let sql = r#"
+        ВЫБРАТЬ
+            Т.Номенклатура,
+            СУММА(Т.Цена * Т.Количество) КАК Стоимость
+        ИЗ Заказы.Товары КАК Т
+        СГРУППИРОВАТЬ ПО Т.Номенклатура
+        УПОРЯДОЧИТЬ ПО Стоимость + 0
+    "#;
+    let asc = execute(&db, sql, &params(&[])).unwrap();
+    assert_eq!(
+        asc.rows,
+        vec![
+            vec![
+                Value::Ref(Ref::new("Номенклатура", "000000001")),
+                Value::Number(400.0)
+            ],
+            vec![
+                Value::Ref(Ref::new("Номенклатура", "000000002")),
+                Value::Number(1000.0)
+            ],
+        ]
+    );
+
+    let desc = execute(
+        &db,
+        r#"
+        ВЫБРАТЬ
+            Т.Номенклатура,
+            СУММА(Т.Цена * Т.Количество) КАК Стоимость
+        ИЗ Заказы.Товары КАК Т
+        СГРУППИРОВАТЬ ПО Т.Номенклатура
+        УПОРЯДОЧИТЬ ПО -Стоимость
+        "#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        desc.rows,
+        vec![
+            vec![
+                Value::Ref(Ref::new("Номенклатура", "000000002")),
+                Value::Number(1000.0)
+            ],
+            vec![
+                Value::Ref(Ref::new("Номенклатура", "000000001")),
+                Value::Number(400.0)
+            ],
+        ]
+    );
+
+    // Aggregate expression directly inside ORDER BY.
+    let by_agg = execute(
+        &db,
+        r#"
+        ВЫБРАТЬ Т.Номенклатура, СУММА(Т.Количество) КАК Кол
+        ИЗ Заказы.Товары КАК Т
+        СГРУППИРОВАТЬ ПО Т.Номенклатура
+        УПОРЯДОЧИТЬ ПО МАКСИМУМ(Т.Цена) УБЫВ, Т.Номенклатура
+        "#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        by_agg.rows,
+        vec![
+            vec![
+                Value::Ref(Ref::new("Номенклатура", "000000002")),
+                Value::Number(4.0)
+            ],
+            vec![
+                Value::Ref(Ref::new("Номенклатура", "000000001")),
+                Value::Number(4.0)
+            ],
+        ]
+    );
+}

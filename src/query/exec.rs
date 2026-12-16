@@ -1123,9 +1123,10 @@ fn resolve_orders(
     projections: &[Projection],
     source: &SourceData,
 ) -> Result<Vec<ResolvedOrder>, QueryError> {
+    let columns: Vec<String> = projections.iter().map(|p| p.output.clone()).collect();
     let mut orders = Vec::new();
     for item in &query.order_by {
-        let key = resolve_order_item(item, projections, source)?;
+        let key = resolve_order_item(item, projections, source, &columns)?;
         orders.push(ResolvedOrder {
             key,
             desc: item.desc,
@@ -1138,6 +1139,7 @@ fn resolve_order_item(
     item: &OrderItem,
     projections: &[Projection],
     source: &SourceData,
+    columns: &[String],
 ) -> Result<OrderKey, QueryError> {
     if let Expr::Number(n) = item.expr {
         if n.fract() == 0.0 && n >= 1.0 && (n as usize) <= projections.len() {
@@ -1155,7 +1157,8 @@ fn resolve_order_item(
             }
         }
     }
-    validate_expr(&item.expr, &source.schema)?;
+    // Output aliases may also appear inside complex expressions.
+    validate_expr_full(&item.expr, &source.schema, Some(columns))?;
     Ok(OrderKey::Expr(item.expr.clone()))
 }
 
@@ -1956,13 +1959,22 @@ pub fn execute_query(
         let mut keyed: Vec<(ProjectedRow, Vec<Value>)> = Vec::with_capacity(projected.len());
         for p in projected {
             let mut keys = Vec::with_capacity(orders.len());
+            // Output column aliases are visible inside ORDER BY expressions.
+            let mut aliases: BTreeMap<String, Value> = BTreeMap::new();
+            for (i, col) in columns.iter().enumerate() {
+                aliases
+                    .entry(col.to_lowercase())
+                    .or_insert_with(|| p.values.get(i).cloned().unwrap_or(Value::Undefined));
+            }
             for ord in &orders {
                 let value = match &ord.key {
                     OrderKey::Output(i) => p.values[*i].clone(),
                     OrderKey::Expr(e) => match &p.context {
-                        RowContext::Row(idx) => eval_expr(e, &source.rows[*idx], &env)?,
+                        RowContext::Row(idx) => {
+                            eval_group_expr(e, &source, &[*idx], &env, Some(&aliases))?
+                        }
                         RowContext::Group(rows) => {
-                            eval_group_expr(e, &source, rows, &env, None)?
+                            eval_group_expr(e, &source, rows, &env, Some(&aliases))?
                         }
                     },
                 };

@@ -13,7 +13,9 @@
 //! `МАКСИМУМ`/`MAX`, `МИНИМУМ`/`MIN`, `СРЕДНЕЕ`/`AVG`), `СГРУППИРОВАТЬ ПО`/
 //! `GROUP BY`, `ИМЕЮЩИЕ`/`HAVING`, `ГДЕ`/`WHERE` (with `В`/`IN`,
 //! `МЕЖДУ`/`BETWEEN`, `ПОДОБНО`/`LIKE`, `ЕСТЬ NULL`/`IS NULL`, negated infix
-//! forms), `УПОРЯДОЧИТЬ ПО`/`ORDER BY` and `АВТОУПОРЯДОЧИВАНИЕ`/`AUTOORDER`.
+//! forms), `УПОРЯДОЧИТЬ ПО`/`ORDER BY` (fields, ordinals, arbitrary
+//! expressions and output aliases inside expressions, also in grouped
+//! queries) and `АВТОУПОРЯДОЧИВАНИЕ`/`AUTOORDER`.
 //! Subqueries are supported as FROM/JOIN sources (`ИЗ (ВЫБРАТЬ ...) КАК П`,
 //! nested arbitrarily) and in `В`/`IN` predicates (`... В (ВЫБРАТЬ ...)`,
 //! including `НЕ В`); an IN subquery must return exactly one column.
