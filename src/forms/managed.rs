@@ -10,9 +10,10 @@
 //! This module is the logical model used by the GUI; it does not render and
 //! does not modify the runtime form.
 
-use super::FormElement;
+use super::{FormAttribute, FormCommand, FormElement, FormModel};
 use crate::core::Value;
 use std::collections::BTreeMap;
+use std::fmt;
 
 /// Kind of a managed form group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -371,9 +372,247 @@ impl ConditionalAppearance {
     }
 }
 
+/// Summary of what a [`FormExtension`] changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExtensionReport {
+    pub added_attributes: usize,
+    pub added_elements: usize,
+    pub added_commands: usize,
+    pub overridden_events: usize,
+    pub renamed_elements: usize,
+    pub hidden_elements: usize,
+    pub title_changed: bool,
+}
+
+/// Why a form extension could not be applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormExtensionError {
+    DuplicateAttribute(String),
+    DuplicateElement(String),
+    DuplicateCommand(String),
+    UnknownElement(String),
+}
+
+impl fmt::Display for FormExtensionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FormExtensionError::DuplicateAttribute(name) => {
+                write!(f, "duplicate form attribute '{}'", name)
+            }
+            FormExtensionError::DuplicateElement(name) => {
+                write!(f, "duplicate form element '{}'", name)
+            }
+            FormExtensionError::DuplicateCommand(name) => {
+                write!(f, "duplicate form command '{}'", name)
+            }
+            FormExtensionError::UnknownElement(name) => {
+                write!(f, "unknown form element '{}'", name)
+            }
+        }
+    }
+}
+
+impl std::error::Error for FormExtensionError {}
+
+fn names_eq(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
+fn find_element<'a>(elements: &'a [FormElement], name: &str) -> Option<&'a FormElement> {
+    for element in elements {
+        if names_eq(&element.name, name) {
+            return Some(element);
+        }
+        if let Some(found) = find_element(&element.children, name) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_element_mut<'a>(
+    elements: &'a mut [FormElement],
+    name: &str,
+) -> Option<&'a mut FormElement> {
+    for element in elements {
+        if names_eq(&element.name, name) {
+            return Some(element);
+        }
+        if let Some(found) = find_element_mut(&mut element.children, name) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Extension of a managed form: adds attributes/elements/commands and
+/// overrides the title, event handlers, element titles or visibility.
+///
+/// [`FormExtension::apply`] validates everything first, so a failed extension
+/// leaves the form unchanged.
+#[derive(Debug, Clone, Default)]
+pub struct FormExtension {
+    pub name: String,
+    /// Form the extension belongs to (informational, e.g. `ФормаЭлемента`).
+    pub form: String,
+    pub title: Option<String>,
+    pub added_attributes: Vec<FormAttribute>,
+    pub added_elements: Vec<FormElement>,
+    pub added_commands: Vec<FormCommand>,
+    /// Event name -> handler procedure override.
+    pub event_overrides: BTreeMap<String, String>,
+    /// Element name -> new title.
+    pub element_titles: BTreeMap<String, String>,
+    /// Element names hidden by the extension.
+    pub hidden_elements: Vec<String>,
+}
+
+impl FormExtension {
+    pub fn new(name: impl Into<String>, form: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            form: form.into(),
+            ..Default::default()
+        }
+    }
+
+    pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        self.title = Some(title.into());
+        self
+    }
+
+    pub fn add_attribute(mut self, attribute: FormAttribute) -> Self {
+        self.added_attributes.push(attribute);
+        self
+    }
+
+    pub fn add_element(mut self, element: FormElement) -> Self {
+        self.added_elements.push(element);
+        self
+    }
+
+    pub fn add_command(mut self, command: FormCommand) -> Self {
+        self.added_commands.push(command);
+        self
+    }
+
+    pub fn override_event(
+        mut self,
+        event: impl Into<String>,
+        handler: impl Into<String>,
+    ) -> Self {
+        self.event_overrides.insert(event.into(), handler.into());
+        self
+    }
+
+    pub fn rename_element(
+        mut self,
+        name: impl Into<String>,
+        title: impl Into<String>,
+    ) -> Self {
+        self.element_titles.insert(name.into(), title.into());
+        self
+    }
+
+    pub fn hide_element(mut self, name: impl Into<String>) -> Self {
+        self.hidden_elements.push(name.into());
+        self
+    }
+
+    /// Applies the extension to `model`.
+    pub fn apply(&self, model: &mut FormModel) -> Result<ExtensionReport, FormExtensionError> {
+        self.validate(model)?;
+        let mut report = ExtensionReport::default();
+
+        for attribute in &self.added_attributes {
+            model.attributes.push(attribute.clone());
+            report.added_attributes += 1;
+        }
+        for element in &self.added_elements {
+            model.elements.push(element.clone());
+            report.added_elements += 1;
+        }
+        for command in &self.added_commands {
+            model.commands.push(command.clone());
+            report.added_commands += 1;
+        }
+        for (event, handler) in &self.event_overrides {
+            model.events.insert(event.clone(), handler.clone());
+            report.overridden_events += 1;
+        }
+        for (name, title) in &self.element_titles {
+            find_element_mut(&mut model.elements, name).expect("validated").title = title.clone();
+            report.renamed_elements += 1;
+        }
+        for name in &self.hidden_elements {
+            find_element_mut(&mut model.elements, name)
+                .expect("validated")
+                .visible = false;
+            report.hidden_elements += 1;
+        }
+        if let Some(title) = &self.title {
+            model.title = title.clone();
+            report.title_changed = true;
+        }
+        Ok(report)
+    }
+
+    fn validate(&self, model: &FormModel) -> Result<(), FormExtensionError> {
+        let mut seen = Vec::new();
+        for attribute in &self.added_attributes {
+            if model
+                .attributes
+                .iter()
+                .any(|a| names_eq(&a.name, &attribute.name))
+                || seen.iter().any(|n: &String| names_eq(n, &attribute.name))
+            {
+                return Err(FormExtensionError::DuplicateAttribute(
+                    attribute.name.clone(),
+                ));
+            }
+            seen.push(attribute.name.clone());
+        }
+
+        let mut seen: Vec<&str> = Vec::new();
+        for element in &self.added_elements {
+            if find_element(&model.elements, &element.name).is_some()
+                || seen.iter().any(|n| names_eq(n, &element.name))
+            {
+                return Err(FormExtensionError::DuplicateElement(
+                    element.name.clone(),
+                ));
+            }
+            seen.push(&element.name);
+        }
+
+        let mut seen = Vec::new();
+        for command in &self.added_commands {
+            if model
+                .commands
+                .iter()
+                .any(|c| names_eq(&c.name, &command.name))
+                || seen.iter().any(|n: &String| names_eq(n, &command.name))
+            {
+                return Err(FormExtensionError::DuplicateCommand(
+                    command.name.clone(),
+                ));
+            }
+            seen.push(command.name.clone());
+        }
+
+        for name in self.element_titles.keys().chain(self.hidden_elements.iter()) {
+            if find_element(&model.elements, name).is_none() {
+                return Err(FormExtensionError::UnknownElement(name.clone()));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::meta::demo::demo_configuration;
 
     fn values(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
         pairs
@@ -384,6 +623,90 @@ mod tests {
 
     fn field(name: &str) -> FormElement {
         FormElement::field(name, name, name)
+    }
+
+    #[test]
+    fn extension_adds_and_overrides_form_content() {
+        let mut model = FormModel::build_item(&demo_configuration(), "Номенклатура")
+            .expect("item form");
+        let extension = FormExtension::new("Расширение", "ФормаЭлемента")
+            .with_title("Новый заголовок")
+            .add_attribute(FormAttribute {
+                name: "Артикул".into(),
+                ty: None,
+                main: false,
+            })
+            .add_element(FormElement::field("Артикул", "Артикул", "Артикул"))
+            .add_command(FormCommand {
+                name: "Печать".into(),
+                title: "Печать".into(),
+                action: "print".into(),
+                enabled_when: None,
+            })
+            .override_event("ПриОткрытии", "ПриОткрытииРасширение")
+            .rename_element("Цена", "Стоимость")
+            .hide_element("Еще");
+
+        let report = extension.apply(&mut model).expect("apply extension");
+        assert_eq!(
+            report,
+            ExtensionReport {
+                added_attributes: 1,
+                added_elements: 1,
+                added_commands: 1,
+                overridden_events: 1,
+                renamed_elements: 1,
+                hidden_elements: 1,
+                title_changed: true,
+            }
+        );
+        assert_eq!(model.title, "Новый заголовок");
+        assert!(model.attributes.iter().any(|a| a.name == "Артикул"));
+        assert!(model.commands.iter().any(|c| c.name == "Печать"));
+        assert_eq!(model.events["ПриОткрытии"], "ПриОткрытииРасширение");
+        assert_eq!(find_element(&model.elements, "Цена").unwrap().title, "Стоимость");
+        assert!(!find_element(&model.elements, "Еще").unwrap().visible);
+    }
+
+    #[test]
+    fn failed_extension_leaves_the_model_unchanged() {
+        let mut model = FormModel::build_item(&demo_configuration(), "Номенклатура")
+            .expect("item form");
+        let before = format!("{:?}", model);
+
+        let duplicate_attribute = FormExtension::new("E", "Ф").add_attribute(FormAttribute {
+            name: "Цена".into(),
+            ty: None,
+            main: false,
+        });
+        assert_eq!(
+            duplicate_attribute.apply(&mut model),
+            Err(FormExtensionError::DuplicateAttribute("Цена".into()))
+        );
+        assert_eq!(format!("{:?}", model), before);
+
+        let duplicate_element =
+            FormExtension::new("E", "Ф").add_element(FormElement::field("Цена", "Цена", "Цена"));
+        assert_eq!(
+            duplicate_element.apply(&mut model),
+            Err(FormExtensionError::DuplicateElement("Цена".into()))
+        );
+
+        let duplicate_command = FormExtension::new("E", "Ф").add_command(FormCommand {
+            name: "Записать".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            duplicate_command.apply(&mut model),
+            Err(FormExtensionError::DuplicateCommand("Записать".into()))
+        );
+
+        let unknown = FormExtension::new("E", "Ф").hide_element("НетТакого");
+        assert_eq!(
+            unknown.apply(&mut model),
+            Err(FormExtensionError::UnknownElement("НетТакого".into()))
+        );
+        assert_eq!(format!("{:?}", model), before);
     }
 
     #[test]
