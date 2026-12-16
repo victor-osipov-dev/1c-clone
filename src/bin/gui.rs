@@ -835,7 +835,35 @@ impl Default for App {
         } else {
             Session::new()
         };
-        if !loaded_base && std::env::var("CLONE1C_SEED").is_ok() {
+        // CLONE1C_PROJECT in enterprise mode: apply the saved project's
+        // configuration to the session (designer mode opens it later).
+        let designer_mode =
+            std::env::var("CLONE1C_MODE").ok().as_deref() == Some("designer");
+        let mut applied_project = false;
+        if !designer_mode {
+            if let Some(p) = std::env::var("CLONE1C_PROJECT")
+                .ok()
+                .filter(|p| !p.trim().is_empty())
+            {
+                match ConfigModel::load_from_file(Path::new(p.trim())) {
+                    Ok(model) => match clone1c_rust::apply_config::apply_to_db(
+                        &model,
+                        &mut session.db,
+                    ) {
+                        Ok(_) => applied_project = true,
+                        Err(e) => eprintln!(
+                            "warning: failed to apply CLONE1C_PROJECT={}: {}; keeping current base",
+                            p, e
+                        ),
+                    },
+                    Err(e) => eprintln!(
+                        "warning: failed to load CLONE1C_PROJECT={}: {}; keeping current base",
+                        p, e
+                    ),
+                }
+            }
+        }
+        if !loaded_base && !applied_project && std::env::var("CLONE1C_SEED").is_ok() {
             session.seed_gui_demo();
         }
         // Optional write-back on startup: CLONE1C_SAVE_TO=<copy path> saves the
@@ -866,7 +894,7 @@ impl Default for App {
             doc_dirty: false,
             close_confirm: false,
             toast_lines: None,
-            mode_designer: std::env::var("CLONE1C_MODE").ok().as_deref() == Some("designer"),
+            mode_designer: designer_mode,
             designer_sel: "root".into(),
             designer_expanded: HashSet::from(["root".to_string()]),
             designer_scroll: 0.0,
