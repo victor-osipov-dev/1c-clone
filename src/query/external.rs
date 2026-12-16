@@ -9,7 +9,7 @@
 use super::dcs::{compose, CompositionResult, FilterItem, OrderItem, Settings};
 use super::QueryResult;
 use crate::core::Value;
-use crate::meta::external::{ExternalDataSource, ExternalTable};
+use crate::meta::external::ExternalDataSource;
 use std::fmt;
 
 /// Loaded rows of one external table.
@@ -131,7 +131,7 @@ impl std::error::Error for ExternalDataError {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::meta::external::{ExternalConnectionKind, ExternalField};
+    use crate::meta::external::{ExternalConnectionKind, ExternalField, ExternalTable};
     use crate::meta::TypeDef;
 
     fn s(value: &str) -> Value {
