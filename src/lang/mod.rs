@@ -22,7 +22,10 @@ pub use interp::{
 };
 pub use lexer::{tokenize, Kw, Token};
 pub use parser::parse_module;
-pub use check::{check_module, is_valid_module, Diagnostic};
+pub use check::{
+    check_configuration, check_module, check_object_module, enclosing_handler, is_valid_module,
+    Diagnostic, ModuleDiagnostic,
+};
 
 /// Parse and execute a 1C module; returns printed messages and global variables.
 pub fn run_module(source: &str) -> Result<RunResult, LangError> {
