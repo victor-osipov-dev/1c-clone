@@ -62,9 +62,11 @@ pub fn searchbox(p: &egui::Painter, r: egui::Rect) {
         egui::Stroke::new(1.0, BTN_BORDER_A0),
         egui::StrokeKind::Inside,
     );
+    // Real 1C puts the placeholder 3px from the left border
+    // (rea-1c/evidence/real_ent2_list.png: text starts at x1523 in a box at x1520).
     text(
         p,
-        r.left() + 8.0,
+        r.left() + 3.0,
         r.top() + 5.0,
         "Поиск (Ctrl+F)",
         13.0,
@@ -82,9 +84,11 @@ pub fn searchbox_title(p: &egui::Painter, r: egui::Rect) {
         egui::StrokeKind::Inside,
     );
     text(p, r.left() + 6.0, r.top() + 4.0, "⌕", 12.0, egui::Color32::BLACK);
+    // Measured in real 1C: the magnifier sits 6..12px from the border and the
+    // placeholder starts 14px from it (real_live_home.png: box x1382, text x1396).
     text(
         p,
-        r.left() + 24.0,
+        r.left() + 14.0,
         r.top() + 4.0,
         "Поиск Ctrl+Shift+F",
         12.0,
@@ -139,12 +143,15 @@ pub fn search_field(
 }
 
 /// Form header line: back/forward arrows, favorite star, title, link, menu, close.
+/// Glyph offsets are relative to the form's left edge and were re-measured on
+/// the real 1C at 1920x1080 (real_doc_list.png, y=175): back 12, forward 48,
+/// star 88, title 122 (the form itself is inset 12px from the window edge).
 pub fn form_header(p: &egui::Painter, x: f32, top: f32, w: f32, title: &str) {
     text(p, x + 12.0, top + 14.0, "←", 14.0, egui::Color32::BLACK);
-    text(p, x + 44.0, top + 14.0, "→", 14.0, egui::Color32::GRAY);
-    text(p, x + 80.0, top + 12.0, "☆", 16.0, egui::Color32::BLACK);
+    text(p, x + 48.0, top + 14.0, "→", 14.0, egui::Color32::GRAY);
+    text(p, x + 88.0, top + 12.0, "☆", 16.0, egui::Color32::BLACK);
     p.text(
-        egui::pos2(x + 112.0, top + 10.0),
+        egui::pos2(x + 122.0, top + 10.0),
         egui::Align2::LEFT_TOP,
         title,
         egui::FontId::proportional(20.0),
