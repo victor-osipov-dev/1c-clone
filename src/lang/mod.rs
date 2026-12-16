@@ -12,8 +12,10 @@ pub mod interp;
 
 #[cfg(test)]
 mod tests_slice5;
+#[cfg(test)]
+mod tests_object_module;
 
-pub use interp::{Interp, LangError, RunResult};
+pub use interp::{DocumentEvent, DocumentEventOutcome, Interp, LangError, RunResult};
 pub use lexer::{tokenize, Kw, Token};
 pub use parser::parse_module;
 
@@ -45,4 +47,16 @@ pub fn run_module_with_db_mut(
     let mut interp = Interp::new();
     interp.run_with_db_mut(db, &module)?;
     Ok(interp.into_result())
+}
+
+/// Run one document object module event (`ПередЗаписью`, `ПриЗаписи`,
+/// `ОбработкаПроведения`) against `db`; see [`Interp::run_document_event`].
+pub fn run_document_event(
+    db: &mut crate::core::Db,
+    doc_type: &str,
+    doc: &crate::core::DocumentObject,
+    module_source: &str,
+    event: DocumentEvent,
+) -> Result<DocumentEventOutcome, LangError> {
+    Interp::run_document_event(db, doc_type, doc, module_source, event)
 }

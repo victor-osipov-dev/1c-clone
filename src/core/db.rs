@@ -21,6 +21,12 @@ pub enum DbError {
     NotPosted(String),
     Transaction(String),
     Storage(String),
+    /// The document object module cancelled the write (`ПередЗаписью` set `Отказ`).
+    WriteCancelled(String),
+    /// The document object module cancelled posting (`ОбработкаПроведения` set `Отказ`).
+    PostingCancelled(String),
+    /// The document object module failed (message includes the handler name).
+    Module(String),
 }
 
 impl fmt::Display for DbError {
@@ -35,6 +41,11 @@ impl fmt::Display for DbError {
             DbError::NotPosted(s) => write!(f, "document is not posted: {}", s),
             DbError::Transaction(s) => write!(f, "transaction failed: {}", s),
             DbError::Storage(s) => write!(f, "storage error: {}", s),
+            DbError::WriteCancelled(s) => write!(f, "document write cancelled by module: {}", s),
+            DbError::PostingCancelled(s) => {
+                write!(f, "document posting cancelled by module: {}", s)
+            }
+            DbError::Module(s) => write!(f, "document module error: {}", s),
         }
     }
 }
@@ -100,6 +111,13 @@ pub struct Db {
     pub documents: BTreeMap<String, Vec<DocumentObject>>,
     pub registers: BTreeMap<String, Vec<Movement>>,
     pub posting_rules: Vec<PostingRule>,
+    /// Object module source (1C built-in language) per document type.
+    /// Attached programmatically via [`Db::set_document_module`]; the real
+    /// `CONFIG` module extraction is a later slice.
+    document_modules: BTreeMap<String, String>,
+    /// Re-entrancy guard: greater than zero while an object module handler
+    /// runs, so a `Записать()` inside a handler does not run modules again.
+    module_depth: usize,
     next_catalog_code: BTreeMap<String, u64>,
     next_document_number: BTreeMap<String, u64>,
 }
@@ -112,6 +130,8 @@ impl Db {
             documents: BTreeMap::new(),
             registers: BTreeMap::new(),
             posting_rules: Vec::new(),
+            document_modules: BTreeMap::new(),
+            module_depth: 0,
             next_catalog_code: BTreeMap::new(),
             next_document_number: BTreeMap::new(),
         };
@@ -144,6 +164,74 @@ impl Db {
     /// persistence loader to continue numbering after loaded documents).
     pub(crate) fn set_next_document_number(&mut self, doc_type: &str, next: u64) {
         self.next_document_number.insert(doc_type.to_string(), next);
+    }
+
+    // ---- Document object modules -----------------------------------------
+
+    /// Attach an object module (1C built-in language source) to a document
+    /// type. The module is executed on [`Db::save_document`] and
+    /// [`Db::post_document`] (see there for the supported handlers).
+    ///
+    /// The real demo infobase has no modules in `CONFIG`, so this slice stores
+    /// modules programmatically; extracting them from `CONFIG` is a later
+    /// slice. An empty/whitespace-only source is treated as "no module".
+    pub fn set_document_module(&mut self, doc_type: &str, source: &str) {
+        self.document_modules
+            .insert(doc_type.to_string(), source.to_string());
+    }
+
+    /// Object module source attached to a document type, if any.
+    pub fn document_module(&self, doc_type: &str) -> Option<&str> {
+        self.document_modules.get(doc_type).map(|s| s.as_str())
+    }
+
+    /// Remove a previously attached document object module.
+    pub fn clear_document_module(&mut self, doc_type: &str) {
+        self.document_modules.remove(doc_type);
+    }
+
+    /// True when a non-empty module is attached and no handler is already
+    /// running (re-entrant writes from a handler do not re-run the module).
+    fn module_attached(&self, doc_type: &str) -> bool {
+        self.module_depth == 0
+            && self
+                .document_modules
+                .get(doc_type)
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+    }
+
+    /// Run one object module event, if a module is attached. Db changes made
+    /// by the module are committed by the language layer on success.
+    fn run_module_event(
+        &mut self,
+        doc_type: &str,
+        doc: &DocumentObject,
+        event: crate::lang::DocumentEvent,
+    ) -> Result<Option<crate::lang::DocumentEventOutcome>, DbError> {
+        if !self.module_attached(doc_type) {
+            return Ok(None);
+        }
+        let source = self
+            .document_modules
+            .get(doc_type)
+            .cloned()
+            .unwrap_or_default();
+        self.module_depth += 1;
+        let result = crate::lang::run_document_event(self, doc_type, doc, &source, event);
+        self.module_depth -= 1;
+        match result {
+            Ok(outcome) => Ok(Some(outcome)),
+            Err(e) => Err(DbError::Module(format!("{}: {}", event.handler_name(), e))),
+        }
+    }
+
+    /// Restore a pre-write snapshot (the write/posting acts as one
+    /// transaction: a cancelled or failed handler leaves the Db unchanged).
+    fn restore_snapshot(&mut self, snapshot: &Option<Db>) {
+        if let Some(snap) = snapshot {
+            *self = snap.clone();
+        }
     }
 
     fn check_kind(&self, name: &str, kind: ObjectKind) -> Result<(), DbError> {
@@ -226,12 +314,32 @@ impl Db {
 
     /// Write (insert or update) a document. Empty number gets the next
     /// 8-digit number. Returns the assigned number.
+    ///
+    /// When an object module is attached ([`Db::set_document_module`]) the
+    /// handlers run around persistence:
+    /// * `ПередЗаписью(Отказ)` / `BeforeWrite(Cancel)` before the write; if it
+    ///   sets `Отказ = Истина` the write is cancelled and
+    ///   [`DbError::WriteCancelled`] is returned;
+    /// * `ПриЗаписи()` / `OnWrite()` after the object is persisted. In 1C 8.3
+    ///   it has no `Отказ` parameter and cannot cancel the write; changes it
+    ///   makes to `ЭтотОбъект` are not written back (the object is already
+    ///   stored, modeled after 1C).
+    ///
+    /// A cancelled or failed handler leaves the database unchanged (the write
+    /// is transactional), including the auto-number counter.
     pub fn save_document(
         &mut self,
         doc_type: &str,
         mut doc: DocumentObject,
     ) -> Result<String, DbError> {
         self.check_kind(doc_type, ObjectKind::Document)?;
+        let snapshot = if self.module_attached(doc_type) {
+            Some(self.clone())
+        } else {
+            None
+        };
+        // Key of an existing record; a module may renumber the document.
+        let previous_number = doc.number.clone();
         if let Some(o) = self.config.object(doc_type) {
             let len = o.number_length.max(1) as usize;
             if doc.number.is_empty() {
@@ -240,12 +348,36 @@ impl Db {
                 doc.number = format!("{:0width$}", n, width = len);
             }
         }
+        match self.run_module_event(doc_type, &doc, crate::lang::DocumentEvent::BeforeWrite) {
+            Ok(Some(outcome)) => {
+                if outcome.cancel {
+                    let label = format!("{}.{}", doc_type, doc.number);
+                    self.restore_snapshot(&snapshot);
+                    return Err(DbError::WriteCancelled(label));
+                }
+                doc = outcome.document;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                self.restore_snapshot(&snapshot);
+                return Err(e);
+            }
+        }
         doc.written = true;
         let docs = self.documents.get_mut(doc_type).unwrap();
         let number = doc.number.clone();
+        // ПередЗаписью may renumber an existing document: drop the old row so
+        // the object is not duplicated under both numbers.
+        if !previous_number.is_empty() && previous_number != number {
+            docs.retain(|d| d.number != previous_number);
+        }
         match docs.iter_mut().find(|d| d.number == number) {
-            Some(existing) => *existing = doc,
-            None => docs.push(doc),
+            Some(existing) => *existing = doc.clone(),
+            None => docs.push(doc.clone()),
+        }
+        if let Err(e) = self.run_module_event(doc_type, &doc, crate::lang::DocumentEvent::OnWrite) {
+            self.restore_snapshot(&snapshot);
+            return Err(e);
         }
         Ok(number)
     }
@@ -268,14 +400,53 @@ impl Db {
 
     /// Post a saved document: mark it posted and write register movements
     /// according to the configured posting rules.
+    ///
+    /// When an object module is attached, `ОбработкаПроведения(Отказ)` /
+    /// `Posting(Cancel)` runs before the document is marked posted and before
+    /// the movements are generated; changes it makes to `ЭтотОбъект` are
+    /// saved and the posting rules see the modified tabular sections. If it
+    /// sets `Отказ = Истина`, [`DbError::PostingCancelled`] is returned, the
+    /// document stays unposted, no movements are written and the database is
+    /// left unchanged.
     pub fn post_document(&mut self, doc_type: &str, number: &str) -> Result<(), DbError> {
         self.check_kind(doc_type, ObjectKind::Document)?;
-        let doc = match self.document(doc_type, number) {
+        let mut doc = match self.document(doc_type, number) {
             Some(d) => d.clone(),
             None => return Err(DbError::ObjectNotFound(format!("{}.{}", doc_type, number))),
         };
         if !doc.written {
             return Err(DbError::NotPosted(format!("{}.{}", doc_type, number)));
+        }
+        let snapshot = if self.module_attached(doc_type) {
+            Some(self.clone())
+        } else {
+            None
+        };
+        match self.run_module_event(doc_type, &doc, crate::lang::DocumentEvent::Posting) {
+            Ok(Some(outcome)) => {
+                if outcome.cancel {
+                    self.restore_snapshot(&snapshot);
+                    return Err(DbError::PostingCancelled(format!(
+                        "{}.{}",
+                        doc_type, number
+                    )));
+                }
+                let mut modified = outcome.document;
+                // Номер identifies the registrar during posting: renumbering
+                // in ОбработкаПроведения is ignored (modeled).
+                modified.number = doc.number.clone();
+                // Проведен is managed by the posting itself, not by the handler.
+                modified.posted = doc.posted;
+                doc = modified;
+                if let Some(stored) = self.document_mut(doc_type, number) {
+                    *stored = doc.clone();
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                self.restore_snapshot(&snapshot);
+                return Err(e);
+            }
         }
         let registrar = Ref::new(doc_type, number);
         // Clear previous movements of this registrar (re-posting is idempotent).

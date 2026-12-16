@@ -40,6 +40,54 @@ pub struct RunResult {
     pub globals: BTreeMap<String, Value>,
 }
 
+/// Document object module event executed by the core write/posting pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocumentEvent {
+    /// `ПередЗаписью(Отказ)` / `BeforeWrite(Cancel)`: before the object is
+    /// persisted; may cancel the write.
+    BeforeWrite,
+    /// `ПриЗаписи()` / `OnWrite()`: after the object is persisted; in 1C 8.3
+    /// it has no `Отказ` parameter and cannot cancel the write.
+    OnWrite,
+    /// `ОбработкаПроведения(Отказ)` / `Posting(Cancel)`: during posting before
+    /// the document is marked posted; may cancel posting.
+    Posting,
+}
+
+impl DocumentEvent {
+    /// Russian 1C handler name (used in error messages).
+    pub fn handler_name(self) -> &'static str {
+        match self {
+            DocumentEvent::BeforeWrite => "ПередЗаписью",
+            DocumentEvent::OnWrite => "ПриЗаписи",
+            DocumentEvent::Posting => "ОбработкаПроведения",
+        }
+    }
+
+    /// 1C 8.3 passes `Отказ` only to `ПередЗаписью` and `ОбработкаПроведения`.
+    pub fn passes_cancel(self) -> bool {
+        !matches!(self, DocumentEvent::OnWrite)
+    }
+
+    /// Accepted Russian and English handler names (matched case-insensitively).
+    fn aliases(self) -> &'static [&'static str] {
+        match self {
+            DocumentEvent::BeforeWrite => &["ПередЗаписью", "BeforeWrite"],
+            DocumentEvent::OnWrite => &["ПриЗаписи", "OnWrite"],
+            DocumentEvent::Posting => &["ОбработкаПроведения", "Posting"],
+        }
+    }
+}
+
+/// Result of one document object module event.
+#[derive(Debug, Clone)]
+pub struct DocumentEventOutcome {
+    /// The object as the handler left it; the caller applies the changes.
+    pub document: DocumentObject,
+    /// `Отказ` was set to a truthy value (always false for `ПриЗаписи`).
+    pub cancel: bool,
+}
+
 enum Flow {
     None,
     Return(Value),
@@ -224,6 +272,95 @@ impl Interp {
         }
     }
 
+    /// Run one document object module event against `db` (called by
+    /// [`crate::core::Db`] on write/posting when a module is attached).
+    ///
+    /// `ЭтотОбъект`/`ThisObject` is bound to `doc`, the module body executes
+    /// first (modeled: 1C runs it once when the object is created, here it runs
+    /// before every event) and then the handler (`ПередЗаписью`, `ПриЗаписи`
+    /// or `ОбработкаПроведения`; English aliases accepted) if it is defined.
+    /// For events that have `Отказ` in 1C 8.3 it starts as `Ложь`; its value
+    /// after the handler is returned as `cancel`.
+    ///
+    /// Modeled: `Отказ` is read back from the handler frame, so passing it to
+    /// another procedure that sets it is not propagated (no by-reference
+    /// arguments). Runtime errors carry no source line because the AST stores
+    /// no spans; parse errors do.
+    ///
+    /// Db changes made by the module are committed to `db` on success and
+    /// discarded on error.
+    pub fn run_document_event(
+        db: &mut Db,
+        doc_type: &str,
+        doc: &DocumentObject,
+        module_source: &str,
+        event: DocumentEvent,
+    ) -> Result<DocumentEventOutcome, LangError> {
+        let module = super::parser::parse_module(module_source).map_err(LangError::Parse)?;
+        let meta = db
+            .config
+            .object(doc_type)
+            .cloned()
+            .ok_or_else(|| LangError::Runtime(format!("документ не найден: {}", doc_type)))?;
+        let mut interp = Interp::new();
+        interp.db = Some(db.clone());
+        interp.db_writable = true;
+        let id = interp.register_document_state(&meta, doc);
+        interp
+            .frames[0]
+            .insert(norm("ЭтотОбъект"), Value::DocumentObject(id));
+        interp
+            .frames[0]
+            .insert(norm("ThisObject"), Value::DocumentObject(id));
+        for f in &module.functions {
+            interp.funcs.insert(norm(&f.name), f.clone());
+        }
+        for v in &module.vars {
+            interp.frames[0].entry(norm(v)).or_insert(Value::Undefined);
+        }
+        match interp.exec_block(&module.body)? {
+            Flow::None | Flow::Return(_) => {}
+            Flow::Break | Flow::Continue => {
+                return Err(LangError::Runtime("Прервать/Продолжить вне цикла".into()))
+            }
+        }
+        let handler = event
+            .aliases()
+            .iter()
+            .find_map(|name| interp.funcs.get(&norm(name)).cloned());
+        let mut cancel = false;
+        if let Some(f) = handler {
+            let cancel_param = f.params.first().map(|p| norm(p));
+            let mut frame = HashMap::new();
+            for (i, p) in f.params.iter().enumerate() {
+                // 1C 8.3: only ПередЗаписью and ОбработкаПроведения get Отказ.
+                let value = if i == 0 && event.passes_cancel() {
+                    Value::Bool(false)
+                } else {
+                    Value::Undefined
+                };
+                frame.insert(norm(p), value);
+            }
+            interp.frames.push(frame);
+            let result = interp.exec_block(&f.body);
+            let final_frame = interp.frames.pop().unwrap_or_default();
+            result?;
+            if event.passes_cancel() {
+                if let Some(param) = cancel_param {
+                    cancel = final_frame
+                        .get(&param)
+                        .map(|v| v.truthy())
+                        .unwrap_or(false);
+                }
+            }
+        }
+        let document = interp.document_state_to_object(id)?;
+        if let Some(working) = interp.db.take() {
+            *db = working;
+        }
+        Ok(DocumentEventOutcome { document, cancel })
+    }
+
     // ---- Variable access --------------------------------------------------
 
     fn get_var(&self, name: &str) -> Option<Value> {
@@ -356,6 +493,27 @@ impl Interp {
                                 row,
                             });
                             items.push(Value::ValueTableRow(handle));
+                        }
+                        items
+                    }
+                    // 1C: iterating a tabular section yields row handles.
+                    Value::TabularSection(id) => {
+                        let (doc_id, section) = self.section_parts(id)?;
+                        let n = self
+                            .document_objects
+                            .get(doc_id)
+                            .and_then(|d| d.sections.get(&section))
+                            .map(|r| r.len())
+                            .unwrap_or(0);
+                        let mut items = Vec::with_capacity(n);
+                        for row in 0..n {
+                            let handle = self.tab_rows.len();
+                            self.tab_rows.push(TabularRowState {
+                                doc_id,
+                                section: section.clone(),
+                                row,
+                            });
+                            items.push(Value::TabularRow(handle));
                         }
                         items
                     }
@@ -1322,6 +1480,56 @@ impl Interp {
             written: false,
         });
         Ok(Value::DocumentObject(id))
+    }
+
+    /// Seed the interpreter's document object registry from a core document,
+    /// filling metadata attribute / tabular column defaults for missing keys.
+    fn register_document_state(&mut self, meta: &MetadataObject, doc: &DocumentObject) -> usize {
+        let mut attrs = doc.attrs.clone();
+        for a in &meta.attributes {
+            attrs
+                .entry(a.name.clone())
+                .or_insert_with(|| a.ty.default_value());
+        }
+        let mut sections = doc.tabular.clone();
+        for ts in &meta.tabular_sections {
+            let rows = sections.entry(ts.name.clone()).or_default();
+            for row in rows.iter_mut() {
+                for a in &ts.attributes {
+                    row.entry(a.name.clone())
+                        .or_insert_with(|| a.ty.default_value());
+                }
+            }
+        }
+        let id = self.document_objects.len();
+        self.document_objects.push(DocumentObjectState {
+            meta: meta.clone(),
+            number: doc.number.clone(),
+            date: doc.date.clone(),
+            posted: doc.posted,
+            marked: doc.marked,
+            attrs,
+            sections,
+            written: doc.written,
+        });
+        id
+    }
+
+    /// Read a document object registry entry back as a core document.
+    fn document_state_to_object(&self, id: usize) -> Result<DocumentObject, LangError> {
+        let doc = self
+            .document_objects
+            .get(id)
+            .ok_or_else(|| LangError::Runtime("документ не найден".into()))?;
+        Ok(DocumentObject {
+            number: doc.number.clone(),
+            date: doc.date.clone(),
+            posted: doc.posted,
+            written: doc.written,
+            marked: doc.marked,
+            attrs: doc.attrs.clone(),
+            tabular: doc.sections.clone(),
+        })
     }
 
     fn find_catalog_by_code(&self, catalog: &str, code: &str) -> Result<Value, LangError> {
