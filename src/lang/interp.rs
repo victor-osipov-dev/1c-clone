@@ -1452,6 +1452,34 @@ impl Interp {
                 let sep = arg(1).to_1c_string();
                 str_concat(&arr, &sep)
             }
+            "стрполучитьстроку" | "strgetline" => {
+                let text = arg(0).to_1c_string();
+                let line = args.get(1).and_then(|v| v.as_number()).unwrap_or(0.0);
+                Ok(Value::String(if line >= 1.0 {
+                    text.lines()
+                        .nth(line as usize - 1)
+                        .unwrap_or("")
+                        .to_string()
+                } else {
+                    String::new()
+                }))
+            }
+            "стрчисловхождений" | "strnumberofoccurrences" => {
+                let text = arg(0).to_1c_string();
+                let needle = arg(1).to_1c_string();
+                let count = if needle.is_empty() {
+                    0
+                } else {
+                    text.match_indices(&needle).count()
+                };
+                Ok(Value::Number(count as f64))
+            }
+            "стрначинаетсяс" | "strstartswith" => Ok(Value::Bool(
+                arg(0).to_1c_string().starts_with(&arg(1).to_1c_string()),
+            )),
+            "стрзаканчиваетсяна" | "strendswith" => Ok(Value::Bool(
+                arg(0).to_1c_string().ends_with(&arg(1).to_1c_string()),
+            )),
             "типзнч" | "typeof" => Ok(Value::String(type_name(&arg(0)).to_string())),
             "булево" | "boolean" => Ok(Value::Bool(to_boolean(&arg(0)))),
             _ => Err(LangError::Runtime(format!("неизвестная функция: {}", name))),

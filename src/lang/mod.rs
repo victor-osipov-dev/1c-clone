@@ -15,6 +15,8 @@ pub mod interp;
 mod tests_slice5;
 #[cfg(test)]
 mod tests_object_module;
+#[cfg(test)]
+mod tests_stdlib;
 
 pub use interp::{
     DocumentEvent, DocumentEventOutcome, FormEvent, FormEventInput, FormEventOutcome, Interp,
