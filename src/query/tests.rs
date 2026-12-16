@@ -1594,3 +1594,264 @@ fn subquery_errors_propagate() {
     let unclosed = execute(&db, "ВЫБРАТЬ * ИЗ (ВЫБРАТЬ Код ИЗ Номенклатура КАК Т", &params(&[]));
     assert!(matches!(unclosed, Err(QueryError::Syntax(_))));
 }
+
+#[test]
+fn turnover_virtual_table_period_bounds() {
+    let mut db = demo_db();
+    db.post_document("Заказы", "00000002").unwrap();
+
+    let nom1 = Value::Ref(Ref::new("Номенклатура", "000000001"));
+    let nom2 = Value::Ref(Ref::new("Номенклатура", "000000002"));
+
+    // No arguments: all movements (doc1 + posted doc2).
+    let all = execute(
+        &db,
+        "ВЫБРАТЬ Номенклатура, Количество ИЗ ОстаткиТоваров.Обороты УПОРЯДОЧИТЬ ПО Номенклатура",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(all.columns, vec!["Номенклатура", "Количество"]);
+    assert_eq!(
+        all.rows,
+        vec![
+            vec![nom1.clone(), Value::Number(4.0)],
+            vec![nom2.clone(), Value::Number(4.0)],
+        ]
+    );
+
+    // Explicit period: only January movements (posted doc2).
+    let january = execute(
+        &db,
+        "ВЫБРАТЬ О.Номенклатура, О.Количество ИЗ РегистрНакопления.ОстаткиТоваров.Обороты('20270101', '20270131') КАК О УПОРЯДОЧИТЬ ПО О.Номенклатура",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        january.rows,
+        vec![
+            vec![nom1.clone(), Value::Number(2.0)],
+            vec![nom2.clone(), Value::Number(4.0)],
+        ]
+    );
+
+    // Omitted start: only doc1 (31.12.2026 23:00).
+    let early = execute(
+        &db,
+        "ВЫБРАТЬ Номенклатура, Количество ИЗ ОстаткиТоваров.Обороты(, '20270101')",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(early.rows, vec![vec![nom1.clone(), Value::Number(2.0)]]);
+
+    // Omitted end: only doc2 (02.01.2027 10:00).
+    let late = execute(
+        &db,
+        "ВЫБРАТЬ Номенклатура, Количество ИЗ ОстаткиТоваров.Обороты('20270101', ) УПОРЯДОЧИТЬ ПО Номенклатура",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        late.rows,
+        vec![
+            vec![nom1.clone(), Value::Number(2.0)],
+            vec![nom2.clone(), Value::Number(4.0)],
+        ]
+    );
+
+    // Bounds are inclusive to the second.
+    let exact = execute(
+        &db,
+        "ВЫБРАТЬ Номенклатура, Количество ИЗ ОстаткиТоваров.Обороты('20261231230000', '20261231230000')",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(exact.rows, vec![vec![nom1.clone(), Value::Number(2.0)]]);
+
+    // Reversed bounds yield no rows.
+    let reversed = execute(
+        &db,
+        "ВЫБРАТЬ * ИЗ ОстаткиТоваров.Обороты('20270201', '20270101')",
+        &params(&[]),
+    )
+    .unwrap();
+    assert!(reversed.rows.is_empty());
+
+    // English virtual table name and parameter expression.
+    let p = params(&[("Начало", Value::String("01.01.2027".into()))]);
+    let english = execute(
+        &db,
+        "ВЫБРАТЬ Количество ИЗ ОстаткиТоваров.Turnovers(&Начало, '20270131') УПОРЯДОЧИТЬ ПО Номенклатура",
+        &params(&[]),
+    );
+    assert!(matches!(english, Err(QueryError::Unsupported(_))));
+    let param = execute(
+        &db,
+        "ВЫБРАТЬ Номенклатура, Количество ИЗ ОстаткиТоваров.Обороты(&Начало, '20270131') УПОРЯДОЧИТЬ ПО Номенклатура",
+        &p,
+    )
+    .unwrap();
+    assert_eq!(
+        param.rows,
+        vec![
+            vec![nom1.clone(), Value::Number(2.0)],
+            vec![nom2.clone(), Value::Number(4.0)],
+        ]
+    );
+
+    // Arity checks.
+    let too_many_balance = execute(
+        &db,
+        "ВЫБРАТЬ * ИЗ ОстаткиТоваров.Остатки('20270101', '20270131')",
+        &params(&[]),
+    );
+    assert!(matches!(too_many_balance, Err(QueryError::Unsupported(_))));
+    let too_many_turnover = execute(
+        &db,
+        "ВЫБРАТЬ * ИЗ ОстаткиТоваров.Обороты('20270101', '20270131', \"Месяц\")",
+        &params(&[]),
+    );
+    assert!(matches!(too_many_turnover, Err(QueryError::Unsupported(_))));
+}
+
+#[test]
+fn order_by_complex_expressions_and_select_aliases() {
+    let db = demo_db();
+
+    // Order by an expression over an output alias.
+    let by_alias_expr = execute(
+        &db,
+        "ВЫБРАТЬ Код, Цена * 2 КАК Удвоенная ИЗ Номенклатура УПОРЯДОЧИТЬ ПО Удвоенная * -1",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        by_alias_expr.rows,
+        vec![
+            vec![Value::String("000000002".into()), Value::Number(500.0)],
+            vec![Value::String("000000001".into()), Value::Number(200.0)],
+        ]
+    );
+
+    // Plain source-field arithmetic in ORDER BY with DESC.
+    let by_field_expr = execute(
+        &db,
+        "ВЫБРАТЬ Код, Цена ИЗ Номенклатура УПОРЯДОЧИТЬ ПО Цена + 1000 * (1 - 1) УБЫВ",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        by_field_expr.rows,
+        vec![
+            vec![Value::String("000000002".into()), Value::Number(250.0)],
+            vec![Value::String("000000001".into()), Value::Number(100.0)],
+        ]
+    );
+
+    // Multiple ORDER BY keys mixing complex expressions and aliases.
+    let tabular = execute(
+        &db,
+        r#"
+        ВЫБРАТЬ Т.Номер, Т.Цена * Т.Количество КАК Сумма
+        ИЗ Заказы.Товары КАК Т
+        УПОРЯДОЧИТЬ ПО Сумма + 0, Т.Цена УБЫВ
+        "#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        tabular.rows,
+        vec![
+            vec![Value::String("00000001".into()), Value::Number(200.0)],
+            vec![Value::String("00000002".into()), Value::Number(200.0)],
+            vec![Value::String("00000002".into()), Value::Number(1000.0)],
+        ]
+    );
+
+    // An unknown name inside a complex ORDER BY expression is still rejected.
+    let bad = execute(
+        &db,
+        "ВЫБРАТЬ Код ИЗ Номенклатура УПОРЯДОЧИТЬ ПО НетПоля + 1",
+        &params(&[]),
+    );
+    assert!(matches!(bad, Err(QueryError::UnknownField(_))));
+}
+
+#[test]
+fn order_by_grouped_aggregate_aliases_in_expressions() {
+    let db = demo_db();
+    let sql = r#"
+        ВЫБРАТЬ
+            Т.Номенклатура,
+            СУММА(Т.Цена * Т.Количество) КАК Стоимость
+        ИЗ Заказы.Товары КАК Т
+        СГРУППИРОВАТЬ ПО Т.Номенклатура
+        УПОРЯДОЧИТЬ ПО Стоимость + 0
+    "#;
+    let asc = execute(&db, sql, &params(&[])).unwrap();
+    assert_eq!(
+        asc.rows,
+        vec![
+            vec![
+                Value::Ref(Ref::new("Номенклатура", "000000001")),
+                Value::Number(400.0)
+            ],
+            vec![
+                Value::Ref(Ref::new("Номенклатура", "000000002")),
+                Value::Number(1000.0)
+            ],
+        ]
+    );
+
+    let desc = execute(
+        &db,
+        r#"
+        ВЫБРАТЬ
+            Т.Номенклатура,
+            СУММА(Т.Цена * Т.Количество) КАК Стоимость
+        ИЗ Заказы.Товары КАК Т
+        СГРУППИРОВАТЬ ПО Т.Номенклатура
+        УПОРЯДОЧИТЬ ПО -Стоимость
+        "#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        desc.rows,
+        vec![
+            vec![
+                Value::Ref(Ref::new("Номенклатура", "000000002")),
+                Value::Number(1000.0)
+            ],
+            vec![
+                Value::Ref(Ref::new("Номенклатура", "000000001")),
+                Value::Number(400.0)
+            ],
+        ]
+    );
+
+    // Aggregate expression directly inside ORDER BY.
+    let by_agg = execute(
+        &db,
+        r#"
+        ВЫБРАТЬ Т.Номенклатура, СУММА(Т.Количество) КАК Кол
+        ИЗ Заказы.Товары КАК Т
+        СГРУППИРОВАТЬ ПО Т.Номенклатура
+        УПОРЯДОЧИТЬ ПО МАКСИМУМ(Т.Цена) УБЫВ, Т.Номенклатура
+        "#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        by_agg.rows,
+        vec![
+            vec![
+                Value::Ref(Ref::new("Номенклатура", "000000002")),
+                Value::Number(4.0)
+            ],
+            vec![
+                Value::Ref(Ref::new("Номенклатура", "000000001")),
+                Value::Number(4.0)
+            ],
+        ]
+    );
+}
