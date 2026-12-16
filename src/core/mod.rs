@@ -7,6 +7,7 @@ pub mod migration;
 pub mod locks;
 pub mod eventlog;
 pub mod sequences;
+pub mod sessions;
 
 pub use db::{CatalogItem, Db, DbError, DocumentObject, InformationRecord, Movement, PostingRule, TabularRow};
 pub use persist::load_demo;
