@@ -6,6 +6,7 @@
 //! This replaces the hand-coded screens as the engine matures.
 
 pub mod runtime;
+pub mod managed;
 
 pub use runtime::{CloseDecision, FormError, ItemForm, ListForm, ListRow};
 
