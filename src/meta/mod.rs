@@ -12,6 +12,7 @@ pub mod loader;
 pub mod forms;
 pub mod rights;
 pub mod extension;
+pub mod external;
 
 use std::collections::HashMap;
 
