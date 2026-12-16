@@ -3,7 +3,7 @@
 //! Self-contained lexer/parser/executor over `core::Db`. Sources: catalogs,
 //! documents, document tabular sections, registers, register virtual tables
 //! (`ОстаткиТоваров.Остатки[(Период)]` and
-//! `ОстаткиТоваров.Обороты[(Начало, Конец)]`, also prefixed with
+//! `ОстаткиТоваров.Обороты[(Начало, Конец, Периодичность)]`, also prefixed with
 //! `РегистрНакопления.`/`AccumulationRegister.`) and information registers:
 //! direct reads (`КурсыВалют`, `ИнформационныйРегистр.КурсыВалют`,
 //! `InformationRegister.КурсыВалют`) and virtual slices
@@ -17,8 +17,14 @@
 //! argument (modeled restriction). Supports INNER / LEFT / RIGHT / FULL joins
 //! (including chained joins) plus comma-separated (cross) sources.
 //! Turnover bounds are inclusive to the second and may be omitted
-//! (`Обороты(, Конец)`); a third "periodicity" argument is not supported
-//! (modeled restriction). Supports `ВЫБРАТЬ`/`SELECT`, `РАЗЛИЧНЫЕ`/`DISTINCT`,
+//! (`Обороты(, Конец)`). The optional third argument is the periodicity:
+//! `Секунда`/`Минута`/`Час`/`День`/`Неделя`/`Декада`/`Месяц`/`Квартал`/
+//! `Полугодие`/`Год` (English names accepted) buckets movements by calendar
+//! period and exposes a `Период` column with the bucket start;
+//! `Регистратор` groups by registrar and exposes a `Регистратор` column.
+//! `Авто` is modeled as `Регистратор` (no register periodicity metadata yet);
+//! a fourth argument (condition) is not supported (modeled restriction).
+//! Supports `ВЫБРАТЬ`/`SELECT`, `РАЗЛИЧНЫЕ`/`DISTINCT`,
 //! `ПЕРВЫЕ`/`TOP`, arithmetic, aggregates (`СУММА`/`SUM`, `КОЛИЧЕСТВО`/`COUNT`,
 //! `МАКСИМУМ`/`MAX`, `МИНИМУМ`/`MIN`, `СРЕДНЕЕ`/`AVG`), `СГРУППИРОВАТЬ ПО`/
 //! `GROUP BY`, `ИМЕЮЩИЕ`/`HAVING`, `ГДЕ`/`WHERE` (with `В`/`IN`,

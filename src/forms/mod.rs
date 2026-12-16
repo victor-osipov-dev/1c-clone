@@ -96,8 +96,14 @@ pub struct FormModel {
     pub commands: Vec<FormCommand>,
     /// Event name -> handler procedure name.
     pub events: BTreeMap<String, String>,
+    /// Command name/action (lowercase) -> handler procedure name in `module`.
+    pub command_handlers: BTreeMap<String, String>,
     /// 1C module of the form (source text, possibly empty).
     pub module: String,
+}
+
+fn names_eq(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase()
 }
 
 impl FormModel {
@@ -171,6 +177,7 @@ impl FormModel {
                 },
             ],
             events: BTreeMap::new(),
+            command_handlers: BTreeMap::new(),
             module: String::new(),
         })
     }
@@ -274,8 +281,105 @@ impl FormModel {
                 },
             ],
             events: BTreeMap::new(),
+            command_handlers: BTreeMap::new(),
             module: String::new(),
         })
+    }
+
+    /// Parse and attach a 1C form module. Recognizes standard server event
+    /// handlers (`ПриСозданииНаСервере`, `ПриЧтенииНаСервере`,
+    /// `ПередЗаписьюНаСервере`, `ПриЗаписиНаСервере`,
+    /// `ПослеЗаписиНаСервере`, `ПриОткрытии` and English aliases) and command
+    /// handlers `Команда<ИмяКоманды>` / `Command<Name>` (also plain
+    /// procedure names matching a command name or action).
+    pub fn attach_module(&mut self, source: &str) -> Result<(), String> {
+        let module = crate::lang::parse_module(source).map_err(|e| e.to_string())?;
+        self.module = source.to_string();
+        self.events.clear();
+        self.command_handlers.clear();
+        for event in crate::lang::FormEvent::ALL {
+            if let Some(f) = module.functions.iter().find(|f| {
+                event
+                    .aliases()
+                    .iter()
+                    .any(|alias| names_eq(&f.name, alias))
+            }) {
+                self.events
+                    .insert(event.handler_name().to_string(), f.name.clone());
+            }
+        }
+        // `Команда<Name>` / `Command<Name>` procedures.
+        for f in &module.functions {
+            let lower = f.name.to_lowercase();
+            let prefix_len = if lower.starts_with("команда") {
+                "команда".len()
+            } else if lower.starts_with("command") {
+                "command".len()
+            } else {
+                continue;
+            };
+            let suffix = &f.name[prefix_len..];
+            if !suffix.is_empty() {
+                self.command_handlers
+                    .entry(suffix.to_lowercase())
+                    .or_insert_with(|| f.name.clone());
+            }
+        }
+        // Bind declared form commands by name/action to module procedures.
+        for cmd in &self.commands {
+            let candidates = [
+                format!("Команда{}", cmd.name),
+                format!("Command{}", cmd.name),
+                cmd.name.clone(),
+                cmd.action.clone(),
+                format!("Команда{}", cmd.action),
+            ];
+            if let Some(f) = module
+                .functions
+                .iter()
+                .find(|f| candidates.iter().any(|c| names_eq(&f.name, c)))
+            {
+                self.command_handlers
+                    .insert(cmd.name.to_lowercase(), f.name.clone());
+                if !cmd.action.is_empty() {
+                    self.command_handlers
+                        .insert(cmd.action.to_lowercase(), f.name.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Handler procedure name attached to a standard form event, if any.
+    pub fn event_handler(&self, event: crate::lang::FormEvent) -> Option<&str> {
+        let mut names: Vec<&str> = vec![event.handler_name()];
+        names.extend(event.aliases().iter().copied());
+        self.events
+            .iter()
+            .find(|(k, _)| names.iter().any(|n| names_eq(k, n)))
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Find a form command by command name or action id.
+    pub fn command(&self, name_or_action: &str) -> Option<&FormCommand> {
+        self.commands.iter().find(|c| {
+            names_eq(&c.name, name_or_action) || names_eq(&c.action, name_or_action)
+        })
+    }
+
+    /// Handler procedure attached to a command (matched by command name or
+    /// action id), if the form module defines one.
+    pub fn command_handler(&self, name_or_action: &str) -> Option<&str> {
+        if let Some(cmd) = self.command(name_or_action) {
+            for key in [cmd.name.to_lowercase(), cmd.action.to_lowercase()] {
+                if let Some(h) = self.command_handlers.get(&key) {
+                    return Some(h.as_str());
+                }
+            }
+        }
+        self.command_handlers
+            .get(&name_or_action.to_lowercase())
+            .map(|s| s.as_str())
     }
 
     pub fn element(&self, name: &str) -> Option<&FormElement> {

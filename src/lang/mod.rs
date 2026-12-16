@@ -16,8 +16,8 @@ mod tests_slice5;
 mod tests_object_module;
 
 pub use interp::{
-    DocumentEvent, DocumentEventOutcome, FormAction, FormEvent, FormListRow, FormModuleData,
-    FormModuleOutcome, Interp, LangError, RunResult,
+    DocumentEvent, DocumentEventOutcome, FormEvent, FormEventInput, FormEventOutcome, Interp,
+    LangError, RunResult,
 };
 pub use lexer::{tokenize, Kw, Token};
 pub use parser::parse_module;
@@ -62,14 +62,4 @@ pub fn run_document_event(
     event: DocumentEvent,
 ) -> Result<DocumentEventOutcome, LangError> {
     Interp::run_document_event(db, doc_type, doc, module_source, event)
-}
-
-/// Run one form module event or command; see [`Interp::run_form_action`].
-pub fn run_form_action(
-    db: &crate::core::Db,
-    module_source: &str,
-    action: FormAction,
-    data: FormModuleData,
-) -> Result<FormModuleOutcome, LangError> {
-    Interp::run_form_action(db, module_source, action, data)
 }
