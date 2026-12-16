@@ -1,21 +1,16 @@
 //! 1C query language engine.
 //!
 //! Self-contained lexer/parser/executor over `core::Db`. Sources: catalogs,
-//! documents, document tabular sections, registers, register virtual tables
-//! (`ОстаткиТоваров.Остатки[(Период)]` and
-//! `ОстаткиТоваров.Обороты[(Начало, Конец)]`, also prefixed with
-//! `РегистрНакопления.`/`AccumulationRegister.`) and INNER / LEFT / RIGHT /
-//! FULL joins (including chained joins) plus comma-separated (cross) sources.
-//! Turnover bounds are inclusive to the second and may be omitted
-//! (`Обороты(, Конец)`); a third "periodicity" argument is not supported
-//! (modeled restriction). Supports `ВЫБРАТЬ`/`SELECT`, `РАЗЛИЧНЫЕ`/`DISTINCT`,
+//! documents, document tabular sections, registers, register balance virtual
+//! tables (`ОстаткиТоваров.Остатки[(Период)]`,
+//! `РегистрНакопления.ОстаткиТоваров.Остатки[(Период)]`) and INNER / LEFT /
+//! RIGHT / FULL joins (including chained joins) plus comma-separated
+//! (cross) sources. Supports `ВЫБРАТЬ`/`SELECT`, `РАЗЛИЧНЫЕ`/`DISTINCT`,
 //! `ПЕРВЫЕ`/`TOP`, arithmetic, aggregates (`СУММА`/`SUM`, `КОЛИЧЕСТВО`/`COUNT`,
 //! `МАКСИМУМ`/`MAX`, `МИНИМУМ`/`MIN`, `СРЕДНЕЕ`/`AVG`), `СГРУППИРОВАТЬ ПО`/
 //! `GROUP BY`, `ИМЕЮЩИЕ`/`HAVING`, `ГДЕ`/`WHERE` (with `В`/`IN`,
 //! `МЕЖДУ`/`BETWEEN`, `ПОДОБНО`/`LIKE`, `ЕСТЬ NULL`/`IS NULL`, negated infix
-//! forms), `УПОРЯДОЧИТЬ ПО`/`ORDER BY` (fields, ordinals, arbitrary
-//! expressions and output aliases inside expressions, also in grouped
-//! queries) and `АВТОУПОРЯДОЧИВАНИЕ`/`AUTOORDER`.
+//! forms), `УПОРЯДОЧИТЬ ПО`/`ORDER BY` and `АВТОУПОРЯДОЧИВАНИЕ`/`AUTOORDER`.
 //! Subqueries are supported as FROM/JOIN sources (`ИЗ (ВЫБРАТЬ ...) КАК П`,
 //! nested arbitrarily) and in `В`/`IN` predicates (`... В (ВЫБРАТЬ ...)`,
 //! including `НЕ В`); an IN subquery must return exactly one column.

@@ -21,9 +21,7 @@ pub struct Query {
 #[derive(Debug, Clone)]
 pub struct SourceRef {
     pub path: Vec<String>,
-    /// Virtual table arguments; `None` = omitted positional argument
-    /// (`Обороты(, КонецПериода)`).
-    pub args: Vec<Option<Expr>>,
+    pub args: Vec<Expr>,
     pub alias: Option<String>,
     /// Nested query source: `ИЗ (ВЫБРАТЬ ...) КАК П`. When set, `path` is empty.
     pub subquery: Option<Box<Query>>,
@@ -443,11 +441,7 @@ impl Parser {
         if self.eat_tok(&Tok::LParen) {
             if !self.eat_tok(&Tok::RParen) {
                 loop {
-                    if matches!(self.peek(), Tok::Comma | Tok::RParen) {
-                        args.push(None);
-                    } else {
-                        args.push(Some(self.parse_expr()?));
-                    }
+                    args.push(self.parse_expr()?);
                     if self.eat_tok(&Tok::Comma) {
                         continue;
                     }
