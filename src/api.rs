@@ -4,7 +4,9 @@
 //! held in `Session` (Db + optional `ListForm`/`ItemForm`) instead of `Ent`.
 
 use crate::app::{jesc, num, parse_num};
+use crate::apply_config::{self, ApplyError, ApplyReport};
 use crate::core::{Db, DocumentObject, PostingRule, TabularRow, Value};
+use crate::designer::ConfigModel;
 use crate::forms::{ItemForm, ListForm};
 use crate::meta::demo::demo_configuration;
 use crate::meta::ObjectKind;
@@ -103,6 +105,54 @@ impl Session {
             kind: String::new(),
             title: String::new(),
             source_base: None,
+        }
+    }
+
+    /// Session for running the enterprise client with a designer
+    /// configuration: builds the database with
+    /// [`apply_config::enterprise_db`] and wraps it like [`Session::with_db`].
+    pub fn from_model(model: &ConfigModel) -> Result<Session, ApplyError> {
+        Ok(Session::with_db(apply_config::enterprise_db(model)?))
+    }
+
+    /// Apply a designer configuration to this session's database with
+    /// [`apply_config::apply_to_db`].
+    ///
+    /// The update is atomic: if the model is invalid or the migration would
+    /// lose data, the database (and the open forms) are left unchanged and the
+    /// error is returned.
+    ///
+    /// Posting rules are runtime wiring that a [`ConfigModel`] cannot describe
+    /// (it models catalogs and documents only), so they are set aside while the
+    /// migration runs and kept afterwards only when their document and
+    /// accumulation register still exist in the applied configuration. Without
+    /// this the migration's posting-rule data-loss guard would refuse every
+    /// apply on a session that has the default demo posting rule. On success
+    /// the open list/item forms are closed, because they may refer to objects
+    /// the update removed or changed.
+    pub fn apply_configuration(
+        &mut self,
+        model: &ConfigModel,
+    ) -> Result<ApplyReport, ApplyError> {
+        let posting_rules = std::mem::take(&mut self.db.posting_rules);
+        match apply_config::apply_to_db(model, &mut self.db) {
+            Ok(report) => {
+                self.db.posting_rules = posting_rules
+                    .into_iter()
+                    .filter(|rule| {
+                        matches!(self.db.config.object(&rule.document),
+                            Some(object) if object.kind == ObjectKind::Document)
+                            && matches!(self.db.config.object(&rule.register),
+                                Some(object) if object.kind == ObjectKind::AccumulationRegister)
+                    })
+                    .collect();
+                self.go_home();
+                Ok(report)
+            }
+            Err(err) => {
+                self.db.posting_rules = posting_rules;
+                Err(err)
+            }
         }
     }
 
@@ -991,6 +1041,139 @@ mod tests {
         let err = s.save_to(&target).unwrap_err();
         assert!(err.contains("no source infobase"), "{}", err);
         assert!(!target.exists());
+    }
+
+    // ---- applying a designer configuration --------------------------------
+
+    use crate::designer::{AttrDef, ObjectRef, TypeDef};
+
+    fn catalog_model() -> ConfigModel {
+        let mut model = ConfigModel::new("Тестовая", "Тестовая");
+        model.add_catalog("Товары", "Товары").unwrap();
+        model
+            .add_attribute(
+                &ObjectRef::catalog("Товары"),
+                AttrDef::new("Наименование", "Наименование", TypeDef::String),
+            )
+            .unwrap();
+        model
+    }
+
+    #[test]
+    fn from_model_creates_a_session_with_the_model_objects() {
+        let mut model = catalog_model();
+        model.add_document("Заказы", "Заказы").unwrap();
+        let mut s = Session::from_model(&model).unwrap();
+
+        assert!(s.db.config.object("Товары").is_some());
+        assert!(s.db.config.object("Заказы").is_some());
+        assert!(s.db.catalogs.contains_key("Товары"));
+        assert!(s.db.documents.contains_key("Заказы"));
+        assert!(s.db.catalog_items("Товары").is_empty());
+
+        let (ok, detail) = s.apply_op("enterprise.openSection", "", "Товары");
+        assert!(ok, "{}", detail);
+        assert_eq!(s.kind(), "catalogList");
+        assert_eq!(s.title(), "Товары");
+    }
+
+    #[test]
+    fn from_model_rejects_an_invalid_model() {
+        let mut model = ConfigModel::new("Тестовая", "Тестовая");
+        model.add_catalog("Дубль", "Дубль").unwrap();
+        model.add_document("Дубль", "Дубль").unwrap();
+
+        let err = match Session::from_model(&model) {
+            Ok(_) => panic!("invalid model was accepted"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, ApplyError::InvalidModel(_)), "{:?}", err);
+        assert!(err.to_string().contains("duplicate object name"));
+    }
+
+    #[test]
+    fn apply_configuration_adds_an_object_to_a_demo_session() {
+        let mut s = Session::new();
+        let mut model = ConfigModel::from_configuration(&s.db.config);
+        model.add_catalog("Валюты", "Валюты").unwrap();
+
+        let report = s.apply_configuration(&model).unwrap();
+        assert!(report
+            .migration
+            .added_objects
+            .contains(&"Валюты".to_string()));
+        assert!(s.db.config.object("Валюты").is_some());
+        assert!(s.db.catalogs.contains_key("Валюты"));
+
+        s.db.create_catalog_item("Валюты", "", "Доллар").unwrap();
+        assert_eq!(s.db.catalog_items("Валюты").len(), 1);
+    }
+
+    #[test]
+    fn apply_configuration_failure_leaves_the_session_unchanged() {
+        let mut s = Session::new();
+        s.apply_op("enterprise.openSection", "", "Заказы");
+        s.db.create_catalog_item("Номенклатура", "", "Товар").unwrap();
+        s.db.create_catalog_item("Номенклатура", "", "Ещё товар").unwrap();
+        let before_config = s.db.config.clone();
+        let before_items = s.db.catalog_items("Номенклатура").len();
+        let before_kind = s.kind().to_string();
+        let before_rows = s.list.as_ref().map(|l| l.rows.len());
+
+        // Removing a non-empty catalog must be refused by the migration.
+        let mut model = ConfigModel::from_configuration(&s.db.config);
+        model.remove_catalog("Номенклатура").unwrap();
+        let err = s.apply_configuration(&model).unwrap_err();
+        assert!(matches!(err, ApplyError::Migration(_)), "{:?}", err);
+
+        assert_eq!(s.db.config, before_config);
+        assert_eq!(s.db.catalog_items("Номенклатура").len(), before_items);
+        assert_eq!(s.kind(), before_kind);
+        assert_eq!(s.list.as_ref().map(|l| l.rows.len()), before_rows);
+        assert!(s.item.is_none());
+    }
+
+    #[test]
+    fn apply_configuration_is_idempotent() {
+        let mut s = Session::new();
+        let mut model = ConfigModel::from_configuration(&s.db.config);
+        model.add_catalog("Валюты", "Валюты").unwrap();
+
+        let first = s.apply_configuration(&model).unwrap();
+        assert!(!first.is_empty());
+        let second = s.apply_configuration(&model).unwrap();
+        assert!(second.is_empty(), "{:?}", second);
+        assert_eq!(s.db.catalogs.len(), model.catalogs.len());
+    }
+
+    #[test]
+    fn applied_configuration_database_saves_and_reloads() {
+        let Some(real) = real_base() else {
+            return;
+        };
+        let file = Cd1File::open(&real).unwrap();
+        let config = crate::meta::loader::load_configuration(&file).unwrap();
+        let model = ConfigModel::from_configuration(&config);
+        let mut s = Session::from_model(&model).unwrap();
+        let Some(catalog) = model.catalogs.first() else {
+            return;
+        };
+        s.db.create_catalog_item(&catalog.name, "", "Проверка")
+            .unwrap();
+
+        // `from_model` has no real base; attach the source so `save_to` can
+        // write a copy through the existing persistence writer.
+        s.source_base = Some(std::fs::canonicalize(&real).unwrap());
+        let dir = TempDir::new("apply-save");
+        let target = dir.0.join("applied.1CD");
+        s.save_to(&target).unwrap();
+
+        let reloaded = Session::open_base(&target).unwrap();
+        let item = reloaded
+            .db
+            .catalog_item(&catalog.name, "000000001")
+            .expect("saved catalog item is missing after reload");
+        assert_eq!(item.description, "Проверка");
     }
 
     #[test]
