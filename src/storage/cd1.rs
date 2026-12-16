@@ -828,6 +828,100 @@ impl Cd1Writer {
         row.bytes[start..end].copy_from_slice(&encoded);
         Ok(())
     }
+
+    /// Store `payload` in a blob-backed field (`NT`/`I`) of one row.
+    ///
+    /// The bytes are appended to the table's blob object as a fresh chain of
+    /// 256-byte chunks (`next:u32, size:i16, data[250]`) and the row's 8-byte
+    /// `(chunk offset, size)` reference is updated with [`Cd1Writer::set_row_value`].
+    /// The blob object is rewritten with [`Cd1Writer::write_object`], so new
+    /// pages are appended and the header/FAT is updated by the existing writer
+    /// machinery. The old blob chain is *not* reclaimed (the file only grows).
+    ///
+    /// The caller still has to persist the modified rows, usually with
+    /// [`Cd1Writer::write_table_rows`]. An empty payload stores the null
+    /// reference `(0, 0)`.
+    ///
+    /// Errors: the field must be `NT`/`I`, the table must have a blob object,
+    /// and that object must use FAT level 0 (the only layout `write_object`
+    /// supports).
+    pub fn rewrite_blob_field(
+        &mut self,
+        table: &Cd1Table,
+        row: &mut Cd1Row,
+        field_name: &str,
+        payload: &[u8],
+    ) -> Result<()> {
+        let field = table
+            .field(field_name)
+            .ok_or_else(|| Cd1Error::BadValue(format!("no field {}", field_name)))?;
+        if !matches!(field.ftype, FieldType::Number64 | FieldType::Integer64) {
+            return Err(Cd1Error::BadValue(format!(
+                "{}.{}: only NT/I blob fields can be rewritten, got {:?}",
+                table.name, field_name, field.ftype
+            )));
+        }
+        let text = field.ftype == FieldType::Number64;
+        if payload.is_empty() {
+            return self.set_row_value(
+                table,
+                row,
+                field_name,
+                &Cd1Value::Blob(Cd1BlobRef {
+                    chunk: 0,
+                    size: 0,
+                    text,
+                }),
+            );
+        }
+        if payload.len() > u32::MAX as usize {
+            return Err(Cd1Error::BadValue(format!(
+                "{}.{}: payload of {} bytes does not fit a blob reference",
+                table.name,
+                field_name,
+                payload.len()
+            )));
+        }
+        if table.blob_page == 0 {
+            return Err(Cd1Error::BadValue(format!(
+                "{}: table has no blob object to store {}",
+                table.name, field_name
+            )));
+        }
+        let mut obj = self.read_object(table.blob_page)?;
+        // Start a new chain on the next 256-byte chunk boundary so existing
+        // blobs stay byte-for-byte intact.
+        let start_chunk = obj.len().div_ceil(BLOB_CHUNK);
+        if start_chunk > u32::MAX as usize {
+            return Err(Cd1Error::BadValue("blob object is too large".into()));
+        }
+        obj.resize(start_chunk * BLOB_CHUNK, 0);
+        let parts: Vec<&[u8]> = payload.chunks(BLOB_CHUNK - 6).collect();
+        let start = obj.len();
+        obj.resize(start + parts.len() * BLOB_CHUNK, 0);
+        for (i, part) in parts.iter().enumerate() {
+            let base = start + i * BLOB_CHUNK;
+            let next = if i + 1 < parts.len() {
+                (start_chunk + i + 1) as u32
+            } else {
+                0
+            };
+            obj[base..base + 4].copy_from_slice(&next.to_le_bytes());
+            obj[base + 4..base + 6].copy_from_slice(&(part.len() as i16).to_le_bytes());
+            obj[base + 6..base + 6 + part.len()].copy_from_slice(part);
+        }
+        self.write_object(table.blob_page, &obj)?;
+        self.set_row_value(
+            table,
+            row,
+            field_name,
+            &Cd1Value::Blob(Cd1BlobRef {
+                chunk: start_chunk as u32,
+                size: payload.len() as u32,
+                text,
+            }),
+        )
+    }
 }
 
 /// Inverse of [`decode_field`]: produce exactly `field.data_length` bytes,
