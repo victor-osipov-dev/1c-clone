@@ -8,10 +8,12 @@
 //! [`model`] provides that editable model; [`project`] adds project lifecycle
 //! (open/save/revert, dirty tracking, recent projects).
 
+pub mod check;
 pub mod editor;
 pub mod model;
 pub mod project;
 
+pub use check::{check_model, check_model_to_string, has_errors, CheckIssue, CheckSeverity};
 pub use model::{
     AttrDef, CatalogDef, ConfigModel, DocumentDef, ModelError, ObjectRef, TabularDef, TypeDef,
 };
