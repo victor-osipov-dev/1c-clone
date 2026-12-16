@@ -1,0 +1,895 @@
+//! Visual skin for the 1C:Enterprise 8.3 Configurator ("designer") screen.
+//!
+//! Geometry, colours and icon placement are measured on the real Configurator
+//! captured in `rea-1c/evidence/vm_agent_a_cfg1.png` (1024x768, same shell
+//! metrics as `real_configurator.png` without its 8px native window border).
+//!
+//! Icons: instead of hand-drawn placeholders the real 1C artwork is used.
+//! - toolbar, panel buttons, tree expanders and tree icons are cropped
+//!   pixel-for-pixel from the real Configurator screenshot (they sit on the
+//!   exact cream/white 1C background, so they are stored opaque);
+//! - the application icon is the 16x16 entry of `configt.dll` RT_GROUP_ICON 101
+//!   extracted from the installed 1C 8.3.27.1508 (kept with its alpha).
+//! All sprites are packed into `assets/designer_icons.atlas` (raw RGBA, header
+//! "DSGN" + u16 width + u16 height + 4 pad bytes) and embedded with
+//! `include_bytes!`, because eframe is built without an image decoder crate.
+//! The atlas is uploaded once to egui as a single nearest-filtered texture.
+
+use crate::meta::ObjectKind;
+use eframe::egui;
+use std::sync::OnceLock;
+
+// ---- palette (sampled from vm_agent_a_cfg1.png) -----------------------------
+pub const CREAM: egui::Color32 = egui::Color32::from_rgb(0xF5, 0xF2, 0xDD);
+pub const CLIENT_FILL: egui::Color32 = egui::Color32::from_rgb(0xD7, 0xD3, 0xBD);
+pub const TITLE_FILL: egui::Color32 = egui::Color32::from_rgb(0xF3, 0xF3, 0xF3);
+pub const PANEL_HEADER: egui::Color32 = egui::Color32::from_rgb(0xCC, 0xCC, 0xCC);
+pub const OLIVE_BORDER: egui::Color32 = egui::Color32::from_rgb(0xB3, 0xAC, 0x86);
+pub const TREE_LINE: egui::Color32 = egui::Color32::from_rgb(0xBD, 0xB7, 0x9B);
+pub const TREE_TOP_HILITE: egui::Color32 = egui::Color32::from_rgb(0xFC, 0xFA, 0xEB);
+pub const SEP_DARK: egui::Color32 = egui::Color32::from_rgb(0xA0, 0xA0, 0xA0);
+pub const SEP_DARK2: egui::Color32 = egui::Color32::from_rgb(0x69, 0x69, 0x69);
+pub const TB_LINE: egui::Color32 = egui::Color32::from_rgb(0xD6, 0xD4, 0xC1);
+pub const SEL_BLUE: egui::Color32 = egui::Color32::from_rgb(0x53, 0x6A, 0xC2);
+pub const SEL_DOT: egui::Color32 = egui::Color32::from_rgb(0xAC, 0x95, 0x3D);
+pub const STATUS_BORDER: egui::Color32 = egui::Color32::from_rgb(0xDC, 0xD9, 0xC4);
+pub const PLACEHOLDER: egui::Color32 = egui::Color32::from_rgb(0xA7, 0xA7, 0xA7);
+pub const BROWN: egui::Color32 = egui::Color32::from_rgb(0x6E, 0x55, 0x0D);
+pub const BROWN_DARK: egui::Color32 = egui::Color32::from_rgb(0x66, 0x4C, 0x00);
+pub const GRIP: egui::Color32 = egui::Color32::from_rgb(0xB3, 0xAC, 0x86);
+
+// ---- layout (relative to the client origin x, y) ----------------------------
+/// Configurator title bar height.
+pub const TITLE_H: f32 = 23.0;
+/// Menu bar top / height.
+pub const MENU_Y: f32 = 23.0;
+pub const MENU_H: f32 = 22.0;
+/// Left tree panel width (x 0..250), then 4px splitter and 2px divider.
+pub const PANEL_W: f32 = 250.0;
+/// Panel header ("Конфигурация") top and height.
+pub const HEADER_Y: f32 = 99.0;
+pub const HEADER_H: f32 = 17.0;
+/// "Действия" band.
+pub const ACTIONS_Y: f32 = 116.0;
+pub const ACTIONS_H: f32 = 24.0;
+/// Search field.
+pub const SEARCH_Y: f32 = 140.0;
+pub const SEARCH_H: f32 = 20.0;
+/// Tree frame top (1px highlight row + 1px border row, rows start below).
+pub const TREE_FRAME_Y: f32 = 160.0;
+pub const TREE_ROWS_Y: f32 = 162.0;
+pub const TREE_ROW_H: f32 = 19.0;
+/// Workspace divider lines (x 254, 255) and beige start (x 256).
+pub const WORK_X: f32 = 254.0;
+/// Status bar height.
+pub const STATUS_H: f32 = 17.0;
+
+/// Menu items with measured x offsets (real Configurator, 12px Arial).
+pub const MENU_ITEMS: [(&str, f32); 8] = [
+    ("Файл", 16.0),
+    ("Правка", 60.0),
+    ("Конфигурация", 111.0),
+    ("Отладка", 192.0),
+    ("Администрирование", 245.0),
+    ("Сервис", 360.0),
+    ("Окна", 412.0),
+    ("Справка", 453.0),
+];
+
+// ---- icons ------------------------------------------------------------------
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Spr {
+    TbNew,
+    TbOpen,
+    TbSave,
+    TbCut,
+    TbCopy,
+    TbPaste,
+    TbPrint,
+    TbPrintPreview,
+    TbUndo,
+    TbRedo,
+    TbFind,
+    TbFindNext,
+    TbFindPrev,
+    TbFindNext2,
+    TbWindows,
+    TbPerson,
+    TbQuestion,
+    TbDocList,
+    TbInfo,
+    Tb2Diagram,
+    Tb2DocX,
+    Tb2Db,
+    Tb2Table,
+    Tb2Run,
+    PanelClose,
+    ActDropdown,
+    ActPlus,
+    ActPencil,
+    ActCopy,
+    ActDelete,
+    ActUp,
+    ActDown,
+    ActList,
+    SearchClear,
+    ExpPlus,
+    ExpMinus,
+    IcRoot,
+    IcCommon,
+    IcConstants,
+    IcCatalog,
+    IcObjCatalog,
+    IcAttr,
+    IcTabs,
+    IcForms,
+    IcCommands,
+    IcTemplates,
+    IcDocuments,
+    IcNumerators,
+    IcSequences,
+    IcObjDocument,
+    IcJournals,
+    IcEnums,
+    IcReports,
+    IcDataProcs,
+    IcChartsChar,
+    IcAccounts,
+    IcCalcTypes,
+    IcInfoRegs,
+    IcAccumRegs,
+    AppIcon,
+    PanelPin,
+    PxWhite,
+}
+
+/// `(src_x, src_y, w, h, atlas_x, atlas_y)` for every sprite. `src` is the ink
+/// rectangle in the real 1024x768 Configurator capture (content coordinates).
+const SPRITES: [(f32, f32, f32, f32, f32, f32); 62] = [
+    (14.0, 52.0, 12.0, 14.0, 0.0, 0.0),     // TbNew
+    (36.0, 51.0, 14.0, 15.0, 13.0, 0.0),    // TbOpen
+    (58.0, 51.0, 15.0, 15.0, 28.0, 0.0),    // TbSave
+    (88.0, 51.0, 11.0, 15.0, 44.0, 0.0),    // TbCut
+    (109.0, 51.0, 15.0, 15.0, 56.0, 0.0),   // TbCopy
+    (132.0, 51.0, 15.0, 15.0, 72.0, 0.0),   // TbPaste
+    (161.0, 52.0, 15.0, 14.0, 88.0, 0.0),   // TbPrint
+    (183.0, 51.0, 15.0, 15.0, 104.0, 0.0),  // TbPrintPreview
+    (215.0, 54.0, 10.0, 10.0, 120.0, 0.0),  // TbUndo
+    (236.0, 54.0, 10.0, 10.0, 131.0, 0.0),  // TbRedo
+    (262.0, 51.0, 15.0, 15.0, 142.0, 0.0),  // TbFind
+    (286.0, 53.0, 15.0, 14.0, 158.0, 0.0),  // TbFindNext
+    (459.0, 52.0, 15.0, 13.0, 174.0, 0.0),  // TbFindPrev
+    (482.0, 52.0, 15.0, 13.0, 190.0, 0.0),  // TbFindNext2
+    (511.0, 52.0, 14.0, 14.0, 206.0, 0.0),  // TbWindows
+    (538.0, 51.0, 16.0, 16.0, 221.0, 0.0),  // TbPerson
+    (561.0, 51.0, 16.0, 16.0, 238.0, 0.0),  // TbQuestion
+    (584.0, 52.0, 13.0, 14.0, 0.0, 17.0),   // TbDocList
+    (607.0, 51.0, 16.0, 16.0, 14.0, 17.0),  // TbInfo
+    (14.0, 78.0, 12.0, 15.0, 31.0, 17.0),   // Tb2Diagram
+    (37.0, 77.0, 14.0, 16.0, 44.0, 17.0),   // Tb2DocX
+    (63.0, 77.0, 16.0, 15.0, 59.0, 17.0),   // Tb2Db
+    (87.0, 79.0, 14.0, 13.0, 76.0, 17.0),   // Tb2Table
+    (114.0, 77.0, 16.0, 16.0, 91.0, 17.0),  // Tb2Run
+    (235.0, 101.0, 11.0, 11.0, 108.0, 17.0), // PanelClose
+    (57.0, 126.0, 6.0, 3.0, 120.0, 17.0),   // ActDropdown
+    (70.0, 120.0, 16.0, 16.0, 127.0, 17.0), // ActPlus
+    (95.0, 122.0, 12.0, 12.0, 144.0, 17.0), // ActPencil
+    (117.0, 121.0, 15.0, 15.0, 157.0, 17.0), // ActCopy
+    (141.0, 123.0, 11.0, 11.0, 173.0, 17.0), // ActDelete
+    (163.0, 122.0, 13.0, 12.0, 185.0, 17.0), // ActUp
+    (186.0, 122.0, 13.0, 12.0, 199.0, 17.0), // ActDown
+    (209.0, 121.0, 14.0, 15.0, 213.0, 17.0), // ActList
+    (234.0, 144.0, 13.0, 12.0, 228.0, 17.0), // SearchClear
+    (8.0, 186.0, 9.0, 9.0, 242.0, 17.0),    // ExpPlus
+    (8.0, 224.0, 9.0, 9.0, 0.0, 34.0),      // ExpMinus
+    (6.0, 164.0, 14.0, 14.0, 10.0, 34.0),   // IcRoot
+    (25.0, 184.0, 13.0, 13.0, 25.0, 34.0),  // IcCommon
+    (25.0, 203.0, 13.0, 13.0, 39.0, 34.0),  // IcConstants
+    (25.0, 222.0, 13.0, 12.0, 53.0, 34.0),  // IcCatalog
+    (44.0, 241.0, 13.0, 12.0, 67.0, 34.0),  // IcObjCatalog
+    (65.0, 264.0, 10.0, 4.0, 81.0, 34.0),   // IcAttr
+    (64.0, 280.0, 12.0, 11.0, 92.0, 34.0),  // IcTabs
+    (63.0, 298.0, 14.0, 13.0, 105.0, 34.0), // IcForms
+    (62.0, 315.0, 16.0, 16.0, 120.0, 34.0), // IcCommands
+    (63.0, 336.0, 14.0, 13.0, 137.0, 34.0), // IcTemplates
+    (25.0, 354.0, 13.0, 14.0, 152.0, 34.0), // IcDocuments
+    (43.0, 372.0, 15.0, 15.0, 166.0, 34.0), // IcNumerators
+    (43.0, 391.0, 16.0, 15.0, 182.0, 34.0), // IcSequences
+    (44.0, 411.0, 13.0, 14.0, 199.0, 34.0), // IcObjDocument
+    (25.0, 524.0, 14.0, 16.0, 213.0, 34.0), // IcJournals
+    (25.0, 543.0, 14.0, 15.0, 228.0, 34.0), // IcEnums
+    (26.0, 563.0, 12.0, 14.0, 243.0, 34.0), // IcReports
+    (24.0, 581.0, 16.0, 15.0, 0.0, 51.0),   // IcDataProcs
+    (25.0, 603.0, 13.0, 12.0, 17.0, 51.0),  // IcChartsChar
+    (26.0, 621.0, 12.0, 13.0, 31.0, 51.0),  // IcAccounts
+    (24.0, 641.0, 15.0, 11.0, 44.0, 51.0),  // IcCalcTypes
+    (25.0, 658.0, 13.0, 14.0, 60.0, 51.0),  // IcInfoRegs
+    (25.0, 677.0, 13.0, 14.0, 74.0, 51.0),  // IcAccumRegs
+    (0.0, 0.0, 16.0, 16.0, 88.0, 51.0),     // AppIcon
+    (221.0, 100.0, 13.0, 14.0, 105.0, 51.0), // PanelPin
+    (0.0, 0.0, 8.0, 8.0, 119.0, 51.0),      // PxWhite (flat-fill texel block)
+];
+
+impl Spr {
+    fn rect(self) -> [f32; 6] {
+        let s = SPRITES[self as usize];
+        [s.0, s.1, s.2, s.3, s.4, s.5]
+    }
+    /// Ink x/y in real-capture coordinates.
+    fn src_xy(self) -> (f32, f32) {
+        let s = SPRITES[self as usize];
+        (s.0, s.1)
+    }
+}
+
+static ATLAS_BYTES: &[u8] = include_bytes!("../../assets/designer_icons.atlas");
+
+struct Atlas {
+    tex: egui::TextureHandle,
+    w: f32,
+    h: f32,
+}
+
+static ATLAS: OnceLock<Atlas> = OnceLock::new();
+static WHITE_FILL: OnceLock<(egui::TextureId, egui::Rect)> = OnceLock::new();
+
+fn atlas(ctx: &egui::Context) -> &'static Atlas {
+    ATLAS.get_or_init(|| {
+        let w = u16::from_le_bytes([ATLAS_BYTES[4], ATLAS_BYTES[5]]) as usize;
+        let h = u16::from_le_bytes([ATLAS_BYTES[6], ATLAS_BYTES[7]]) as usize;
+        let px = &ATLAS_BYTES[12..];
+        debug_assert_eq!(px.len(), w * h * 4);
+        let img = egui::ColorImage::from_rgba_unmultiplied([w, h], px);
+        let tex = ctx.load_texture("designer_icons", img, egui::TextureOptions::NEAREST);
+        let (ax, ay, aw, ah) = (119.0_f32, 51.0_f32, 8.0_f32, 8.0_f32);
+        let uv = egui::Rect::from_min_max(
+            egui::pos2(ax / w as f32, ay / h as f32),
+            egui::pos2((ax + aw) / w as f32, (ay + ah) / h as f32),
+        );
+        let _ = WHITE_FILL.set((tex.id(), uv));
+        Atlas {
+            tex,
+            w: w as f32,
+            h: h as f32,
+        }
+    })
+}
+
+/// Draw sprite `s` with its top-left corner at absolute `(dx, dy)`.
+pub fn sprite(ctx: &egui::Context, p: &egui::Painter, s: Spr, dx: f32, dy: f32) {
+    let a = atlas(ctx);
+    let r = s.rect();
+    let (w, h, ax, ay) = (r[2], r[3], r[4], r[5]);
+    let uv = egui::Rect::from_min_max(
+        egui::pos2(ax / a.w, ay / a.h),
+        egui::pos2((ax + w) / a.w, (ay + h) / a.h),
+    );
+    let dst = egui::Rect::from_min_size(egui::pos2(dx.round(), dy.round()), egui::vec2(w, h));
+    p.image(a.tex.id(), dst, uv, egui::Color32::WHITE);
+}
+
+/// Draw sprite `s` at its measured capture position relative to `(x, y)`.
+fn sprite_src(ctx: &egui::Context, p: &egui::Painter, s: Spr, x: f32, y: f32) {
+    let (sx, sy) = s.src_xy();
+    sprite(ctx, p, s, x + sx, y + sy);
+}
+
+// ---- small pixel helpers -----------------------------------------------------
+/// Flat fill with hard pixel edges. egui's own rect tessellation feathers
+/// 1px edges across two pixels at 0.5px, which would blur 1C's crisp 1px
+/// lines and dotted focus frames; stretching the white atlas texel block with
+/// NEAREST filtering and a tint gives exact, unblurred 1C pixels.
+fn fill(p: &egui::Painter, x: f32, y: f32, w: f32, h: f32, c: egui::Color32) {
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    if let Some(&(id, uv)) = WHITE_FILL.get() {
+        p.image(
+            id,
+            egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h)),
+            uv,
+            c,
+        );
+    } else {
+        p.rect_filled(
+            egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h)),
+            0.0,
+            c,
+        );
+    }
+}
+
+/// 1px-high horizontal run.
+fn hpx(p: &egui::Painter, x: f32, y: f32, w: f32, c: egui::Color32) {
+    fill(p, x, y, w, 1.0, c);
+}
+
+/// 1px-wide vertical run.
+fn vpx(p: &egui::Painter, x: f32, y: f32, h: f32, c: egui::Color32) {
+    fill(p, x, y, 1.0, h, c);
+}
+
+fn mix(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> egui::Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let c = |u: u8, v: u8| (u as f32 + (v as f32 - u as f32) * t).round() as u8;
+    egui::Color32::from_rgb(c(a.0, b.0), c(a.1, b.1), c(a.2, b.2))
+}
+
+fn ui_family() -> egui::FontFamily {
+    egui::FontFamily::Name("ui".into())
+}
+
+fn bold_family() -> egui::FontFamily {
+    egui::FontFamily::Name("bold".into())
+}
+
+/// Tahoma 11px (8pt) text, the real Configurator UI font.
+fn text(p: &egui::Painter, x: f32, y: f32, s: &str, size: f32, color: egui::Color32) {
+    p.text(
+        egui::pos2(x, y),
+        egui::Align2::LEFT_TOP,
+        s,
+        egui::FontId::new(size, ui_family()),
+        color,
+    );
+}
+
+fn text_bold(p: &egui::Painter, x: f32, y: f32, s: &str, size: f32, color: egui::Color32) {
+    p.text(
+        egui::pos2(x, y),
+        egui::Align2::LEFT_TOP,
+        s,
+        egui::FontId::new(size, bold_family()),
+        color,
+    );
+}
+
+// ---- shell drawing ------------------------------------------------------------
+/// Title bar: `#F3F3F3`, 16x16 real Configurator icon, caption and the
+/// Windows-10 style minimise / maximise / close glyphs.
+pub fn draw_title(ctx: &egui::Context, p: &egui::Painter, x: f32, y: f32, w: f32, caption: &str) {
+    fill(p, x, y, w, TITLE_H, TITLE_FILL);
+    sprite(ctx, p, Spr::AppIcon, x + 8.0, y + 3.0);
+    text(p, x + 26.0, y + 3.5, caption, 12.0, egui::Color32::BLACK);
+    let ink = egui::Color32::from_rgb(0x1F, 0x1F, 0x1F);
+    let st = egui::Stroke::new(1.0, ink);
+    // minimise
+    let cx = x + w - 84.0 + 14.0;
+    let cy = y + 11.5;
+    p.line_segment([egui::pos2(cx - 5.0, cy), egui::pos2(cx + 5.0, cy)], st);
+    // maximise (outline square)
+    let cx = x + w - 56.0 + 14.0;
+    p.rect_stroke(
+        egui::Rect::from_min_size(egui::pos2(cx - 4.5, y + 6.5), egui::vec2(9.0, 9.0)),
+        0.0,
+        st,
+        egui::StrokeKind::Middle,
+    );
+    // close (X)
+    let cx = x + w - 28.0 + 14.0;
+    let cy = y + 11.0;
+    p.line_segment([egui::pos2(cx - 5.0, cy - 5.0), egui::pos2(cx + 5.0, cy + 5.0)], st);
+    p.line_segment([egui::pos2(cx + 5.0, cy - 5.0), egui::pos2(cx - 5.0, cy + 5.0)], st);
+}
+
+/// Menu bar; returns the clickable rect of the "Файл" item.
+pub fn draw_menu(p: &egui::Painter, x: f32, y: f32, w: f32, file_open: bool) -> egui::Rect {
+    fill(p, x, y + MENU_Y, w, MENU_H, CREAM);
+    let file_btn = egui::Rect::from_min_size(egui::pos2(x + 10.0, y + MENU_Y), egui::vec2(46.0, 22.0));
+    if file_open {
+        p.rect_filled(file_btn, 0.0, crate::ui::skin::SEL_FILL);
+    }
+    for (label, mx) in MENU_ITEMS {
+        text(p, x + mx, y + 26.5, label, 11.0, egui::Color32::BLACK);
+    }
+    file_btn
+}
+
+/// Both toolbar rows (cream, y 45..98 in capture coordinates).
+pub fn draw_toolbar(ctx: &egui::Context, p: &egui::Painter, x: f32, y: f32) {
+    // dotted drag grips (3x1 dots, 2px pitch, 7 dots)
+    for gy in [52.0_f32, 78.0_f32] {
+        for k in 0..7 {
+            fill(p, x + 3.0, y + gy + k as f32 * 2.0, 3.0, 1.0, GRIP);
+        }
+    }
+    // icon-style separators (2px gradient) in row 1
+    for sx in [79.0_f32, 153.0_f32, 204.0_f32, 255.0_f32, 503.0_f32, 531.0_f32] {
+        for i in 0..20 {
+            let t = 1.0 - ((i as f32 - 10.0).abs() / 10.0);
+            let l = mix((0xF5, 0xF2, 0xDD), (0xD1, 0xCD, 0xAE), t * 0.95);
+            let r = mix((0xF5, 0xF2, 0xDD), (0xFF, 0xFF, 0xFF), t);
+            fill(p, x + sx, y + 49.0 + i as f32, 1.0, 1.0, l);
+            fill(p, x + sx + 1.0, y + 49.0 + i as f32, 1.0, 1.0, r);
+        }
+    }
+    // end-cap dots of toolbar group separators
+    for (dx, dy) in [(640.0, 48.0), (640.0, 69.0), (147.0, 74.0), (147.0, 95.0)] {
+        fill(p, x + dx, y + dy, 1.0, 1.0, TB_LINE);
+    }
+    // real toolbar icons at their measured positions
+    for s in [
+        Spr::TbNew,
+        Spr::TbOpen,
+        Spr::TbSave,
+        Spr::TbCut,
+        Spr::TbCopy,
+        Spr::TbPaste,
+        Spr::TbPrint,
+        Spr::TbPrintPreview,
+        Spr::TbUndo,
+        Spr::TbRedo,
+        Spr::TbFind,
+        Spr::TbFindNext,
+        Spr::TbFindPrev,
+        Spr::TbFindNext2,
+        Spr::TbWindows,
+        Spr::TbPerson,
+        Spr::TbQuestion,
+        Spr::TbDocList,
+        Spr::TbInfo,
+        Spr::Tb2Diagram,
+        Spr::Tb2DocX,
+        Spr::Tb2Db,
+        Spr::Tb2Table,
+        Spr::Tb2Run,
+    ] {
+        sprite_src(ctx, p, s, x, y);
+    }
+    // search combo box x305..455, y49..68
+    draw_search_combo(ctx, p, x + 305.0, y + 49.0);
+    // toolbar "more" dropdown arrows
+    draw_down_triangle(p, x + 629.0, y + 64.0, 6.0);
+    draw_down_triangle(p, x + 136.0, y + 90.0, 6.0);
+}
+
+fn draw_down_triangle(p: &egui::Painter, x: f32, y: f32, w: f32) {
+    // 3 rows: w, w-2, w-4 pixels, brown core with lighter edges
+    let rows = [(0.0, w, (0x9B, 0x88, 0x54), (0x66, 0x4C, 0x00)),
+                (1.0, w - 2.0, (0x9A, 0x88, 0x53), (0x66, 0x4C, 0x00)),
+                (2.0, w - 4.0, (0x9A, 0x88, 0x52), (0x66, 0x4C, 0x00))];
+    for (dy, rw, edge, core) in rows {
+        let left = x + (w - rw) / 2.0;
+        fill(p, left, y + dy, 1.0, 1.0, egui::Color32::from_rgb(edge.0, edge.1, edge.2));
+        fill(p, left + 1.0, y + dy, rw - 2.0, 1.0, egui::Color32::from_rgb(core.0, core.1, core.2));
+        fill(p, left + rw - 1.0, y + dy, 1.0, 1.0, egui::Color32::from_rgb(edge.0, edge.1, edge.2));
+    }
+}
+
+fn draw_search_combo(ctx: &egui::Context, p: &egui::Painter, x: f32, y: f32) {
+    // white field with 2px rounded olive border (150x19)
+    let r = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(150.0, 19.0));
+    p.rect_filled(r, egui::CornerRadius::same(2), egui::Color32::WHITE);
+    p.rect_stroke(
+        r,
+        egui::CornerRadius::same(2),
+        egui::Stroke::new(1.0, OLIVE_BORDER),
+        egui::StrokeKind::Inside,
+    );
+    // two beige gradient buttons on the right (16px + 15px incl. divider)
+    for i in 0..17 {
+        let c = mix((0xF9, 0xF8, 0xF2), (0xEA, 0xE6, 0xCD), i as f32 / 16.0);
+        fill(p, x + 120.0, y + 1.0 + i as f32, 14.0, 1.0, c);
+        fill(p, x + 135.0, y + 1.0 + i as f32, 14.0, 1.0, c);
+    }
+    // thin divider between the drop-down button and the clear button
+    for i in 0..17 {
+        let t = i as f32 / 16.0;
+        let c = mix((0xE8, 0xE4, 0xD3), (0xDE, 0xD8, 0xBE), t);
+        fill(p, x + 134.0, y + 1.0 + i as f32, 1.0, 1.0, c);
+    }
+    // brown drop-down triangle (rows y+8..y+10)
+    draw_down_triangle(p, x + 122.0, y + 8.0, 8.0);
+    // brown X glyph at x+138..146, y+6..12
+    let bx = x + 138.0;
+    let by = y + 6.0;
+    let bc = BROWN;
+    // 7x7 brown X: (row, x offset, width) horizontal runs
+    let runs: [(f32, f32, f32); 11] = [
+        (0.0, 0.0, 2.0), (0.0, 6.0, 2.0),
+        (1.0, 1.0, 2.0), (1.0, 5.0, 2.0),
+        (2.0, 2.0, 4.0),
+        (3.0, 3.0, 2.0),
+        (4.0, 2.0, 4.0),
+        (5.0, 1.0, 2.0), (5.0, 5.0, 2.0),
+        (6.0, 0.0, 2.0), (6.0, 6.0, 2.0),
+    ];
+    for (dy, dx, w) in runs {
+        fill(p, bx + dx, by + dy, w, 1.0, bc);
+    }
+    let _ = ctx;
+}
+
+/// Beige client background, divider lines, and the workspace frame.
+pub fn draw_client(p: &egui::Painter, x: f32, y: f32, w: f32, client_bottom: f32) {
+    let client_h = (client_bottom - (y + 98.0)).max(0.0);
+    fill(p, x, y + 98.0, w, client_h, CLIENT_FILL);
+    // horizontal divider under the toolbar: only right of the tree panel
+    hpx(p, x + PANEL_W, y + 98.0, w - PANEL_W, SEP_DARK);
+    hpx(p, x + PANEL_W, y + 99.0, w - PANEL_W, SEP_DARK2);
+    // vertical divider between panel splitter and workspace
+    vpx(p, x + WORK_X, y + 98.0, client_h, SEP_DARK);
+    vpx(p, x + WORK_X + 1.0, y + 98.0, client_h, SEP_DARK2);
+    // cream splitter strip between panel and workspace (x 250..253)
+    fill(p, x + PANEL_W, y + 98.0, 4.0, client_h, CREAM);
+}
+
+/// Left tree panel chrome: header, "Действия" toolbar, search field and frame.
+pub fn draw_panel_chrome(ctx: &egui::Context, p: &egui::Painter, x: f32, y: f32, client_bottom: f32) {
+    // 1px white line above the header, then the header bar
+    hpx(p, x, y + 98.0, PANEL_W, egui::Color32::WHITE);
+    fill(p, x, y + HEADER_Y, PANEL_W, HEADER_H, PANEL_HEADER);
+    text_bold(p, x + 4.5, y + HEADER_Y - 0.5, "Конфигурация", 11.0, egui::Color32::BLACK);
+    sprite_src(ctx, p, Spr::PanelPin, x, y);
+    sprite_src(ctx, p, Spr::PanelClose, x, y);
+    // actions band (cream) with "Действия" + real small buttons
+    fill(p, x, y + ACTIONS_Y, PANEL_W, ACTIONS_H, CREAM);
+    text(p, x + 4.5, y + ACTIONS_Y + 5.0, "Действия", 11.0, egui::Color32::BLACK);
+    for s in [
+        Spr::ActDropdown,
+        Spr::ActPlus,
+        Spr::ActPencil,
+        Spr::ActCopy,
+        Spr::ActDelete,
+        Spr::ActUp,
+        Spr::ActDown,
+        Spr::ActList,
+    ] {
+        sprite_src(ctx, p, s, x, y);
+    }
+    // search field (white, 2px rounded olive border)
+    let sr = egui::Rect::from_min_size(egui::pos2(x + 1.0, y + SEARCH_Y), egui::vec2(248.0, SEARCH_H));
+    p.rect_filled(sr, egui::CornerRadius::same(2), egui::Color32::WHITE);
+    // beige gradient behind the clear (X) button, x 234..247, y 141..158
+    for j in 0..17 {
+        let t = j as f32 / 16.0;
+        fill(
+            p,
+            x + 234.0,
+            y + 141.0 + j as f32,
+            14.0,
+            1.0,
+            mix((0xFA, 0xF8, 0xF2), (0xE9, 0xE6, 0xCD), t),
+        );
+    }
+    p.rect_stroke(
+        sr,
+        egui::CornerRadius::same(2),
+        egui::Stroke::new(1.0, OLIVE_BORDER),
+        egui::StrokeKind::Inside,
+    );
+    text(p, x + 3.0, y + SEARCH_Y + 3.0, "Поиск (Ctrl+Alt+M)", 10.4, PLACEHOLDER);
+    sprite_src(ctx, p, Spr::SearchClear, x, y);
+    // tree frame
+    let frame_top = y + TREE_FRAME_Y;
+    let frame_bottom = client_bottom - 1.0;
+    hpx(p, x, frame_top, PANEL_W, TREE_TOP_HILITE);
+    let body = egui::Rect::from_min_size(
+        egui::pos2(x, y + TREE_FRAME_Y + 1.0),
+        egui::vec2(PANEL_W, (frame_bottom - (y + TREE_FRAME_Y + 1.0)).max(0.0)),
+    );
+    p.rect_filled(body, 0.0, egui::Color32::WHITE);
+    p.rect_stroke(
+        body,
+        0.0,
+        egui::Stroke::new(1.0, OLIVE_BORDER),
+        egui::StrokeKind::Inside,
+    );
+}
+
+/// Tree body rect (white/list area incl. scrollbar) and scrollbar drawing.
+pub fn draw_tree_scrollbar(
+    p: &egui::Painter,
+    x: f32,
+    y: f32,
+    client_bottom: f32,
+    scroll: f32,
+    max_scroll: f32,
+    content_h: f32,
+    tree_h: f32,
+) {
+    let x0 = x + 233.0; // left border of the scrollbar
+    let top = y + TREE_ROWS_Y; // y 162
+    let bottom = client_bottom - 2.0; // inside bottom border (y 697)
+    let h = (bottom - top).max(0.0);
+    if h <= 0.0 {
+        return;
+    }
+    // vertical left border of scrollbar
+    vpx(p, x0, top, h, TREE_LINE);
+    let bx0 = x0 + 1.0; // 234
+    let bw = 15.0; // 234..248
+    // top/bottom arrow buttons (20px high)
+    let btn_h = 20.0;
+    let draw_btn = |ty: f32, up: bool| {
+        for j in 0..btn_h as i32 {
+            for i in 0..bw as i32 {
+                let u = i as f32 / (bw - 1.0);
+                let v = j as f32 / (btn_h - 1.0);
+                let t = ((u + v) * 0.5).clamp(0.0, 1.0);
+                let c = mix((0xFA, 0xF9, 0xF3), (0xE9, 0xE4, 0xCB), t);
+                fill(p, bx0 + i as f32, ty + j as f32, 1.0, 1.0, c);
+            }
+        }
+        // gray triangle, 9px wide base, 6px tall
+        for k in 0..6 {
+            let half = if up { k } else { 5 - k };
+            let wdt = (half * 2 + 1) as f32;
+            let cx = bx0 + 7.0; // center x -> 241
+            let c = mix((0xBC, 0xB9, 0xAC), (0xD3, 0xD1, 0xC3), k as f32 / 5.0);
+            let y0 = if up { ty + 6.0 + k as f32 } else { ty + 13.0 - k as f32 };
+            fill(p, cx - half as f32, y0, wdt, 1.0, c);
+        }
+    };
+    draw_btn(top, true);
+    hpx(p, x0, top + btn_h, 16.0, TREE_LINE);
+    let bottom_btn_top = bottom - btn_h;
+    hpx(p, x0, bottom_btn_top - 1.0, 16.0, TREE_LINE);
+    draw_btn(bottom_btn_top, false);
+    // track between the buttons: 15 columns horizontal gradient
+    let track_top = top + btn_h + 1.0;
+    let track_bot = bottom_btn_top - 1.0;
+    if track_bot > track_top {
+        let col_colors: [(u8, u8, u8); 15] = [
+            (0xF8, 0xF7, 0xEE), (0xF7, 0xF5, 0xE8), (0xF5, 0xF2, 0xE3), (0xF4, 0xF1, 0xDD),
+            (0xF4, 0xF0, 0xD9), (0xF2, 0xEE, 0xD5), (0xF2, 0xEE, 0xD2), (0xF1, 0xED, 0xD1),
+            (0xF1, 0xED, 0xCF), (0xF0, 0xEB, 0xCD), (0xED, 0xE8, 0xCA), (0xEA, 0xE6, 0xC6),
+            (0xE7, 0xE2, 0xC2), (0xE4, 0xDD, 0xBC), (0xE0, 0xD9, 0xB7),
+        ];
+        for (i, (r, g, b)) in col_colors.iter().enumerate() {
+            vpx(p, bx0 + i as f32, track_top, track_bot - track_top, egui::Color32::from_rgb(*r, *g, *b));
+        }
+        if max_scroll > 0.0 && content_h > 0.0 {
+            let full = track_bot - track_top;
+            let th = (tree_h * tree_h / content_h).clamp(24.0, full);
+            let ty = track_top + (scroll / max_scroll) * (full - th);
+            // thumb: slightly darker beige gradient with 3px bevel borders
+            for i in 0..15 {
+                let t = i as f32 / 14.0;
+                let c = mix((0xF4, 0xF0, 0xD9), (0xDF, 0xD8, 0xB5), t);
+                vpx(p, bx0 + i as f32, ty, th, c);
+            }
+            hpx(p, bx0, ty, bw, TREE_LINE);
+            hpx(p, bx0, ty + th - 1.0, bw, TREE_LINE);
+            // grip lines in the thumb center
+            let gcx = ty + th / 2.0;
+            for k in 0..3 {
+                let gy = (gcx - 3.0 + k as f32 * 2.0).round();
+                hpx(p, bx0 + 3.0, gy, bw - 6.0, egui::Color32::from_rgb(0xC5, 0xC1, 0xA6));
+            }
+            // keep the bottom arrow button above the thumb border
+        }
+    }
+}
+
+// ---- tree rows ------------------------------------------------------------------
+/// Which real 1C tree icon a row uses.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TreeIcon {
+    Root,
+    Common,
+    Constants,
+    Catalog,
+    ObjCatalog,
+    Attr,
+    Tabs,
+    Forms,
+    Commands,
+    Templates,
+    Documents,
+    Numerators,
+    Sequences,
+    ObjDocument,
+    Journals,
+    Enums,
+    Reports,
+    DataProcs,
+    ChartsChar,
+    Accounts,
+    CalcTypes,
+    InfoRegs,
+    AccumRegs,
+}
+
+impl TreeIcon {
+    pub fn for_branch(k: &ObjectKind) -> TreeIcon {
+        match k {
+            ObjectKind::Catalog => TreeIcon::Catalog,
+            ObjectKind::Document => TreeIcon::Documents,
+            ObjectKind::Enumeration => TreeIcon::Enums,
+            ObjectKind::AccumulationRegister => TreeIcon::AccumRegs,
+            ObjectKind::InformationRegister => TreeIcon::InfoRegs,
+            ObjectKind::Report => TreeIcon::Reports,
+            ObjectKind::DataProcessor => TreeIcon::DataProcs,
+            ObjectKind::Constant => TreeIcon::Constants,
+        }
+    }
+    pub fn for_object(k: &ObjectKind) -> TreeIcon {
+        match k {
+            ObjectKind::Catalog => TreeIcon::ObjCatalog,
+            ObjectKind::Document => TreeIcon::ObjDocument,
+            _ => TreeIcon::for_branch(k),
+        }
+    }
+}
+
+/// `(sprite, base_x, base_dy, base_level)` measured on the real tree:
+/// `base_x` is the ink x relative to the panel left at `base_level`,
+/// `base_dy` is the ink y relative to the row top. Every level below the root
+/// indents by exactly 19px (one row of the same pitch).
+fn tree_icon_layout(icon: TreeIcon) -> (Spr, f32, f32, u8) {
+    match icon {
+        TreeIcon::Root => (Spr::IcRoot, 6.0, 2.0, 0),
+        TreeIcon::Common => (Spr::IcCommon, 25.0, 3.0, 1),
+        TreeIcon::Constants => (Spr::IcConstants, 25.0, 3.0, 1),
+        TreeIcon::Catalog => (Spr::IcCatalog, 25.0, 3.0, 1),
+        TreeIcon::ObjCatalog => (Spr::IcObjCatalog, 25.0, 3.0, 2),
+        TreeIcon::Attr => (Spr::IcAttr, 27.0, 7.0, 3),
+        TreeIcon::Tabs => (Spr::IcTabs, 26.0, 4.0, 3),
+        TreeIcon::Forms => (Spr::IcForms, 25.0, 3.0, 3),
+        TreeIcon::Commands => (Spr::IcCommands, 24.0, 1.0, 3),
+        TreeIcon::Templates => (Spr::IcTemplates, 25.0, 3.0, 3),
+        TreeIcon::Documents => (Spr::IcDocuments, 25.0, 2.0, 1),
+        TreeIcon::Numerators => (Spr::IcNumerators, 24.0, 1.0, 2),
+        TreeIcon::Sequences => (Spr::IcSequences, 24.0, 1.0, 2),
+        TreeIcon::ObjDocument => (Spr::IcObjDocument, 25.0, 2.0, 2),
+        TreeIcon::Journals => (Spr::IcJournals, 25.0, 1.0, 1),
+        TreeIcon::Enums => (Spr::IcEnums, 25.0, 1.0, 1),
+        TreeIcon::Reports => (Spr::IcReports, 26.0, 2.0, 1),
+        TreeIcon::DataProcs => (Spr::IcDataProcs, 24.0, 1.0, 1),
+        TreeIcon::ChartsChar => (Spr::IcChartsChar, 25.0, 4.0, 1),
+        TreeIcon::Accounts => (Spr::IcAccounts, 26.0, 3.0, 1),
+        TreeIcon::CalcTypes => (Spr::IcCalcTypes, 24.0, 4.0, 1),
+        TreeIcon::InfoRegs => (Spr::IcInfoRegs, 25.0, 2.0, 1),
+        TreeIcon::AccumRegs => (Spr::IcAccumRegs, 25.0, 2.0, 1),
+    }
+}
+
+/// Text x of a tree row relative to the panel left. Level 0 is the root
+/// ("Конфигурация"), 1 = configuration branches, 2 = objects, 3+ = groups.
+pub fn tree_text_x(x0: f32, level: u8) -> f32 {
+    if level == 0 {
+        x0 + 27.0
+    } else {
+        x0 + 45.0 + (level as f32 - 1.0) * 19.0
+    }
+}
+
+/// Clickable expander box (relative to panel origin x0, absolute row_top).
+pub fn tree_expander_rect(x0: f32, level: u8, row_top: f32) -> egui::Rect {
+    let cy = row_top + 9.5;
+    if level == 0 {
+        return egui::Rect::from_center_size(egui::pos2(x0 + 12.5, cy), egui::vec2(11.0, 11.0));
+    }
+    let cx = x0 + 12.5 + (level as f32 - 1.0) * 19.0;
+    egui::Rect::from_center_size(egui::pos2(cx, cy), egui::vec2(11.0, 11.0))
+}
+
+/// Draw one tree row (icon, expander, label, label-box selection highlight).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_tree_row(
+    ctx: &egui::Context,
+    p: &egui::Painter,
+    x0: f32,
+    row_top: f32,
+    level: u8,
+    icon: TreeIcon,
+    label: &str,
+    expandable: bool,
+    expanded: bool,
+    selected: bool,
+) {
+    // expander circle (9x9 sprite)
+    if expandable && level >= 1 {
+        let ex = x0 + 8.0 + (level as f32 - 1.0) * 19.0;
+        sprite(ctx, p, if expanded { Spr::ExpMinus } else { Spr::ExpPlus }, ex, row_top + 5.0);
+    }
+    // icon
+    let (spr, bx, dy, base_level) = tree_icon_layout(icon);
+    let ix = x0 + bx + (level as i32 - base_level as i32) as f32 * 19.0;
+    sprite(ctx, p, spr, ix, row_top + dy);
+
+    // label
+    let tx = tree_text_x(x0, level);
+    let color = if selected { egui::Color32::WHITE } else { egui::Color32::BLACK };
+    let galley = p.layout_no_wrap(label.to_string(), egui::FontId::new(11.0, ui_family()), color);
+    let tw = galley.size().x;
+    let ty = row_top + 1.0;
+    if selected {
+        let sel = egui::Rect::from_min_size(
+            egui::pos2(tx - 2.0, row_top),
+            egui::vec2(tw + 5.0, TREE_ROW_H),
+        );
+        fill(p, sel.left(), sel.top(), sel.width(), sel.height(), SEL_BLUE);
+        // dotted focus frame: every other pixel on each edge
+        let l = sel.left().round() as i32;
+        let r = sel.right().round() as i32 - 1;
+        let t = sel.top().round() as i32;
+        let b = sel.bottom().round() as i32 - 1;
+        let dot = SEL_DOT;
+        for x in l..=r {
+            if (x - l) % 2 == 0 {
+                fill(p, x as f32, t as f32, 1.0, 1.0, dot);
+                fill(p, x as f32, b as f32, 1.0, 1.0, dot);
+            }
+        }
+        for y in t..=b {
+            if (y - t) % 2 == 0 {
+                fill(p, l as f32, y as f32, 1.0, 1.0, dot);
+                fill(p, r as f32, y as f32, 1.0, 1.0, dot);
+            }
+        }
+    }
+    p.galley(egui::pos2(tx, ty), galley, color);
+}
+
+/// Width of a label in the tree font (used for selection box hit tests).
+pub fn tree_label_width(p: &egui::Painter, label: &str) -> f32 {
+    p.layout_no_wrap(label.to_string(), egui::FontId::new(11.0, ui_family()), egui::Color32::BLACK)
+        .size()
+        .x
+}
+
+// ---- status bar ---------------------------------------------------------------
+/// Status bar: hint on the left, CAP / NUM / ru▾ panes on the right.
+pub fn draw_status_bar(
+    p: &egui::Painter,
+    x: f32,
+    w: f32,
+    client_bottom: f32,
+    bottom: f32,
+) {
+    let bar = egui::Rect::from_min_max(egui::pos2(x, client_bottom), egui::pos2(x + w, bottom));
+    p.rect_filled(bar, 0.0, CREAM);
+    // panes: CAP (34px), NUM (33px), ru (25px), 5px gaps, 5px right margin
+    let cap = egui::Rect::from_min_size(egui::pos2(x + w - 107.0, client_bottom), egui::vec2(34.0, 16.0));
+    let num = egui::Rect::from_min_size(egui::pos2(x + w - 68.0, client_bottom), egui::vec2(33.0, 16.0));
+    let ru = egui::Rect::from_min_size(egui::pos2(x + w - 30.0, client_bottom), egui::vec2(25.0, 16.0));
+    for r in [cap, num, ru] {
+        p.rect_stroke(
+            r,
+            0.0,
+            egui::Stroke::new(1.0, STATUS_BORDER),
+            egui::StrokeKind::Inside,
+        );
+    }
+    // top border with gaps around the panes
+    let gaps = [cap.left() - 4.0, num.left() - 4.0, ru.left() - 4.0];
+    let mut cx = x;
+    for g in gaps {
+        let gw = 5.0;
+        if g > cx {
+            hpx(p, cx, client_bottom, g - cx + 1.0, STATUS_BORDER);
+        }
+        cx = g + gw;
+    }
+    if client_bottom < bottom {
+        // left hint text
+        text(p, x + 5.0, client_bottom + 1.5, "Для получения подсказки нажмите F1", 11.0, egui::Color32::BLACK);
+    }
+    // pane labels (small dark text)
+    let label_col = egui::Color32::from_rgb(0x33, 0x33, 0x33);
+    p.text(
+        cap.center() + egui::vec2(0.0, 0.0),
+        egui::Align2::CENTER_CENTER,
+        "CAP",
+        egui::FontId::new(10.0, ui_family()),
+        label_col,
+    );
+    p.text(
+        num.center(),
+        egui::Align2::CENTER_CENTER,
+        "NUM",
+        egui::FontId::new(10.0, ui_family()),
+        label_col,
+    );
+    p.text(
+        egui::pos2(ru.left() + 4.0, ru.center().y),
+        egui::Align2::LEFT_CENTER,
+        "ru",
+        egui::FontId::new(10.0, ui_family()),
+        label_col,
+    );
+    // small brown dropdown triangle in the ru pane
+    draw_down_triangle(p, ru.left() + 15.0, ru.center().y - 1.0, 6.0);
+}

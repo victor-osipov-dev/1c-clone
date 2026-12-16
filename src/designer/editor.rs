@@ -36,6 +36,13 @@ impl ObjectMut<'_> {
         }
     }
 
+    fn module_mut(&mut self) -> &mut String {
+        match self {
+            ObjectMut::Catalog(c) => &mut c.module,
+            ObjectMut::Document(d) => &mut d.module,
+        }
+    }
+
     fn attributes_mut(&mut self) -> &mut Vec<AttrDef> {
         match self {
             ObjectMut::Catalog(c) => &mut c.attributes,
@@ -95,6 +102,105 @@ fn find_attribute_mut<'a>(
             kind: "attribute",
             name: name.to_string(),
         })
+}
+
+fn find_form_mut<'a>(forms: &'a mut [FormDef], name: &str) -> Result<&'a mut FormDef, ModelError> {
+    forms
+        .iter_mut()
+        .find(|f| f.name == name)
+        .ok_or_else(|| ModelError::NotFound {
+            kind: "form",
+            name: name.to_string(),
+        })
+}
+
+fn find_element_mut<'a>(
+    elements: &'a mut [FormElementDef],
+    name: &str,
+) -> Result<&'a mut FormElementDef, ModelError> {
+    elements
+        .iter_mut()
+        .find(|e| e.name == name)
+        .ok_or_else(|| ModelError::NotFound {
+            kind: "form element",
+            name: name.to_string(),
+        })
+}
+
+/// Attributes and tabular sections of a catalog or document, in that order.
+fn object_data<'a>(
+    model: &'a ConfigModel,
+    object: &ObjectRef,
+) -> Result<(&'a [AttrDef], &'a [TabularDef]), ModelError> {
+    match object {
+        ObjectRef::Catalog(name) => model
+            .catalog(name)
+            .map(|c| (c.attributes.as_slice(), c.tabular_sections.as_slice())),
+        ObjectRef::Document(name) => model
+            .document(name)
+            .map(|d| (d.attributes.as_slice(), d.tabular_sections.as_slice())),
+    }
+    .ok_or_else(|| ModelError::NotFound {
+        kind: match object {
+            ObjectRef::Catalog(_) => "catalog",
+            ObjectRef::Document(_) => "document",
+        },
+        name: match object {
+            ObjectRef::Catalog(name) | ObjectRef::Document(name) => name.clone(),
+        },
+    })
+}
+
+/// Whether `path` names an attribute, a tabular section or a tabular column
+/// (`<section>.<column>`) of the object.
+///
+/// This mirrors the data-path check of [`super::check`]; the editor keeps its
+/// own copy because the check module exposes only the whole-model entry point.
+fn data_path_resolves(path: &str, attributes: &[AttrDef], sections: &[TabularDef]) -> bool {
+    if attributes.iter().any(|a| a.name == path) {
+        return true;
+    }
+    if sections.iter().any(|s| s.name == path) {
+        return true;
+    }
+    match path.split_once('.') {
+        Some((table, column)) => sections
+            .iter()
+            .find(|s| s.name == table)
+            .is_some_and(|s| s.attributes.iter().any(|a| a.name == column)),
+        None => false,
+    }
+}
+
+fn data_path_warning(path: &str, object: &ObjectRef) -> String {
+    let object_name = match object {
+        ObjectRef::Catalog(name) | ObjectRef::Document(name) => name,
+    };
+    format!(
+        "data path '{}' does not resolve to an attribute or tabular section of '{}'",
+        path, object_name
+    )
+}
+
+/// Result of an edit that can succeed with warnings.
+///
+/// Warnings never block the edit: when they are returned the model has already
+/// been changed. An empty list means the edit was fully consistent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EditOutcome {
+    pub warnings: Vec<String>,
+}
+
+impl EditOutcome {
+    /// Outcome without warnings.
+    pub fn clean() -> EditOutcome {
+        EditOutcome::default()
+    }
+
+    /// `true` when no warning was produced.
+    pub fn is_clean(&self) -> bool {
+        self.warnings.is_empty()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -397,6 +503,19 @@ pub fn set_form_synonym(
     Ok(())
 }
 
+/// Change the kind of a form (item, list, choice or an engine-specific one).
+pub fn set_form_kind(
+    project: &mut Project,
+    object: &ObjectRef,
+    form: &str,
+    kind: FormKind,
+) -> Result<(), ModelError> {
+    let mut object_mut_ref = object_mut(&mut project.model, object)?;
+    find_form_mut(object_mut_ref.forms_mut(), form)?.kind = kind;
+    project.mark_dirty();
+    Ok(())
+}
+
 pub fn add_form_element(
     project: &mut Project,
     object: &ObjectRef,
@@ -419,30 +538,142 @@ pub fn remove_form_element(
     Ok(())
 }
 
+/// Rename a form element (element names are unique within the form).
+pub fn rename_form_element(
+    project: &mut Project,
+    object: &ObjectRef,
+    form: &str,
+    old: &str,
+    new: &str,
+) -> Result<(), ModelError> {
+    project
+        .model
+        .rename_form_element(object, form, old, new)?;
+    project.mark_dirty();
+    Ok(())
+}
+
+/// Change the control kind of a form element (`field`, `table`, `group`, ...).
+///
+/// The kind is a free-form string in the model, but an empty one is rejected
+/// like an empty name.
+pub fn set_form_element_kind(
+    project: &mut Project,
+    object: &ObjectRef,
+    form: &str,
+    element: &str,
+    kind: &str,
+) -> Result<(), ModelError> {
+    if kind.trim().is_empty() {
+        return Err(ModelError::EmptyName);
+    }
+    let mut object_mut_ref = object_mut(&mut project.model, object)?;
+    let form_def = find_form_mut(object_mut_ref.forms_mut(), form)?;
+    find_element_mut(&mut form_def.elements, element)?.kind = kind.to_string();
+    project.mark_dirty();
+    Ok(())
+}
+
+/// Set (`Some`) or clear (`None`) the title of a form element.
+pub fn set_form_element_title(
+    project: &mut Project,
+    object: &ObjectRef,
+    form: &str,
+    element: &str,
+    title: Option<String>,
+) -> Result<(), ModelError> {
+    let mut object_mut_ref = object_mut(&mut project.model, object)?;
+    let form_def = find_form_mut(object_mut_ref.forms_mut(), form)?;
+    find_element_mut(&mut form_def.elements, element)?.title = title;
+    project.mark_dirty();
+    Ok(())
+}
+
+/// Set (`Some`) or clear (`None`, or `Some("")`) the data path of a form
+/// element.
+///
+/// The path is checked against the attributes and tabular sections of the
+/// owning object. A path that does not resolve is still stored (the user may be
+/// editing it in several steps) but reported in [`EditOutcome::warnings`].
+pub fn set_form_element_data_path(
+    project: &mut Project,
+    object: &ObjectRef,
+    form: &str,
+    element: &str,
+    data_path: Option<String>,
+) -> Result<EditOutcome, ModelError> {
+    // An empty path means "no data path", exactly like `None`.
+    let data_path = data_path.filter(|path| !path.trim().is_empty());
+    let warnings = match &data_path {
+        Some(path) => {
+            let (attributes, sections) = object_data(&project.model, object)?;
+            if data_path_resolves(path, attributes, sections) {
+                Vec::new()
+            } else {
+                vec![data_path_warning(path, object)]
+            }
+        }
+        None => Vec::new(),
+    };
+    let mut object_mut_ref = object_mut(&mut project.model, object)?;
+    let form_def = find_form_mut(object_mut_ref.forms_mut(), form)?;
+    find_element_mut(&mut form_def.elements, element)?.data_path = data_path;
+    project.mark_dirty();
+    Ok(EditOutcome { warnings })
+}
+
 // ---------------------------------------------------------------------------
 // Module sources
 // ---------------------------------------------------------------------------
 
-/// Replace the object module source (empty string clears it).
+/// Replace the object module source.
+///
+/// An empty string clears the module. Setting the text the object already has
+/// is a no-op and does not mark the project dirty.
 pub fn set_object_module(
     project: &mut Project,
     object: &ObjectRef,
     source: &str,
 ) -> Result<(), ModelError> {
-    project.model.set_module(object, source)?;
-    project.mark_dirty();
+    let changed = {
+        let mut object_mut_ref = object_mut(&mut project.model, object)?;
+        let module = object_mut_ref.module_mut();
+        if module == source {
+            false
+        } else {
+            *module = source.to_string();
+            true
+        }
+    };
+    if changed {
+        project.mark_dirty();
+    }
     Ok(())
 }
 
-/// Replace a form module source (empty string clears it).
+/// Replace a form module source.
+///
+/// An empty string clears the module. Setting the text the form already has is
+/// a no-op and does not mark the project dirty.
 pub fn set_form_module(
     project: &mut Project,
     object: &ObjectRef,
     form: &str,
     source: &str,
 ) -> Result<(), ModelError> {
-    project.model.set_form_module(object, form, source)?;
-    project.mark_dirty();
+    let changed = {
+        let mut object_mut_ref = object_mut(&mut project.model, object)?;
+        let form_def = find_form_mut(object_mut_ref.forms_mut(), form)?;
+        if form_def.module == source {
+            false
+        } else {
+            form_def.module = source.to_string();
+            true
+        }
+    };
+    if changed {
+        project.mark_dirty();
+    }
     Ok(())
 }
 
@@ -761,5 +992,354 @@ mod tests {
                 to: "Товары".into()
             }
         );
+    }
+
+    // -- slice 2: form elements, form kind, module text ----------------------
+
+    fn project_with_form() -> Project {
+        let mut project = sample();
+        add_form(
+            &mut project,
+            &catalog(),
+            "ФормаЭлемента",
+            "Форма элемента",
+            FormKind::Item,
+        )
+        .unwrap();
+        add_form_element(
+            &mut project,
+            &catalog(),
+            "ФормаЭлемента",
+            FormElementDef::new("Наименование", "field"),
+        )
+        .unwrap();
+        project.dirty = false;
+        project
+    }
+
+    fn first_element(project: &Project) -> &FormElementDef {
+        &project.model.catalog("Номенклатура").unwrap().forms[0].elements[0]
+    }
+
+    #[test]
+    fn rename_document_updates_refs_and_marks_dirty() {
+        let mut project = sample();
+        add_attribute(
+            &mut project,
+            &catalog(),
+            AttrDef::new(
+                "Заказ",
+                "",
+                TypeDef::Ref {
+                    to: "Заказы".into(),
+                },
+            ),
+        )
+        .unwrap();
+        project.dirty = false;
+        rename_object(&mut project, &document(), "Заказы2").unwrap();
+        assert!(project.is_dirty());
+        assert!(project.model.document("Заказы").is_none());
+        assert!(project.model.document("Заказы2").is_some());
+        let catalog = project.model.catalog("Номенклатура").unwrap();
+        assert_eq!(
+            catalog.attributes[1].ty,
+            TypeDef::Ref {
+                to: "Заказы2".into()
+            }
+        );
+    }
+
+    #[test]
+    fn rename_object_to_duplicate_name_keeps_model_and_dirty_flag() {
+        let mut project = sample();
+        project.model.add_catalog("Товары", "Товары").unwrap();
+        project.dirty = false;
+        let before = project.model.clone();
+        let err = rename_object(&mut project, &catalog(), "Товары").unwrap_err();
+        assert!(matches!(err, ModelError::DuplicateName { .. }));
+        assert_eq!(project.model, before);
+        assert!(!project.is_dirty());
+    }
+
+    #[test]
+    fn rename_missing_object_keeps_model() {
+        let mut project = sample();
+        let before = project.model.clone();
+        assert!(rename_object(&mut project, &ObjectRef::document("Нет"), "X").is_err());
+        assert_eq!(project.model, before);
+        assert!(!project.is_dirty());
+    }
+
+    #[test]
+    fn rename_form_element_marks_dirty_and_rejects_duplicate() {
+        let mut project = project_with_form();
+        add_form_element(
+            &mut project,
+            &catalog(),
+            "ФормаЭлемента",
+            FormElementDef::new("Код", "field"),
+        )
+        .unwrap();
+        project.dirty = false;
+        rename_form_element(&mut project, &catalog(), "ФормаЭлемента", "Код", "Артикул").unwrap();
+        assert!(project.is_dirty());
+        assert!(project.model.catalog("Номенклатура").unwrap().forms[0]
+            .elements
+            .iter()
+            .any(|e| e.name == "Артикул"));
+
+        project.dirty = false;
+        let before = project.model.clone();
+        assert!(
+            rename_form_element(&mut project, &catalog(), "ФормаЭлемента", "Артикул", "Наименование")
+                .is_err()
+        );
+        assert_eq!(project.model, before);
+        assert!(!project.is_dirty());
+    }
+
+    #[test]
+    fn set_form_element_kind_marks_dirty_and_rejects_empty() {
+        let mut project = project_with_form();
+        set_form_element_kind(&mut project, &catalog(), "ФормаЭлемента", "Наименование", "table")
+            .unwrap();
+        assert!(project.is_dirty());
+        assert_eq!(first_element(&project).kind, "table");
+
+        project.dirty = false;
+        let before = project.model.clone();
+        let err = set_form_element_kind(
+            &mut project,
+            &catalog(),
+            "ФормаЭлемента",
+            "Наименование",
+            "  ",
+        )
+        .unwrap_err();
+        assert_eq!(err, ModelError::EmptyName);
+        assert_eq!(project.model, before);
+        assert!(!project.is_dirty());
+    }
+
+    #[test]
+    fn form_element_edits_of_missing_target_keep_model() {
+        let mut project = project_with_form();
+        let before = project.model.clone();
+        assert!(
+            set_form_element_kind(&mut project, &catalog(), "Нет", "Наименование", "table").is_err()
+        );
+        assert!(set_form_element_title(
+            &mut project,
+            &catalog(),
+            "ФормаЭлемента",
+            "Нет",
+            Some("X".into())
+        )
+        .is_err());
+        assert_eq!(project.model, before);
+        assert!(!project.is_dirty());
+    }
+
+    #[test]
+    fn set_form_element_data_path_resolves_object_data() {
+        let mut project = project_with_form();
+        add_tabular_section(&mut project, &catalog(), TabularDef::new("Товары", "Товары")).unwrap();
+        add_tabular_attribute(
+            &mut project,
+            &catalog(),
+            "Товары",
+            AttrDef::new("Цена", "", TypeDef::Number { precision: 10, scale: 2 }),
+        )
+        .unwrap();
+        project.dirty = false;
+
+        for path in ["Наименование", "Товары", "Товары.Цена"] {
+            let outcome = set_form_element_data_path(
+                &mut project,
+                &catalog(),
+                "ФормаЭлемента",
+                "Наименование",
+                Some(path.into()),
+            )
+            .unwrap();
+            assert!(outcome.is_clean(), "{:?}", outcome.warnings);
+        }
+        assert!(project.is_dirty());
+    }
+
+    #[test]
+    fn set_form_element_data_path_warns_on_unknown_path_but_applies() {
+        let mut project = project_with_form();
+        let outcome = set_form_element_data_path(
+            &mut project,
+            &catalog(),
+            "ФормаЭлемента",
+            "Наименование",
+            Some("НетТакого".into()),
+        )
+        .unwrap();
+        assert_eq!(outcome.warnings.len(), 1);
+        assert!(outcome.warnings[0].contains("НетТакого"));
+        assert!(outcome.warnings[0].contains("Номенклатура"));
+        assert!(project.is_dirty());
+        assert_eq!(first_element(&project).data_path.as_deref(), Some("НетТакого"));
+    }
+
+    #[test]
+    fn set_form_element_data_path_none_or_empty_clears() {
+        let mut project = project_with_form();
+        set_form_element_data_path(
+            &mut project,
+            &catalog(),
+            "ФормаЭлемента",
+            "Наименование",
+            Some("Наименование".into()),
+        )
+        .unwrap();
+        project.dirty = false;
+        let outcome = set_form_element_data_path(
+            &mut project,
+            &catalog(),
+            "ФормаЭлемента",
+            "Наименование",
+            None,
+        )
+        .unwrap();
+        assert!(outcome.is_clean());
+        assert!(project.is_dirty());
+        assert_eq!(first_element(&project).data_path, None);
+
+        set_form_element_data_path(
+            &mut project,
+            &catalog(),
+            "ФормаЭлемента",
+            "Наименование",
+            Some("Наименование".into()),
+        )
+        .unwrap();
+        project.dirty = false;
+        let outcome = set_form_element_data_path(
+            &mut project,
+            &catalog(),
+            "ФормаЭлемента",
+            "Наименование",
+            Some("   ".into()),
+        )
+        .unwrap();
+        assert!(outcome.is_clean());
+        assert!(project.is_dirty());
+        assert_eq!(first_element(&project).data_path, None);
+    }
+
+    #[test]
+    fn set_form_element_data_path_of_missing_element_keeps_model() {
+        let mut project = project_with_form();
+        let before = project.model.clone();
+        assert!(set_form_element_data_path(
+            &mut project,
+            &catalog(),
+            "ФормаЭлемента",
+            "Нет",
+            Some("X".into())
+        )
+        .is_err());
+        assert_eq!(project.model, before);
+        assert!(!project.is_dirty());
+    }
+
+    #[test]
+    fn set_form_element_title_uses_option_semantics() {
+        let mut project = project_with_form();
+        set_form_element_title(
+            &mut project,
+            &catalog(),
+            "ФормаЭлемента",
+            "Наименование",
+            Some("Заголовок".into()),
+        )
+        .unwrap();
+        assert_eq!(first_element(&project).title.as_deref(), Some("Заголовок"));
+        set_form_element_title(
+            &mut project,
+            &catalog(),
+            "ФормаЭлемента",
+            "Наименование",
+            None,
+        )
+        .unwrap();
+        assert_eq!(first_element(&project).title, None);
+        assert!(project.is_dirty());
+    }
+
+    #[test]
+    fn set_form_kind_and_synonym_marks_dirty() {
+        let mut project = project_with_form();
+        set_form_kind(&mut project, &catalog(), "ФормаЭлемента", FormKind::List).unwrap();
+        set_form_synonym(&mut project, &catalog(), "ФормаЭлемента", "Список").unwrap();
+        let form = &project.model.catalog("Номенклатура").unwrap().forms[0];
+        assert_eq!(form.kind, FormKind::List);
+        assert_eq!(form.synonym, "Список");
+        assert!(project.is_dirty());
+    }
+
+    #[test]
+    fn set_form_kind_of_missing_form_keeps_model() {
+        let mut project = project_with_form();
+        let before = project.model.clone();
+        assert!(set_form_kind(&mut project, &catalog(), "Нет", FormKind::List).is_err());
+        assert_eq!(project.model, before);
+        assert!(!project.is_dirty());
+    }
+
+    #[test]
+    fn empty_module_text_clears_the_module() {
+        let mut project = sample();
+        set_object_module(&mut project, &catalog(), "А = 1;").unwrap();
+        project.dirty = false;
+        set_object_module(&mut project, &catalog(), "").unwrap();
+        assert_eq!(object_module(&project.model, &catalog()).unwrap(), "");
+        assert!(project.is_dirty());
+    }
+
+    #[test]
+    fn identical_module_text_is_a_noop() {
+        let mut project = sample();
+        set_object_module(&mut project, &catalog(), "А = 1;").unwrap();
+        project.dirty = false;
+        set_object_module(&mut project, &catalog(), "А = 1;").unwrap();
+        assert!(!project.is_dirty());
+
+        add_form(&mut project, &catalog(), "Форма", "", FormKind::List).unwrap();
+        set_form_module(&mut project, &catalog(), "Форма", "Б = 2;").unwrap();
+        project.dirty = false;
+        set_form_module(&mut project, &catalog(), "Форма", "Б = 2;").unwrap();
+        assert!(!project.is_dirty());
+    }
+
+    #[test]
+    fn empty_form_module_text_clears_the_module() {
+        let mut project = sample();
+        add_form(&mut project, &catalog(), "Форма", "", FormKind::List).unwrap();
+        set_form_module(&mut project, &catalog(), "Форма", "Б = 2;").unwrap();
+        project.dirty = false;
+        set_form_module(&mut project, &catalog(), "Форма", "").unwrap();
+        let form = &project.model.catalog("Номенклатура").unwrap().forms[0];
+        assert_eq!(form.module, "");
+        assert!(project.is_dirty());
+    }
+
+    #[test]
+    fn attribute_synonym_and_required_errors_keep_model() {
+        let mut project = sample();
+        set_attribute_required(&mut project, &catalog(), "Наименование", true).unwrap();
+        assert!(project.model.catalog("Номенклатура").unwrap().attributes[0].required);
+
+        project.dirty = false;
+        let before = project.model.clone();
+        assert!(set_attribute_synonym(&mut project, &catalog(), None, "Нет", "X").is_err());
+        assert!(set_attribute_required(&mut project, &catalog(), "Нет", true).is_err());
+        assert_eq!(project.model, before);
+        assert!(!project.is_dirty());
     }
 }
