@@ -8,7 +8,7 @@ use super::{QueryError, QueryResult};
 use crate::core::{Db, Movement, Ref, Value};
 use crate::meta::{MetadataObject, ObjectKind, TabularSection, TypeDef};
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Debug, Clone, Default)]
 struct SourceSchema {
@@ -81,6 +81,18 @@ struct ResolvedOrder {
 enum RowContext {
     Row(usize),
     Group(Vec<usize>),
+}
+
+/// Evaluation context: database (for subquery execution), query parameters
+/// and pre-evaluated IN-subquery result lists keyed by `Query` node address.
+struct EvalEnv<'a> {
+    db: &'a Db,
+    params: &'a BTreeMap<String, Value>,
+    subqueries: HashMap<usize, Vec<Value>>,
+}
+
+fn subquery_key(q: &Query) -> usize {
+    q as *const Query as usize
 }
 
 struct ProjectedRow {
@@ -481,12 +493,9 @@ fn balance_namespaces(register_name: &str, alias: Option<&str>) -> Vec<String> {
     names
 }
 
-fn period_key_from_expr(
-    expr: &Expr,
-    params: &BTreeMap<String, Value>,
-) -> Result<i64, QueryError> {
+fn period_key_from_expr(expr: &Expr, env: &EvalEnv) -> Result<i64, QueryError> {
     let empty = RowData::default();
-    let value = eval_expr(expr, &empty, params)?;
+    let value = eval_expr(expr, &empty, env)?;
     match value {
         Value::Date(s) | Value::String(s) => parse_date_key(&s).ok_or_else(|| {
             QueryError::Unsupported(format!("invalid period date: {}", s))
@@ -506,7 +515,7 @@ fn build_balance_source(
     register: &MetadataObject,
     alias: Option<&str>,
     args: &[Expr],
-    params: &BTreeMap<String, Value>,
+    env: &EvalEnv,
 ) -> Result<SourceData, QueryError> {
     if args.len() > 1 {
         return Err(QueryError::Unsupported(
@@ -514,7 +523,7 @@ fn build_balance_source(
         ));
     }
     let period = match args.first() {
-        Some(e) => Some(period_key_from_expr(e, params)?),
+        Some(e) => Some(period_key_from_expr(e, env)?),
         None => None,
     };
 
@@ -611,11 +620,44 @@ fn build_balance_source(
     Ok(source)
 }
 
-fn build_source(
-    db: &Db,
-    src: &SourceRef,
-    params: &BTreeMap<String, Value>,
-) -> Result<SourceData, QueryError> {
+fn build_subquery_source(result: QueryResult, alias: Option<&str>) -> SourceData {
+    let QueryResult { columns, rows } = result;
+    let mut schema = SourceSchema::default();
+    for c in &columns {
+        schema.add_bare_name(c);
+    }
+    let mut ns_names = Vec::new();
+    if let Some(a) = alias {
+        let lower = a.to_lowercase();
+        if !ns_names.contains(&lower) {
+            ns_names.push(lower);
+        }
+    }
+    for ns in &ns_names {
+        schema.add_ns_names(ns, &columns);
+    }
+    let mut source = SourceData {
+        schema,
+        columns: columns.clone(),
+        rows: Vec::new(),
+    };
+    for values in rows {
+        let fields: Vec<(String, Value)> = columns
+            .iter()
+            .cloned()
+            .zip(values.into_iter())
+            .collect();
+        build_normal_row(&mut source, fields, &ns_names);
+    }
+    source
+}
+
+fn build_source(env: &EvalEnv, src: &SourceRef) -> Result<SourceData, QueryError> {
+    if let Some(sub) = &src.subquery {
+        let result = execute_query(env.db, sub, env.params)?;
+        return Ok(build_subquery_source(result, src.alias.as_deref()));
+    }
+    let db = env.db;
     let full = src.path.join(".");
     // Virtual balance tables for accumulation registers:
     // `ОстаткиТоваров.Остатки[(Период)]` and
@@ -628,7 +670,7 @@ fn build_source(
                     obj,
                     src.alias.as_deref(),
                     &src.args,
-                    params,
+                    env,
                 );
             }
         }
@@ -647,7 +689,7 @@ fn build_source(
             obj,
             src.alias.as_deref(),
             &src.args,
-            params,
+            env,
         );
     }
     if !src.args.is_empty() {
@@ -749,6 +791,9 @@ fn validate_expr_full(
             }
             Ok(())
         }
+        Expr::InSubquery { expr, .. } => {
+            validate_expr_full(expr, schema, aliases)
+        }
         Expr::Between { expr, low, high } => {
             validate_expr_full(expr, schema, aliases)?;
             validate_expr_full(low, schema, aliases)?;
@@ -781,6 +826,7 @@ fn has_aggregate(expr: &Expr) -> bool {
         Expr::InList { expr, list } => {
             has_aggregate(expr) || list.iter().any(has_aggregate)
         }
+        Expr::InSubquery { expr, .. } => has_aggregate(expr),
         Expr::Between { expr, low, high } => {
             has_aggregate(expr) || has_aggregate(low) || has_aggregate(high)
         }
@@ -865,12 +911,11 @@ fn combine_rows_right_unmatched(empty_left: &RowData, right: &RowData) -> RowDat
 }
 
 fn apply_join(
-    db: &Db,
+    env: &EvalEnv,
     left: SourceData,
     join: &JoinClause,
-    params: &BTreeMap<String, Value>,
 ) -> Result<SourceData, QueryError> {
-    let right = build_source(db, &join.source, params)?;
+    let right = build_source(env, &join.source)?;
     let schema = combine_schemas(&left.schema, &right.schema);
     let mut columns = left.columns;
     for col in &right.columns {
@@ -910,7 +955,7 @@ fn apply_join(
         let mut matched = false;
         for (ri, right_row) in right.rows.iter().enumerate() {
             let combined = combine_rows(left_row, right_row);
-            if eval_expr(on, &combined, params)?.truthy() {
+            if eval_expr(on, &combined, env)?.truthy() {
                 matched = true;
                 if needs_empty_left {
                     right_matched[ri] = true;
@@ -1075,7 +1120,7 @@ fn date_literal_value(digits: &str) -> Result<Value, QueryError> {
 fn eval_expr(
     expr: &Expr,
     row: &RowData,
-    params: &BTreeMap<String, Value>,
+    env: &EvalEnv,
 ) -> Result<Value, QueryError> {
     match expr {
         Expr::Number(n) => Ok(Value::Number(*n)),
@@ -1085,17 +1130,17 @@ fn eval_expr(
         Expr::Undefined => Ok(Value::Undefined),
         Expr::Null => Ok(Value::Null),
         Expr::Field(path) => Ok(lookup_field(row, path)),
-        Expr::Param(name) => lookup_param(params, name)
+        Expr::Param(name) => lookup_param(env.params, name)
             .cloned()
             .ok_or_else(|| QueryError::Unsupported(format!("parameter not found: &{}", name))),
         Expr::Aggregate { .. } => Err(QueryError::Unsupported(
             "aggregate function outside aggregate context".into(),
         )),
         Expr::InList { expr, list } => {
-            let v = eval_expr(expr, row, params)?;
+            let v = eval_expr(expr, row, env)?;
             let mut found = false;
             for item in list {
-                let iv = eval_expr(item, row, params)?;
+                let iv = eval_expr(item, row, env)?;
                 if values_equal(&v, &iv) {
                     found = true;
                     break;
@@ -1103,46 +1148,56 @@ fn eval_expr(
             }
             Ok(Value::Bool(found))
         }
+        Expr::InSubquery { expr, query } => {
+            let v = eval_expr(expr, row, env)?;
+            let values = env
+                .subqueries
+                .get(&subquery_key(query))
+                .ok_or_else(|| {
+                    QueryError::Unsupported("subquery was not evaluated".into())
+                })?;
+            Ok(Value::Bool(values.iter().any(|iv| values_equal(&v, iv))))
+        }
         Expr::Between { expr, low, high } => {
-            let v = eval_expr(expr, row, params)?;
-            let lo = eval_expr(low, row, params)?;
-            let hi = eval_expr(high, row, params)?;
+            let v = eval_expr(expr, row, env)?;
+            let lo = eval_expr(low, row, env)?;
+            let hi = eval_expr(high, row, env)?;
             Ok(Value::Bool(between_inclusive(&v, &lo, &hi)))
         }
         Expr::Like { expr, pattern } => {
-            let v = eval_expr(expr, row, params)?;
-            let p = eval_expr(pattern, row, params)?;
+            let v = eval_expr(expr, row, env)?;
+            let p = eval_expr(pattern, row, env)?;
             Ok(Value::Bool(like_eval(&v, &p)))
         }
         Expr::IsNull { expr, negated } => {
-            let v = eval_expr(expr, row, params)?;
+            let v = eval_expr(expr, row, env)?;
             let is_null = is_nullish(&v);
             Ok(Value::Bool(if *negated { !is_null } else { is_null }))
         }
         Expr::Unary { op, expr } => {
-            let v = eval_expr(expr, row, params)?;
+            let v = eval_expr(expr, row, env)?;
             apply_unary(*op, v)
         }
         Expr::Binary { op, left, right } => match op {
             BinOp::And => {
-                let l = eval_expr(left, row, params)?.truthy();
+                let l = eval_expr(left, row, env)?.truthy();
                 if !l {
                     Ok(Value::Bool(false))
                 } else {
-                    Ok(Value::Bool(eval_expr(right, row, params)?.truthy()))
+                    Ok(Value::Bool(eval_expr(right, row, env)?.truthy()))
                 }
             }
             BinOp::Or => {
-                let l = eval_expr(left, row, params)?.truthy();
+                let l = eval_expr(left, row, env)?.truthy();
                 if l {
                     Ok(Value::Bool(true))
                 } else {
-                    Ok(Value::Bool(eval_expr(right, row, params)?.truthy()))
+                    Ok(Value::Bool(eval_expr(right, row, env)?.truthy()))
                 }
             }
             _ => {
-                let l = eval_expr(left, row, params)?;
-                let r = eval_expr(right, row, params)?;
+                let l = eval_expr(left, row, env)?;
+                let r = eval_expr(right, row, env)?;
                 eval_binary(*op, l, r)
             }
         },
@@ -1153,12 +1208,12 @@ fn eval_group_expr(
     expr: &Expr,
     source: &SourceData,
     rows: &[usize],
-    params: &BTreeMap<String, Value>,
+    env: &EvalEnv,
     aliases: Option<&BTreeMap<String, Value>>,
 ) -> Result<Value, QueryError> {
     match expr {
         Expr::Aggregate { func, arg } => {
-            eval_aggregate(*func, arg.as_deref(), source, rows, params)
+            eval_aggregate(*func, arg.as_deref(), source, rows, env)
         }
         Expr::Field(path) => {
             if let Some(aliases) = aliases {
@@ -1175,46 +1230,46 @@ fn eval_group_expr(
             }
         }
         Expr::Unary { op, expr } => {
-            let v = eval_group_expr(expr, source, rows, params, aliases)?;
+            let v = eval_group_expr(expr, source, rows, env, aliases)?;
             apply_unary(*op, v)
         }
         Expr::IsNull { expr, negated } => {
-            let v = eval_group_expr(expr, source, rows, params, aliases)?;
+            let v = eval_group_expr(expr, source, rows, env, aliases)?;
             let is_null = is_nullish(&v);
             Ok(Value::Bool(if *negated { !is_null } else { is_null }))
         }
         Expr::Binary { op, left, right } => match op {
             BinOp::And => {
-                let l = eval_group_expr(left, source, rows, params, aliases)?.truthy();
+                let l = eval_group_expr(left, source, rows, env, aliases)?.truthy();
                 if !l {
                     Ok(Value::Bool(false))
                 } else {
                     Ok(Value::Bool(
-                        eval_group_expr(right, source, rows, params, aliases)?.truthy(),
+                        eval_group_expr(right, source, rows, env, aliases)?.truthy(),
                     ))
                 }
             }
             BinOp::Or => {
-                let l = eval_group_expr(left, source, rows, params, aliases)?.truthy();
+                let l = eval_group_expr(left, source, rows, env, aliases)?.truthy();
                 if l {
                     Ok(Value::Bool(true))
                 } else {
                     Ok(Value::Bool(
-                        eval_group_expr(right, source, rows, params, aliases)?.truthy(),
+                        eval_group_expr(right, source, rows, env, aliases)?.truthy(),
                     ))
                 }
             }
             _ => {
-                let l = eval_group_expr(left, source, rows, params, aliases)?;
-                let r = eval_group_expr(right, source, rows, params, aliases)?;
+                let l = eval_group_expr(left, source, rows, env, aliases)?;
+                let r = eval_group_expr(right, source, rows, env, aliases)?;
                 eval_binary(*op, l, r)
             }
         },
         Expr::InList { expr, list } => {
-            let v = eval_group_expr(expr, source, rows, params, aliases)?;
+            let v = eval_group_expr(expr, source, rows, env, aliases)?;
             let mut found = false;
             for item in list {
-                let iv = eval_group_expr(item, source, rows, params, aliases)?;
+                let iv = eval_group_expr(item, source, rows, env, aliases)?;
                 if values_equal(&v, &iv) {
                     found = true;
                     break;
@@ -1222,15 +1277,25 @@ fn eval_group_expr(
             }
             Ok(Value::Bool(found))
         }
+        Expr::InSubquery { expr, query } => {
+            let v = eval_group_expr(expr, source, rows, env, aliases)?;
+            let values = env
+                .subqueries
+                .get(&subquery_key(query))
+                .ok_or_else(|| {
+                    QueryError::Unsupported("subquery was not evaluated".into())
+                })?;
+            Ok(Value::Bool(values.iter().any(|iv| values_equal(&v, iv))))
+        }
         Expr::Between { expr, low, high } => {
-            let v = eval_group_expr(expr, source, rows, params, aliases)?;
-            let lo = eval_group_expr(low, source, rows, params, aliases)?;
-            let hi = eval_group_expr(high, source, rows, params, aliases)?;
+            let v = eval_group_expr(expr, source, rows, env, aliases)?;
+            let lo = eval_group_expr(low, source, rows, env, aliases)?;
+            let hi = eval_group_expr(high, source, rows, env, aliases)?;
             Ok(Value::Bool(between_inclusive(&v, &lo, &hi)))
         }
         Expr::Like { expr, pattern } => {
-            let v = eval_group_expr(expr, source, rows, params, aliases)?;
-            let p = eval_group_expr(pattern, source, rows, params, aliases)?;
+            let v = eval_group_expr(expr, source, rows, env, aliases)?;
+            let p = eval_group_expr(pattern, source, rows, env, aliases)?;
             Ok(Value::Bool(like_eval(&v, &p)))
         }
         _ => {
@@ -1239,7 +1304,7 @@ fn eval_group_expr(
                 .first()
                 .map(|&idx| &source.rows[idx])
                 .unwrap_or(&empty);
-            eval_expr(expr, rep, params)
+            eval_expr(expr, rep, env)
         }
     }
 }
@@ -1249,7 +1314,7 @@ fn eval_aggregate(
     arg: Option<&Expr>,
     source: &SourceData,
     rows: &[usize],
-    params: &BTreeMap<String, Value>,
+    env: &EvalEnv,
 ) -> Result<Value, QueryError> {
     match func {
         AggFunc::Count => match arg {
@@ -1257,7 +1322,7 @@ fn eval_aggregate(
             Some(e) => {
                 let mut count = 0usize;
                 for &idx in rows {
-                    let v = eval_expr(e, &source.rows[idx], params)?;
+                    let v = eval_expr(e, &source.rows[idx], env)?;
                     if !is_nullish(&v) {
                         count += 1;
                     }
@@ -1274,7 +1339,7 @@ fn eval_aggregate(
             let mut sum = 0.0f64;
             let mut count = 0usize;
             for &idx in rows {
-                let v = eval_expr(e, &source.rows[idx], params)?;
+                let v = eval_expr(e, &source.rows[idx], env)?;
                 if let Value::Number(n) = v {
                     sum += n;
                     count += 1;
@@ -1298,7 +1363,7 @@ fn eval_aggregate(
             };
             let mut best: Option<Value> = None;
             for &idx in rows {
-                let v = eval_expr(e, &source.rows[idx], params)?;
+                let v = eval_expr(e, &source.rows[idx], env)?;
                 if is_nullish(&v) {
                     continue;
                 }
@@ -1583,6 +1648,110 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146097 + doe - 719468
 }
 
+fn collect_expr_subqueries(
+    expr: &Expr,
+    db: &Db,
+    params: &BTreeMap<String, Value>,
+    out: &mut HashMap<usize, Vec<Value>>,
+) -> Result<(), QueryError> {
+    match expr {
+        Expr::InSubquery { expr, query } => {
+            collect_expr_subqueries(expr, db, params, out)?;
+            let result = execute_query(db, query, params)?;
+            if result.columns.len() != 1 {
+                return Err(QueryError::Syntax(format!(
+                    "subquery in IN/В must return exactly one column, got {}",
+                    result.columns.len()
+                )));
+            }
+            let values: Vec<Value> = result
+                .rows
+                .into_iter()
+                .map(|mut row| row.remove(0))
+                .collect();
+            out.insert(subquery_key(query), values);
+            collect_subqueries(query, db, params, out)?;
+        }
+        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } => {
+            collect_expr_subqueries(expr, db, params, out)?;
+        }
+        Expr::Aggregate { arg, .. } => {
+            if let Some(a) = arg {
+                collect_expr_subqueries(a, db, params, out)?;
+            }
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_expr_subqueries(left, db, params, out)?;
+            collect_expr_subqueries(right, db, params, out)?;
+        }
+        Expr::InList { expr, list } => {
+            collect_expr_subqueries(expr, db, params, out)?;
+            for item in list {
+                collect_expr_subqueries(item, db, params, out)?;
+            }
+        }
+        Expr::Between { expr, low, high } => {
+            collect_expr_subqueries(expr, db, params, out)?;
+            collect_expr_subqueries(low, db, params, out)?;
+            collect_expr_subqueries(high, db, params, out)?;
+        }
+        Expr::Like { expr, pattern } => {
+            collect_expr_subqueries(expr, db, params, out)?;
+            collect_expr_subqueries(pattern, db, params, out)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn collect_source_subqueries(
+    src: &SourceRef,
+    db: &Db,
+    params: &BTreeMap<String, Value>,
+    out: &mut HashMap<usize, Vec<Value>>,
+) -> Result<(), QueryError> {
+    for arg in &src.args {
+        collect_expr_subqueries(arg, db, params, out)?;
+    }
+    if let Some(sub) = &src.subquery {
+        collect_subqueries(sub, db, params, out)?;
+    }
+    Ok(())
+}
+
+fn collect_subqueries(
+    query: &Query,
+    db: &Db,
+    params: &BTreeMap<String, Value>,
+    out: &mut HashMap<usize, Vec<Value>>,
+) -> Result<(), QueryError> {
+    collect_source_subqueries(&query.source, db, params, out)?;
+    for join in &query.joins {
+        collect_source_subqueries(&join.source, db, params, out)?;
+        if let Some(on) = &join.on {
+            collect_expr_subqueries(on, db, params, out)?;
+        }
+    }
+    for item in &query.select {
+        if let SelectItem::Expr { expr, .. } = item {
+            collect_expr_subqueries(expr, db, params, out)?;
+        }
+    }
+    if let Some(w) = &query.where_expr {
+        collect_expr_subqueries(w, db, params, out)?;
+    }
+    for g in &query.group_by {
+        collect_expr_subqueries(g, db, params, out)?;
+    }
+    if let Some(h) = &query.having {
+        collect_expr_subqueries(h, db, params, out)?;
+    }
+    for o in &query.order_by {
+        collect_expr_subqueries(&o.expr, db, params, out)?;
+    }
+    Ok(())
+}
+
 pub fn execute_query(
     db: &Db,
     query: &Query,
@@ -1592,9 +1761,17 @@ pub fn execute_query(
     // beyond an explicit ORDER BY (modeled).
     let _ = query.auto_order;
 
-    let mut source = build_source(db, &query.source, params)?;
+    let mut subqueries = HashMap::new();
+    collect_subqueries(query, db, params, &mut subqueries)?;
+    let env = EvalEnv {
+        db,
+        params,
+        subqueries,
+    };
+
+    let mut source = build_source(&env, &query.source)?;
     for join in &query.joins {
-        source = apply_join(db, source, join, params)?;
+        source = apply_join(&env, source, join)?;
     }
 
     if let Some(w) = &query.where_expr {
@@ -1627,7 +1804,7 @@ pub fn execute_query(
     let mut filtered: Vec<usize> = Vec::new();
     for (idx, row) in source.rows.iter().enumerate() {
         if let Some(w) = &query.where_expr {
-            if !eval_expr(w, row, params)?.truthy() {
+            if !eval_expr(w, row, &env)?.truthy() {
                 continue;
             }
         }
@@ -1646,7 +1823,7 @@ pub fn execute_query(
                 let row = &source.rows[idx];
                 let mut key = Vec::with_capacity(query.group_by.len());
                 for g in &query.group_by {
-                    key.push(eval_expr(g, row, params)?);
+                    key.push(eval_expr(g, row, &env)?);
                 }
                 if let Some((_, rows)) = groups.iter_mut().find(|(k, _)| *k == key) {
                     rows.push(idx);
@@ -1658,7 +1835,7 @@ pub fn execute_query(
         for (_, rows) in groups {
             let mut values = Vec::with_capacity(projections.len());
             for p in &projections {
-                values.push(eval_group_expr(&p.expr, &source, &rows, params, None)?);
+                values.push(eval_group_expr(&p.expr, &source, &rows, &env, None)?);
             }
             if let Some(h) = &query.having {
                 let mut aliases = BTreeMap::new();
@@ -1667,7 +1844,7 @@ pub fn execute_query(
                         values.get(i).cloned().unwrap_or(Value::Undefined)
                     });
                 }
-                let cond = eval_group_expr(h, &source, &rows, params, Some(&aliases))?;
+                let cond = eval_group_expr(h, &source, &rows, &env, Some(&aliases))?;
                 if !cond.truthy() {
                     continue;
                 }
@@ -1682,7 +1859,7 @@ pub fn execute_query(
             let row = &source.rows[idx];
             let mut values = Vec::with_capacity(projections.len());
             for p in &projections {
-                values.push(eval_expr(&p.expr, row, params)?);
+                values.push(eval_expr(&p.expr, row, &env)?);
             }
             projected.push(ProjectedRow {
                 context: RowContext::Row(idx),
@@ -1711,9 +1888,9 @@ pub fn execute_query(
                 let value = match &ord.key {
                     OrderKey::Output(i) => p.values[*i].clone(),
                     OrderKey::Expr(e) => match &p.context {
-                        RowContext::Row(idx) => eval_expr(e, &source.rows[*idx], params)?,
+                        RowContext::Row(idx) => eval_expr(e, &source.rows[*idx], &env)?,
                         RowContext::Group(rows) => {
-                            eval_group_expr(e, &source, rows, params, None)?
+                            eval_group_expr(e, &source, rows, &env, None)?
                         }
                     },
                 };

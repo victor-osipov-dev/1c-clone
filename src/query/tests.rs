@@ -1451,3 +1451,146 @@ fn negated_predicates_work_in_having_and_on() {
         ]
     );
 }
+
+#[test]
+fn subquery_in_from_with_filter_and_expression() {
+    let db = demo_db();
+    let res = execute(
+        &db,
+        r#"
+        ВЫБРАТЬ Т.Код, Т.Цена * 2 КАК Удвоенная
+        ИЗ (ВЫБРАТЬ Код, Цена ИЗ Номенклатура ГДЕ Цена >= 200) КАК Т
+        УПОРЯДОЧИТЬ ПО Т.Код
+        "#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(res.columns, vec!["Код", "Удвоенная"]);
+    assert_eq!(
+        res.rows,
+        vec![vec![
+            Value::String("000000002".into()),
+            Value::Number(500.0)
+        ]]
+    );
+
+    // Nested subquery sources.
+    let nested = execute(
+        &db,
+        r#"
+        ВЫБРАТЬ В.Код
+        ИЗ (ВЫБРАТЬ Т.Код ИЗ (ВЫБРАТЬ Код, Цена ИЗ Номенклатура) КАК Т ГДЕ Т.Цена = 100) КАК В
+        "#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(nested.rows, vec![vec![Value::String("000000001".into())]]);
+}
+
+#[test]
+fn subquery_as_join_source_with_parameter() {
+    let db = demo_db();
+    let p = params(&[("Мин", Value::Number(200.0))]);
+    let res = execute(
+        &db,
+        r#"
+        ВЫБРАТЬ Д.Номер, Т.Цена
+        ИЗ Заказы КАК Д
+        ЛЕВОЕ СОЕДИНЕНИЕ (
+            ВЫБРАТЬ Номер, Цена ИЗ Заказы.Товары ГДЕ Цена >= &Мин
+        ) КАК Т ПО Д.Номер = Т.Номер
+        УПОРЯДОЧИТЬ ПО Д.Номер
+        "#,
+        &p,
+    )
+    .unwrap();
+    assert_eq!(
+        res.rows,
+        vec![
+            vec![Value::String("00000001".into()), Value::Undefined],
+            vec![
+                Value::String("00000002".into()),
+                Value::Number(250.0)
+            ],
+        ]
+    );
+}
+
+#[test]
+fn subquery_in_where_in_and_not_in() {
+    let db = demo_db();
+    let sql = r#"
+        ВЫБРАТЬ Наименование
+        ИЗ Номенклатура
+        ГДЕ Код В (
+            ВЫБРАТЬ Н.Код
+            ИЗ Заказы.Товары КАК Т
+            ВНУТРЕННЕЕ СОЕДИНЕНИЕ Номенклатура КАК Н
+                ПО Т.Номенклатура = Н.Ссылка
+            ГДЕ Т.Цена >= 200
+        )
+        УПОРЯДОЧИТЬ ПО Наименование
+    "#;
+    let res = execute(&db, sql, &params(&[])).unwrap();
+    assert_eq!(
+        res.rows,
+        vec![vec![Value::String("ДТест-товар".into())]]
+    );
+
+    let negated = execute(
+        &db,
+        r#"
+        ВЫБРАТЬ Наименование
+        ИЗ Номенклатура
+        ГДЕ Наименование НЕ В (
+            ВЫБРАТЬ Наименование ИЗ Номенклатура ГДЕ Цена >= 200
+        )
+        "#,
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(
+        negated.rows,
+        vec![vec![Value::String("Демо-товар".into())]]
+    );
+
+    // Empty subquery result: IN is false, NOT IN is true.
+    let empty_in = execute(
+        &db,
+        "ВЫБРАТЬ Код ИЗ Номенклатура ГДЕ Код В (ВЫБРАТЬ Код ИЗ Номенклатура ГДЕ Цена > 1000)",
+        &params(&[]),
+    )
+    .unwrap();
+    assert!(empty_in.rows.is_empty());
+    let empty_not_in = execute(
+        &db,
+        "ВЫБРАТЬ Код ИЗ Номенклатура ГДЕ Код НЕ В (ВЫБРАТЬ Код ИЗ Номенклатура ГДЕ Цена > 1000) УПОРЯДОЧИТЬ ПО Код",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(empty_not_in.rows.len(), 2);
+}
+
+#[test]
+fn subquery_errors_propagate() {
+    let db = demo_db();
+    // IN subquery returning more than one column.
+    let multi = execute(
+        &db,
+        "ВЫБРАТЬ Код ИЗ Номенклатура ГДЕ Код В (ВЫБРАТЬ Код, Цена ИЗ Номенклатура)",
+        &params(&[]),
+    );
+    assert!(matches!(multi, Err(QueryError::Syntax(_))));
+
+    // Unknown field inside a FROM subquery.
+    let bad_field = execute(
+        &db,
+        "ВЫБРАТЬ * ИЗ (ВЫБРАТЬ НетПоля ИЗ Номенклатура) КАК Т",
+        &params(&[]),
+    );
+    assert!(matches!(bad_field, Err(QueryError::UnknownField(_))));
+
+    // Unclosed subquery paren.
+    let unclosed = execute(&db, "ВЫБРАТЬ * ИЗ (ВЫБРАТЬ Код ИЗ Номенклатура КАК Т", &params(&[]));
+    assert!(matches!(unclosed, Err(QueryError::Syntax(_))));
+}
