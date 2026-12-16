@@ -9,6 +9,7 @@ pub mod lexer;
 pub mod ast;
 pub mod parser;
 pub mod check;
+pub mod debug;
 pub mod interp;
 
 #[cfg(test)]
