@@ -25,8 +25,9 @@ pub use interp::{
 pub use lexer::{tokenize, Kw, Token};
 pub use parser::parse_module;
 pub use check::{
-    check_configuration, check_module, check_object_module, enclosing_handler, is_valid_module,
-    Diagnostic, ModuleDiagnostic,
+    check_configuration, check_contexts, check_module, check_object_module, enclosing_handler,
+    is_valid_module, procedure_contexts, ContextIssue, Diagnostic, ModuleDiagnostic,
+    ProcedureContext, ProcedureContextInfo,
 };
 
 /// Parse and execute a 1C module; returns printed messages and global variables.

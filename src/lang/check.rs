@@ -116,8 +116,7 @@ pub fn enclosing_handler(source: &str, line: usize) -> Option<String> {
     handler
 }
 
-fn diagnostic_from_error(error: &str) -> Diagnostic {
-    if let Some(rest) = error.strip_prefix("line ") {
+fn diagnostic_from_error(error: &str) -> Diagnostic {    if let Some(rest) = error.strip_prefix("line ") {
         if let Some((number, message)) = rest.split_once(':') {
             if let Ok(line) = number.trim().parse::<usize>() {
                 return Diagnostic {
@@ -145,6 +144,228 @@ fn diagnostic_from_error(error: &str) -> Diagnostic {
         column: 1,
         message: error.to_string(),
     }
+}
+
+/// Execution context declared by a module compilation directive
+/// (`&НаКлиенте`, `&НаСервере`, ...).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcedureContext {
+    Client,
+    Server,
+    ServerNoContext,
+    ClientAtServerNoContext,
+}
+
+impl ProcedureContext {
+    /// Parses a directive line such as `&НаСервереБезКонтекста`.
+    pub fn from_directive(line: &str) -> Option<Self> {
+        let directive = line.trim().strip_prefix('&')?.to_lowercase();
+        match directive.split_whitespace().next().unwrap_or("") {
+            "наклиенте" | "atclient" => Some(ProcedureContext::Client),
+            "насервере" | "atserver" => Some(ProcedureContext::Server),
+            "насерверебезконтекста" | "atservernocontext" => {
+                Some(ProcedureContext::ServerNoContext)
+            }
+            "наклиентенасерверебезконтекста" | "atclientatservernocontext" => {
+                Some(ProcedureContext::ClientAtServerNoContext)
+            }
+            _ => None,
+        }
+    }
+
+    /// `true` when the context may access the infobase (server code).
+    pub fn can_access_database(self) -> bool {
+        self != ProcedureContext::Client
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProcedureContext::Client => "Client",
+            ProcedureContext::Server => "Server",
+            ProcedureContext::ServerNoContext => "ServerNoContext",
+            ProcedureContext::ClientAtServerNoContext => "ClientAtServerNoContext",
+        }
+    }
+}
+
+/// A procedure/function with a declared execution context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcedureContextInfo {
+    pub name: String,
+    /// Line of the `Процедура`/`Функция` declaration (1-based).
+    pub line: usize,
+    pub context: ProcedureContext,
+}
+
+/// Returns the context of every procedure that declares one with a directive.
+pub fn procedure_contexts(source: &str) -> Vec<ProcedureContextInfo> {
+    let mut out = Vec::new();
+    let mut pending: Option<ProcedureContext> = None;
+    for (index, raw) in source.lines().enumerate() {
+        let line = index + 1;
+        if let Some(context) = ProcedureContext::from_directive(raw) {
+            pending = Some(context);
+            continue;
+        }
+        if let Some(name) = routine_name(raw, ROUTINE_START) {
+            if let Some(context) = pending.take() {
+                out.push(ProcedureContextInfo { name, line, context });
+            }
+        } else if routine_name(raw, ROUTINE_END).is_some() {
+            pending = None;
+        }
+    }
+    out
+}
+
+/// One client/server context violation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextIssue {
+    /// Enclosing procedure name.
+    pub handler: String,
+    pub line: usize,
+    pub context: ProcedureContext,
+    /// The server-only construct found in client code.
+    pub construct: String,
+    pub message: String,
+}
+
+impl fmt::Display for ContextIssue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}.{}: line {}: {}",
+            self.context.as_str(),
+            self.handler,
+            self.line,
+            self.message
+        )
+    }
+}
+
+/// Server-only constructs checked in client procedures (case-insensitive,
+/// matched outside strings and comments): infobase collections, query objects
+/// and object write/posting calls.
+const SERVER_ONLY: &[&str] = &[
+    "Справочники",
+    "Документы",
+    "Константы",
+    "РегистрыНакопления",
+    "РегистрыСведений",
+    "ПланыВидовХарактеристик",
+    "ПланыСчетов",
+    "БизнесПроцессы",
+    "Задачи",
+    "Новый Запрос",
+    ".Записать(",
+    ".Провести(",
+    ".Удалить(",
+];
+
+const ROUTINE_START: &[&str] = &["процедура", "procedure", "функция", "function"];
+const ROUTINE_END: &[&str] = &[
+    "конецпроцедуры",
+    "endprocedure",
+    "конецфункции",
+    "endfunction",
+];
+
+fn routine_name(line: &str, keywords: &[&str]) -> Option<String> {
+    let mut words = line.trim().split_whitespace();
+    let keyword = words.next()?.to_lowercase();
+    if !keywords.contains(&keyword.as_str()) {
+        return None;
+    }
+    if keyword.starts_with("конец") || keyword.starts_with("end") {
+        return Some(keyword);
+    }
+    let name = words.next()?;
+    let name = name.split('(').next().unwrap_or(name);
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+/// Checks that `&НаКлиенте` procedures do not use server-only constructs
+/// (infobase access, query objects, object writes).
+///
+/// This is a static heuristic over source text: strings and `//` comments are
+/// ignored, but constructs built dynamically (for example through `Выполнить`)
+/// are not detected. Procedures without a directive are not checked.
+pub fn check_contexts(source: &str) -> Vec<ContextIssue> {
+    let mut issues = Vec::new();
+    let mut pending: Option<ProcedureContext> = None;
+    let mut current: Option<(String, ProcedureContext)> = None;
+    let mut in_string = false;
+
+    for (index, raw) in source.lines().enumerate() {
+        let line = index + 1;
+        if let Some(context) = ProcedureContext::from_directive(raw) {
+            pending = Some(context);
+            in_string = false;
+            continue;
+        }
+        if let Some(name) = routine_name(raw, ROUTINE_START) {
+            current = pending.take().map(|context| (name, context));
+            continue;
+        }
+        if routine_name(raw, ROUTINE_END).is_some() {
+            current = None;
+            pending = None;
+            in_string = false;
+            continue;
+        }
+        let code = strip_strings_and_comments(raw, &mut in_string);
+        let Some((handler, context)) = &current else {
+            continue;
+        };
+        if context.can_access_database() {
+            continue;
+        }
+        let lower = code.to_lowercase();
+        for construct in SERVER_ONLY {
+            if lower.contains(&construct.to_lowercase()) {
+                issues.push(ContextIssue {
+                    handler: handler.clone(),
+                    line,
+                    context: *context,
+                    construct: construct.to_string(),
+                    message: format!(
+                        "`{}` is not available in the client context",
+                        construct
+                    ),
+                });
+            }
+        }
+    }
+    issues
+}
+
+/// Returns the code part of `line`, dropping string literals (tracked across
+/// lines through `in_string`) and `//` comments.
+fn strip_strings_and_comments(line: &str, in_string: &mut bool) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if *in_string {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                } else {
+                    *in_string = false;
+                }
+            }
+            continue;
+        }
+        match ch {
+            '"' => *in_string = true,
+            '/' if chars.peek() == Some(&'/') => break,
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -239,5 +460,54 @@ mod tests {
         config.objects[0].module.clear();
         assert!(check_configuration(&config).is_empty());
         assert!(check_object_module(&config.objects[0]).is_empty());
+    }
+
+    #[test]
+    fn client_procedures_cannot_use_server_constructs() {
+        let source = "&НаКлиенте\nПроцедура ПриОткрытии()\n\tСправочники.Номенклатура.ПолучитьСсылку();\n\tТекст = \"Справочники в строке\"; // Справочники в комментарии\n\tЗапрос = Новый Запрос(\"ВЫБРАТЬ 1\");\nКонецПроцедуры\n";
+        let issues = check_contexts(source);
+        assert_eq!(issues.len(), 2, "{:?}", issues);
+        assert_eq!(issues[0].handler, "ПриОткрытии");
+        assert_eq!(issues[0].line, 3);
+        assert_eq!(issues[0].context, ProcedureContext::Client);
+        assert!(issues[0].message.contains("Справочники"));
+        assert_eq!(issues[1].construct, "Новый Запрос");
+        assert_eq!(issues[1].line, 5);
+        assert!(issues[1].to_string().starts_with("Client.ПриОткрытии: line 5"));
+    }
+
+    #[test]
+    fn server_and_undeclared_procedures_are_not_checked() {
+        let source = "&НаСервере\nПроцедура ПриЗаписи()\n\tСправочники.Номенклатура.Записать();\nКонецПроцедуры\n\nПроцедура БезДирективы()\n\tСправочники.Номенклатура.Записать();\nКонецПроцедуры\n";
+        assert!(check_contexts(source).is_empty());
+    }
+
+    #[test]
+    fn multiline_strings_are_ignored_by_context_check() {
+        let source = "&НаКлиенте\nПроцедура Т()\n\tА = \"начало\nСправочники\nконец\";\nКонецПроцедуры";
+        assert!(check_contexts(source).is_empty());
+    }
+
+    #[test]
+    fn procedure_contexts_are_collected() {
+        let source = "&НаКлиенте\nПроцедура Клиент()\nКонецПроцедуры\n&НаСервереБезКонтекста\nФункция Сервер()\nКонецФункции\nПроцедура Без()\nКонецПроцедуры";
+        let contexts = procedure_contexts(source);
+        assert_eq!(contexts.len(), 2);
+        assert_eq!(
+            contexts[0],
+            ProcedureContextInfo {
+                name: "Клиент".into(),
+                line: 2,
+                context: ProcedureContext::Client,
+            }
+        );
+        assert_eq!(contexts[1].context, ProcedureContext::ServerNoContext);
+        assert!(!ProcedureContext::Client.can_access_database());
+        assert!(ProcedureContext::Server.can_access_database());
+        assert_eq!(
+            ProcedureContext::from_directive("&НаКлиентеНаСервереБезКонтекста"),
+            Some(ProcedureContext::ClientAtServerNoContext)
+        );
+        assert_eq!(ProcedureContext::from_directive("&Неизвестно"), None);
     }
 }
