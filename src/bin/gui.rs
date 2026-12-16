@@ -844,7 +844,7 @@ impl Default for App {
             .map(|p| !p.trim().is_empty())
             .unwrap_or(false);
         let save_notice = save_requested.then(|| save_copy_notice(&session, &save_copy_target()));
-        App {
+        let mut app = App {
             session,
             doc_sel: 1,
             line_sel: 0,
@@ -898,7 +898,18 @@ impl Default for App {
             tab_search: String::new(),
             tab_search_focus: false,
             save_notice,
+        };
+        // Optional startup project: CLONE1C_PROJECT=<path> opens a saved
+        // configurator project (designer mode only).
+        if app.mode_designer {
+            if let Some(p) = std::env::var("CLONE1C_PROJECT")
+                .ok()
+                .filter(|p| !p.trim().is_empty())
+            {
+                app.open_project_path(Path::new(p.trim()), 0.0);
+            }
         }
+        app
     }
 }
 
