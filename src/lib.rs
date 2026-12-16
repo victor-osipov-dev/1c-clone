@@ -6,8 +6,9 @@
 //! * [`meta`]    — configuration metadata model (catalogs, documents, registers, forms...).
 //! * [`core`]    — data engine: values, object stores, posting, registers, transactions.
 //! * [`lang`]    — 1C:Enterprise built-in language: lexer, parser, interpreter.
-//! * [`forms`]   — metadata-driven form model (no pixels; rendering lives in `ui`).
-//! * [`ui`]      — skin constants and drawing kit; screens compose kit primitives.
+//! * [`forms`]   - metadata-driven form model (no pixels; rendering lives in `ui`).
+//! * [`designer`] - configurator model (`ConfigModel`) and project file format.
+//! * [`ui`]      - skin constants and drawing kit; screens compose kit primitives.
 //! * [`app`]     — legacy compatibility layer (current enterprise model + HTTP contract);
 //!                 shrinks over time as the GUI/headless are ported onto `core`/`forms`.
 
@@ -17,8 +18,8 @@ pub mod core;
 pub mod lang;
 pub mod query;
 pub mod forms;
-pub mod ui;
 pub mod designer;
+pub mod ui;
 pub mod app;
 pub mod api;
 
