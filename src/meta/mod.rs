@@ -59,7 +59,7 @@ pub enum AttributeRole {
     Resource,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Attribute {
     pub name: String,
     pub synonym: String,
@@ -68,7 +68,7 @@ pub struct Attribute {
     pub role: AttributeRole,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TabularSection {
     pub name: String,
     pub synonym: String,
@@ -88,13 +88,13 @@ pub enum FormKind {
     Choice,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FormMeta {
     pub name: String,
     pub kind: FormKind,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MetadataObject {
     pub name: String,
     pub synonym: String,
@@ -126,7 +126,7 @@ impl MetadataObject {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Configuration {
     pub name: String,
     pub synonym: String,
