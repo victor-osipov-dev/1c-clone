@@ -10,7 +10,8 @@ use clone1c_rust::apply_config::ApplyReport;
 use clone1c_rust::core::Value;
 use clone1c_rust::designer::editor;
 use clone1c_rust::designer::model::{
-    AttrDef, ConfigModel, FormKind as DFormKind, ObjectRef, TabularDef, TypeDef as DType,
+    AccKind, AttrDef, ConfigModel, FormKind as DFormKind, ModelError, ObjectRef, TabularDef,
+    TypeDef as DType,
 };
 use clone1c_rust::designer::project::{default_recent_path, Project, RecentProjects};
 use clone1c_rust::meta::config_edit::rewrite_configuration_in_file;
@@ -573,6 +574,210 @@ fn unique_name(base: &str, taken: &[String]) -> String {
         }
     }
     base.to_string()
+}
+
+// ---- creating and deleting metadata objects ---------------------------------
+/// Metadata object kinds the configuration tree can create.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NewObjectKind {
+    Catalog,
+    Document,
+    AccumulationRegister,
+    InformationRegister,
+}
+
+impl NewObjectKind {
+    /// Menu order of the create commands (the tree's branch order).
+    const ALL: [NewObjectKind; 4] = [
+        NewObjectKind::Catalog,
+        NewObjectKind::Document,
+        NewObjectKind::AccumulationRegister,
+        NewObjectKind::InformationRegister,
+    ];
+
+    fn object_kind(self) -> ObjectKind {
+        match self {
+            NewObjectKind::Catalog => ObjectKind::Catalog,
+            NewObjectKind::Document => ObjectKind::Document,
+            NewObjectKind::AccumulationRegister => ObjectKind::AccumulationRegister,
+            NewObjectKind::InformationRegister => ObjectKind::InformationRegister,
+        }
+    }
+
+    /// 1C-style default name prefix of a new object (`Справочник1`, ...).
+    fn base_name(self) -> &'static str {
+        match self {
+            NewObjectKind::Catalog => "Справочник",
+            NewObjectKind::Document => "Документ",
+            NewObjectKind::AccumulationRegister => "РегистрНакопления",
+            NewObjectKind::InformationRegister => "РегистрСведений",
+        }
+    }
+
+    fn menu_label(self) -> &'static str {
+        match self {
+            NewObjectKind::Catalog => "Добавить справочник",
+            NewObjectKind::Document => "Добавить документ",
+            NewObjectKind::AccumulationRegister => "Добавить регистр накопления",
+            NewObjectKind::InformationRegister => "Добавить регистр сведений",
+        }
+    }
+
+    fn branch(self) -> &'static str {
+        object_kind_branch(&self.object_kind())
+    }
+
+    /// Names already used by this kind in the model: a default name must not
+    /// collide with them.
+    fn taken_names(self, model: &ConfigModel) -> Vec<String> {
+        match self {
+            NewObjectKind::Catalog => model.catalogs.iter().map(|c| c.name.clone()).collect(),
+            NewObjectKind::Document => model.documents.iter().map(|d| d.name.clone()).collect(),
+            NewObjectKind::AccumulationRegister => model
+                .accumulation_registers
+                .iter()
+                .map(|r| r.name.clone())
+                .collect(),
+            NewObjectKind::InformationRegister => model
+                .information_registers
+                .iter()
+                .map(|r| r.name.clone())
+                .collect(),
+        }
+    }
+}
+
+/// Add a new object of `kind`; the name doubles as synonym, like the default
+/// 1C does for a freshly created metadata object.
+fn add_object(model: &mut ConfigModel, kind: NewObjectKind, name: &str) -> Result<(), ModelError> {
+    match kind {
+        NewObjectKind::Catalog => model.add_catalog(name, name),
+        NewObjectKind::Document => model.add_document(name, name),
+        NewObjectKind::AccumulationRegister => {
+            model.add_accumulation_register(name, name, AccKind::Balances)
+        }
+        NewObjectKind::InformationRegister => model.add_information_register(name, name, false),
+    }
+}
+
+/// Remove an object (with all its attributes, tabular sections and forms).
+fn remove_object(
+    model: &mut ConfigModel,
+    kind: &ObjectKind,
+    name: &str,
+) -> Result<(), ModelError> {
+    match kind {
+        ObjectKind::Catalog => model.remove_catalog(name),
+        ObjectKind::Document => model.remove_document(name),
+        ObjectKind::AccumulationRegister => model.remove_accumulation_register(name),
+        ObjectKind::InformationRegister => model.remove_information_register(name),
+        // Kinds the editable model does not hold cannot be removed here.
+        _ => Err(ModelError::NotFound {
+            kind: "object",
+            name: name.to_string(),
+        }),
+    }
+}
+
+/// Tree key of a newly created object and the expansion keys that reveal it
+/// (root, its branch and the object itself).
+fn created_object_keys(kind: NewObjectKind, name: &str) -> (String, Vec<String>) {
+    let key = format!("obj:{}", name);
+    (
+        key.clone(),
+        vec!["root".to_string(), format!("folder:{}", kind.branch()), key],
+    )
+}
+
+/// Question of the delete confirmation.
+fn delete_object_prompt(kind: &ObjectKind, name: &str) -> String {
+    format!("Удалить {} {}?", object_kind_label(kind).to_lowercase(), name)
+}
+
+/// Metadata object addressed by a tree key, when the key is the object row
+/// itself (child rows have their own delete buttons).
+fn selected_object(model: &ConfigModel, key: &str) -> Option<(ObjectKind, String)> {
+    let name = key.strip_prefix("obj:")?;
+    if name.contains(':') {
+        return None;
+    }
+    if model.catalog(name).is_some() {
+        Some((ObjectKind::Catalog, name.to_string()))
+    } else if model.document(name).is_some() {
+        Some((ObjectKind::Document, name.to_string()))
+    } else if model.accumulation_register(name).is_some() {
+        Some((ObjectKind::AccumulationRegister, name.to_string()))
+    } else if model.information_register(name).is_some() {
+        Some((ObjectKind::InformationRegister, name.to_string()))
+    } else {
+        None
+    }
+}
+
+/// Command of the «Действия» menu.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum DesignerAction {
+    Add(NewObjectKind),
+    Delete,
+}
+
+enum DesignerMenuRow {
+    Sep,
+    Action(DesignerAction, &'static str, bool),
+}
+
+/// Rows of the «Действия» menu of the configuration tree. `can_delete` is
+/// false unless an object row is selected.
+fn designer_action_rows(can_delete: bool) -> Vec<DesignerMenuRow> {
+    let mut rows: Vec<DesignerMenuRow> = NewObjectKind::ALL
+        .iter()
+        .map(|k| DesignerMenuRow::Action(DesignerAction::Add(*k), k.menu_label(), true))
+        .collect();
+    rows.push(DesignerMenuRow::Sep);
+    rows.push(DesignerMenuRow::Action(
+        DesignerAction::Delete,
+        "Удалить объект",
+        can_delete,
+    ));
+    rows
+}
+
+fn designer_menu_height(rows: &[DesignerMenuRow]) -> f32 {
+    rows.iter()
+        .map(|row| match row {
+            DesignerMenuRow::Sep => MENU_SEP_H,
+            DesignerMenuRow::Action(..) => MENU_ROW_H,
+        })
+        .sum()
+}
+
+const DESIGNER_ACTIONS_MENU_W: f32 = 240.0;
+
+/// Clickable «Действия» label (with its dropdown arrow) in the panel band.
+fn designer_actions_btn_rect(x: f32, y: f32) -> egui::Rect {
+    egui::Rect::from_min_size(
+        egui::pos2(x, y + designer_skin::ACTIONS_Y),
+        egui::vec2(64.0, designer_skin::ACTIONS_H),
+    )
+}
+
+/// Clickable "+" button of the panel band (opens the same create menu).
+fn designer_actions_add_rect(x: f32, y: f32) -> egui::Rect {
+    egui::Rect::from_min_size(
+        egui::pos2(x + 66.0, y + designer_skin::ACTIONS_Y),
+        egui::vec2(24.0, designer_skin::ACTIONS_H),
+    )
+}
+
+fn designer_actions_menu_rect(x: f32, y: f32) -> egui::Rect {
+    let rows = designer_action_rows(false);
+    egui::Rect::from_min_size(
+        egui::pos2(
+            x + 4.0,
+            y + designer_skin::ACTIONS_Y + designer_skin::ACTIONS_H,
+        ),
+        egui::vec2(DESIGNER_ACTIONS_MENU_W, designer_menu_height(&rows) + 4.0),
+    )
 }
 
 /// Height of one properties row (module editors take several lines).
@@ -1253,6 +1458,10 @@ struct App {
     designer_kind_menu: Option<String>,
     /// Inline warning of the last edit: (tree node key, message).
     designer_warning: Option<(String, String)>,
+    /// «Действия» menu of the configuration tree is open.
+    designer_actions_menu: bool,
+    /// Object pending deletion confirmation: (kind, name).
+    designer_delete: Option<(ObjectKind, String)>,
     // Configurator project (lazily built from the session configuration)
     project: Option<Project>,
     recent: RecentProjects,
@@ -1384,6 +1593,8 @@ impl Default for App {
             designer_type_menu: None,
             designer_kind_menu: None,
             designer_warning: None,
+            designer_actions_menu: false,
+            designer_delete: None,
             project: None,
             recent: RecentProjects::new(),
             recent_loaded: false,
@@ -2569,21 +2780,158 @@ impl App {
     }
 
     /// Rebuild the session configuration from the project model, keeping the
-    /// object kinds the editable model does not represent (registers, reports,
-    /// enumerations, ...) so the tree does not lose them after an edit.
+    /// object kinds the editable model does not represent (reports,
+    /// enumerations, constants, data processors) so the tree does not lose
+    /// them after an edit.
     fn refresh_project_view(&mut self) {
         let Some(project) = self.project.as_ref() else {
             return;
         };
         let mut cfg = project.model.to_configuration();
         for obj in &self.session.db.config.objects {
-            if !matches!(obj.kind, ObjectKind::Catalog | ObjectKind::Document) {
+            if !matches!(
+                obj.kind,
+                ObjectKind::Catalog
+                    | ObjectKind::Document
+                    | ObjectKind::AccumulationRegister
+                    | ObjectKind::InformationRegister
+            ) {
                 cfg.objects.push(obj.clone());
             }
         }
         cfg.version = self.session.db.config.version.clone();
         cfg.subsystems = self.session.db.config.subsystems.clone();
         self.session.db.config = cfg;
+    }
+
+    /// Metadata object under the selected tree row, when the row is the
+    /// object itself (child rows have their own delete buttons).
+    fn selected_designer_object(&self) -> Option<(ObjectKind, String)> {
+        selected_object(&self.project.as_ref()?.model, &self.designer_sel)
+    }
+
+    /// Action under the pointer in the «Действия» menu (disabled rows and
+    /// separators return `None`, the menu stays open for them).
+    fn designer_action_at(
+        &self,
+        pos: egui::Pos2,
+        rect: egui::Rect,
+    ) -> Option<DesignerAction> {
+        if !rect.contains(pos) {
+            return None;
+        }
+        let mut top = rect.top() + 2.0;
+        for row in designer_action_rows(self.selected_designer_object().is_some()) {
+            let height = match row {
+                DesignerMenuRow::Sep => MENU_SEP_H,
+                DesignerMenuRow::Action(..) => MENU_ROW_H,
+            };
+            let row_rect = egui::Rect::from_min_size(
+                egui::pos2(rect.left(), top),
+                egui::vec2(rect.width(), height),
+            );
+            if row_rect.contains(pos) {
+                return match row {
+                    DesignerMenuRow::Action(action, _, true) => Some(action),
+                    _ => None,
+                };
+            }
+            top += height;
+        }
+        None
+    }
+
+    fn run_designer_action(&mut self, action: DesignerAction, now: f64) {
+        match action {
+            DesignerAction::Add(kind) => self.add_designer_object(kind, now),
+            DesignerAction::Delete => self.request_delete_designer_object(now),
+        }
+    }
+
+    /// Create an object with a free default name, reveal and select it.
+    fn add_designer_object(&mut self, kind: NewObjectKind, now: f64) {
+        if self.project.is_none() {
+            self.notify("Нет открытого проекта", now);
+            return;
+        }
+        let (name, result) = {
+            let project = self.project.as_mut().unwrap();
+            let name = unique_name(kind.base_name(), &kind.taken_names(&project.model));
+            let result = add_object(&mut project.model, kind, &name);
+            if result.is_ok() {
+                project.mark_dirty();
+            }
+            (name, result)
+        };
+        match result {
+            Ok(()) => {
+                self.refresh_project_view();
+                let (key, expand) = created_object_keys(kind, &name);
+                self.designer_expanded.extend(expand);
+                self.designer_actions_menu = false;
+                self.select_node(key);
+                self.notify(
+                    format!(
+                        "Добавлен {} {}",
+                        object_kind_label(&kind.object_kind()).to_lowercase(),
+                        name
+                    ),
+                    now,
+                );
+            }
+            Err(e) => self.notify(format!("Не удалось добавить объект: {}", e), now),
+        }
+    }
+
+    fn request_delete_designer_object(&mut self, now: f64) {
+        match self.selected_designer_object() {
+            Some((kind, name)) => {
+                self.designer_actions_menu = false;
+                self.designer_delete = Some((kind, name));
+            }
+            None => self.notify("Выберите объект в дереве конфигурации", now),
+        }
+    }
+
+    /// Remove the confirmed object and move the selection to its branch.
+    fn delete_designer_object(&mut self, kind: ObjectKind, name: String, now: f64) {
+        if self.project.is_none() {
+            self.notify("Нет открытого проекта", now);
+            return;
+        }
+        let result = {
+            let project = self.project.as_mut().unwrap();
+            let result = remove_object(&mut project.model, &kind, &name);
+            if result.is_ok() {
+                project.mark_dirty();
+            }
+            result
+        };
+        match result {
+            Ok(()) => {
+                self.refresh_project_view();
+                let branch = format!("folder:{}", object_kind_branch(&kind));
+                let branch_has_rows = self.session.db.config.objects.iter().any(|o| o.kind == kind);
+                self.designer_sel = if branch_has_rows { branch } else { "root".into() };
+                self.designer_props = None;
+                self.props_scroll = 0.0;
+                self.designer_focus = None;
+                self.designer_edit.clear();
+                self.designer_type_menu = None;
+                self.designer_kind_menu = None;
+                self.designer_warning = None;
+                // Drop the expansion state that pointed into the removed object.
+                let prefix = format!("obj:{}", name);
+                let child_prefix = format!("{}:", prefix);
+                self.designer_expanded
+                    .retain(|k| k != &prefix && !k.starts_with(&child_prefix));
+                self.notify(
+                    format!("Удалён {} {}", object_kind_label(&kind).to_lowercase(), name),
+                    now,
+                );
+            }
+            Err(e) => self.notify(format!("Не удалось удалить объект: {}", e), now),
+        }
     }
 
     fn expand_for(&mut self, target: &NodeTarget) {
@@ -3547,6 +3895,8 @@ impl App {
         self.designer_type_menu = None;
         self.designer_kind_menu = None;
         self.designer_warning = None;
+        self.designer_actions_menu = false;
+        self.designer_delete = None;
     }
 
     fn open_project_path(&mut self, path: &Path, now: f64) {
@@ -4117,6 +4467,123 @@ impl App {
         );
     }
 
+    /// Measured-style «Действия» menu of the configuration tree (same white
+    /// menu, #A0A0A0 border and 29px rows as the project menu).
+    fn draw_designer_actions_menu(
+        &self,
+        p: &egui::Painter,
+        x: f32,
+        y: f32,
+        pointer: Option<egui::Pos2>,
+    ) {
+        let rect = designer_actions_menu_rect(x, y);
+        p.rect_filled(rect, 0.0, egui::Color32::WHITE);
+        p.rect_stroke(
+            rect,
+            0.0,
+            egui::Stroke::new(1.0, MENU_BORDER),
+            egui::StrokeKind::Inside,
+        );
+        let mut top = rect.top() + 2.0;
+        for row in designer_action_rows(self.selected_designer_object().is_some()) {
+            match row {
+                DesignerMenuRow::Sep => {
+                    p.line_segment(
+                        [
+                            egui::pos2(rect.left() + 4.0, top + MENU_SEP_H / 2.0),
+                            egui::pos2(rect.right() - 4.0, top + MENU_SEP_H / 2.0),
+                        ],
+                        egui::Stroke::new(1.0, MENU_SEP),
+                    );
+                    top += MENU_SEP_H;
+                }
+                DesignerMenuRow::Action(_, label, enabled) => {
+                    let row_rect = egui::Rect::from_min_size(
+                        egui::pos2(rect.left(), top),
+                        egui::vec2(rect.width(), MENU_ROW_H),
+                    );
+                    if enabled
+                        && pointer.map(|pt| row_rect.contains(pt)).unwrap_or(false)
+                    {
+                        p.rect_filled(row_rect, 0.0, SEL_FILL);
+                    }
+                    let color = if enabled {
+                        egui::Color32::BLACK
+                    } else {
+                        MENU_DISABLED
+                    };
+                    text(p, rect.left() + 8.0, top + 6.0, label, 13.0, color);
+                    top += MENU_ROW_H;
+                }
+            }
+        }
+    }
+
+    /// Measured-style confirmation before deleting an object (same 340x150
+    /// dialog and Да/Нет/Отмена buttons as the apply confirmation).
+    fn draw_designer_delete_confirm(
+        &self,
+        p: &egui::Painter,
+        x: f32,
+        y: f32,
+        w: f32,
+        bottom: f32,
+        kind: &ObjectKind,
+        name: &str,
+    ) {
+        let r = apply_confirm_rects(egui::pos2(x, y), w, bottom - y);
+        p.rect_filled(r.dlg, 0.0, egui::Color32::WHITE);
+        p.rect_stroke(
+            r.dlg,
+            0.0,
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(0xA5, 0xA5, 0xA5)),
+            egui::StrokeKind::Inside,
+        );
+        text(
+            p,
+            r.dlg.left() + 16.0,
+            r.dlg.top() + 22.0,
+            "Удаление объекта",
+            13.0,
+            egui::Color32::BLACK,
+        );
+        text(
+            p,
+            r.dlg.left() + 16.0,
+            r.dlg.top() + 44.0,
+            &delete_object_prompt(kind, name),
+            12.0,
+            MENU_HINT,
+        );
+        text(
+            p,
+            r.dlg.left() + 16.0,
+            r.dlg.top() + 64.0,
+            "Реквизиты и формы объекта тоже будут удалены.",
+            11.0,
+            MENU_HINT,
+        );
+        p.rect_stroke(
+            egui::Rect::from_min_size(
+                egui::pos2(r.yes.left() - 3.0, r.yes.top() - 3.0),
+                egui::vec2(r.yes.width() + 6.0, r.yes.height() + 6.0),
+            ),
+            0.0,
+            egui::Stroke::new(1.0, FOCUS_YELLOW),
+            egui::StrokeKind::Inside,
+        );
+        btn(
+            p,
+            r.yes,
+            "Да",
+            egui::Color32::from_rgb(0xFC, 0xE4, 0x1E),
+            egui::Color32::from_rgb(0xAA, 0x96, 0x00),
+            false,
+        );
+        btn(p, r.no, "Нет", egui::Color32::WHITE, BTN_BORDER, false);
+        btn(p, r.cancel, "Отмена", egui::Color32::WHITE, BTN_BORDER, false);
+    }
+
     /// Measured-style confirmation before applying the configuration
     /// (same 340x150 white dialog, #A5A5A5 border and Да/Нет/Отмена buttons as
     /// the close confirmation).
@@ -4228,6 +4695,20 @@ impl App {
     }
 
     fn handle_project_keys(&mut self, ctx: &egui::Context, now: f64) {
+        // Delete confirmation and the «Действия» menu are modal: Esc closes
+        // them, all other keys are ignored (clicks are the primary way).
+        if self.designer_delete.is_some() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.designer_delete = None;
+            }
+            return;
+        }
+        if self.designer_actions_menu {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.designer_actions_menu = false;
+            }
+            return;
+        }
         // Apply confirmation is modal: Esc = Отмена (the click buttons are the
         // primary way; this matches the path prompt, unlike the live-tested
         // close confirmation that ignores Esc).
@@ -4431,6 +4912,9 @@ impl App {
 
         // beige client area with dividers, then the left tree panel chrome
         designer_skin::draw_client(p, x, y, w, client_bottom);
+        if self.designer_actions_menu {
+            p.rect_filled(designer_actions_btn_rect(x, y), 0.0, SEL_FILL);
+        }
         designer_skin::draw_panel_chrome(ctx, p, x, y, client_bottom);
 
         // tree rows (clipped to the white list area inside the panel frame)
@@ -4617,6 +5101,12 @@ impl App {
         if self.apply_confirm {
             self.draw_apply_confirm(p, x, y, w, bottom);
         }
+        if self.designer_actions_menu {
+            self.draw_designer_actions_menu(p, x, y, pointer);
+        }
+        if let Some((kind, name)) = &self.designer_delete {
+            self.draw_designer_delete_confirm(p, x, y, w, bottom, kind, name);
+        }
 
         // Notice line in the status bar (saved/opened/error), 4 s.
         if let Some((message, at)) = self.project_notice.clone() {
@@ -4634,7 +5124,23 @@ impl App {
         // and the properties panel.
         if clicked {
             if let Some(pos) = pointer {
-                if self.apply_confirm {
+                if let Some((kind, name)) = self.designer_delete.clone() {
+                    let r = apply_confirm_rects(egui::pos2(x, y), w, bottom - y);
+                    if r.yes.contains(pos) {
+                        self.designer_delete = None;
+                        self.delete_designer_object(kind, name, now);
+                    } else if r.no.contains(pos) || r.cancel.contains(pos) {
+                        self.designer_delete = None;
+                    }
+                } else if self.designer_actions_menu {
+                    let menu_rect = designer_actions_menu_rect(x, y);
+                    if let Some(action) = self.designer_action_at(pos, menu_rect) {
+                        self.designer_actions_menu = false;
+                        self.run_designer_action(action, now);
+                    } else if !menu_rect.contains(pos) {
+                        self.designer_actions_menu = false;
+                    }
+                } else if self.apply_confirm {
                     let r = apply_confirm_rects(egui::pos2(x, y), w, bottom - y);
                     if r.merge.contains(pos) {
                         self.apply_mode = ApplyMode::Merge;
@@ -4662,8 +5168,16 @@ impl App {
                         // outside the rows (including the «Файл» label) closes
                         self.file_menu_open = false;
                     }
+                } else if designer_actions_btn_rect(x, y).contains(pos)
+                    || designer_actions_add_rect(x, y).contains(pos)
+                {
+                    if self.try_commit_focus(now) {
+                        self.designer_actions_menu = true;
+                        self.file_menu_open = false;
+                    }
                 } else if file_menu_btn.contains(pos) {
                     self.file_menu_open = true;
+                    self.designer_actions_menu = false;
                 } else if self.editor_open {
                     // modal-ish: only editor interactions (close / page select)
                     if ed_close.contains(pos) || ed_btn_close.contains(pos) {
@@ -6640,6 +7154,163 @@ mod tests {
         let other = form_kind_choices(&DFormKind::Other("wizard".into()));
         assert_eq!(other.len(), 4);
         assert_eq!(other.last(), Some(&DFormKind::Other("wizard".into())));
+    }
+
+    // -- creating and deleting metadata objects ------------------------------
+
+    fn next_name(kind: NewObjectKind, model: &ConfigModel) -> String {
+        unique_name(kind.base_name(), &kind.taken_names(model))
+    }
+
+    #[test]
+    fn new_object_default_names_skip_taken_names_per_kind() {
+        let mut model = ConfigModel::new("М", "М");
+        assert_eq!(next_name(NewObjectKind::Catalog, &model), "Справочник1");
+        model.add_catalog("Справочник1", "").unwrap();
+        assert_eq!(next_name(NewObjectKind::Catalog, &model), "Справочник2");
+        // Other kinds keep their own prefix and numbering.
+        assert_eq!(next_name(NewObjectKind::Document, &model), "Документ1");
+        assert_eq!(
+            next_name(NewObjectKind::AccumulationRegister, &model),
+            "РегистрНакопления1"
+        );
+        assert_eq!(
+            next_name(NewObjectKind::InformationRegister, &model),
+            "РегистрСведений1"
+        );
+    }
+
+    #[test]
+    fn add_object_fills_the_matching_collection_with_defaults() {
+        let mut model = ConfigModel::new("М", "М");
+        add_object(&mut model, NewObjectKind::Catalog, "Справочник1").unwrap();
+        add_object(&mut model, NewObjectKind::Document, "Документ1").unwrap();
+        add_object(
+            &mut model,
+            NewObjectKind::AccumulationRegister,
+            "РегистрНакопления1",
+        )
+        .unwrap();
+        add_object(
+            &mut model,
+            NewObjectKind::InformationRegister,
+            "РегистрСведений1",
+        )
+        .unwrap();
+        assert_eq!(model.catalog("Справочник1").unwrap().synonym, "Справочник1");
+        assert_eq!(
+            model
+                .accumulation_register("РегистрНакопления1")
+                .unwrap()
+                .kind,
+            AccKind::Balances
+        );
+        assert!(!model
+            .information_register("РегистрСведений1")
+            .unwrap()
+            .periodic);
+        assert_eq!(model_object_count(&model), 4);
+        // A duplicate name is rejected by the model and reported to the GUI.
+        assert!(matches!(
+            add_object(&mut model, NewObjectKind::Catalog, "Справочник1"),
+            Err(ModelError::DuplicateName { .. })
+        ));
+    }
+
+    #[test]
+    fn new_object_is_revealed_and_selected() {
+        let (key, expand) = created_object_keys(NewObjectKind::Document, "Документ1");
+        assert_eq!(key, "obj:Документ1");
+        assert_eq!(
+            expand,
+            vec![
+                "root".to_string(),
+                "folder:Документы".to_string(),
+                "obj:Документ1".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn remove_object_drops_it_with_its_children() {
+        use clone1c_rust::designer::model::FormDef;
+        let mut model = ConfigModel::new("М", "М");
+        model.add_catalog("Справочник1", "Справочник1").unwrap();
+        let object = ObjectRef::catalog("Справочник1");
+        model
+            .add_attribute(&object, AttrDef::new("Реквизит1", "", DType::String))
+            .unwrap();
+        model
+            .add_form(&object, FormDef::new("Форма1", "", DFormKind::Item))
+            .unwrap();
+        model.add_document("Документ1", "Документ1").unwrap();
+
+        remove_object(&mut model, &ObjectKind::Catalog, "Справочник1").unwrap();
+        assert!(model.catalog("Справочник1").is_none());
+        assert!(model.document("Документ1").is_some());
+        // Removing it again reports the missing object.
+        assert!(matches!(
+            remove_object(&mut model, &ObjectKind::Catalog, "Справочник1"),
+            Err(ModelError::NotFound { .. })
+        ));
+        // Kinds outside the editable model are not removable.
+        assert!(remove_object(&mut model, &ObjectKind::Report, "Отчет1").is_err());
+    }
+
+    #[test]
+    fn selected_object_only_resolves_object_rows() {
+        let mut model = ConfigModel::new("М", "М");
+        model.add_catalog("Справочник1", "").unwrap();
+        model.add_information_register("РегистрСведений1", "", false).unwrap();
+        assert_eq!(
+            selected_object(&model, "obj:Справочник1"),
+            Some((ObjectKind::Catalog, "Справочник1".into()))
+        );
+        assert_eq!(
+            selected_object(&model, "obj:РегистрСведений1"),
+            Some((ObjectKind::InformationRegister, "РегистрСведений1".into()))
+        );
+        // Child rows and branch/root rows are not deletable objects.
+        assert_eq!(selected_object(&model, "obj:Справочник1:attr:Реквизит1"), None);
+        assert_eq!(selected_object(&model, "folder:Справочники"), None);
+        assert_eq!(selected_object(&model, "root"), None);
+        assert_eq!(selected_object(&model, "obj:НетТакого"), None);
+    }
+
+    #[test]
+    fn delete_prompt_names_the_kind_and_object() {
+        assert_eq!(
+            delete_object_prompt(&ObjectKind::Catalog, "Номенклатура"),
+            "Удалить справочник Номенклатура?"
+        );
+        assert_eq!(
+            delete_object_prompt(&ObjectKind::InformationRegister, "Курсы"),
+            "Удалить регистр сведений Курсы?"
+        );
+    }
+
+    #[test]
+    fn actions_menu_enables_delete_only_for_a_selected_object() {
+        let rows = designer_action_rows(false);
+        // Four create commands, a separator and the delete command.
+        assert_eq!(rows.len(), 6);
+        assert!(matches!(
+            rows.last(),
+            Some(DesignerMenuRow::Action(DesignerAction::Delete, _, false))
+        ));
+        let rows = designer_action_rows(true);
+        assert!(matches!(
+            rows.last(),
+            Some(DesignerMenuRow::Action(DesignerAction::Delete, _, true))
+        ));
+        let adds: Vec<NewObjectKind> = rows
+            .iter()
+            .filter_map(|row| match row {
+                DesignerMenuRow::Action(DesignerAction::Add(kind), _, true) => Some(*kind),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(adds, NewObjectKind::ALL.to_vec());
     }
 }
 
