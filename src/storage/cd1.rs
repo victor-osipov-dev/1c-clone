@@ -391,33 +391,7 @@ impl Cd1File {
     }
 
     fn read_root_blob(&self, offset: usize) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
-        let mut pos = offset;
-        for _ in 0..1_000_000 {
-            let start = pos
-                .checked_mul(BLOB_CHUNK)
-                .ok_or(Cd1Error::Truncated)?;
-            let end = start + BLOB_CHUNK;
-            if end > self.root_obj.len() {
-                return Err(Cd1Error::Truncated);
-            }
-            let block = &self.root_obj[start..end];
-            let next = u32::from_le_bytes([block[0], block[1], block[2], block[3]]);
-            let size = i16::from_le_bytes([block[4], block[5]]);
-            if size < 0 {
-                return Err(Cd1Error::BadValue("negative blob chunk size".into()));
-            }
-            let size = size as usize;
-            if 6 + size > block.len() {
-                return Err(Cd1Error::Truncated);
-            }
-            out.extend_from_slice(&block[6..6 + size]);
-            if next == 0 {
-                return Ok(out);
-            }
-            pos = next as usize;
-        }
-        Err(Cd1Error::BadValue("blob chain too long".into()))
+        read_blob_chain(&self.root_obj, offset)
     }
 
     fn read_root(&mut self) -> Result<()> {
@@ -624,6 +598,61 @@ fn read_object_from(data: &[u8], page_size: u32, page_num: u32) -> Result<Vec<u8
     }
     out.truncate(length);
     Ok(out)
+}
+
+/// Payload bytes of one 256-byte blob chunk (`next:u32, size:i16, data[250]`).
+const BLOB_PAYLOAD: usize = BLOB_CHUNK - 6;
+
+/// Follow a `next/size` chunk chain of a blob object starting at `offset`
+/// (chunk units) and return the concatenated payload.
+fn read_blob_chain(obj: &[u8], offset: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = offset;
+    for _ in 0..1_000_000 {
+        let start = pos.checked_mul(BLOB_CHUNK).ok_or(Cd1Error::Truncated)?;
+        let end = start + BLOB_CHUNK;
+        if end > obj.len() {
+            return Err(Cd1Error::Truncated);
+        }
+        let block = &obj[start..end];
+        let next = u32::from_le_bytes([block[0], block[1], block[2], block[3]]);
+        let size = i16::from_le_bytes([block[4], block[5]]);
+        if size < 0 {
+            return Err(Cd1Error::BadValue("negative blob chunk size".into()));
+        }
+        let size = size as usize;
+        if 6 + size > block.len() {
+            return Err(Cd1Error::Truncated);
+        }
+        out.extend_from_slice(&block[6..6 + size]);
+        if next == 0 {
+            return Ok(out);
+        }
+        pos = next as usize;
+    }
+    Err(Cd1Error::BadValue("blob chain too long".into()))
+}
+
+/// Write `payload` as a chunk chain of a blob object at `offset` (chunk
+/// units), growing `obj` with zero chunks as needed.
+fn write_blob_chain(obj: &mut Vec<u8>, offset: usize, payload: &[u8]) {
+    let chunks = payload.len().div_ceil(BLOB_PAYLOAD).max(1);
+    let end = (offset + chunks) * BLOB_CHUNK;
+    if obj.len() < end {
+        obj.resize(end, 0);
+    }
+    for c in 0..chunks {
+        let base = (offset + c) * BLOB_CHUNK;
+        let next = if c + 1 < chunks {
+            (offset + c + 1) as u32
+        } else {
+            0
+        };
+        let part = &payload[(c * BLOB_PAYLOAD).min(payload.len())..((c + 1) * BLOB_PAYLOAD).min(payload.len())];
+        obj[base..base + 4].copy_from_slice(&next.to_le_bytes());
+        obj[base + 4..base + 6].copy_from_slice(&(part.len() as i16).to_le_bytes());
+        obj[base + 6..base + 6 + part.len()].copy_from_slice(part);
+    }
 }
 
 /// Page signature of a reclaimed page (as found in real infobases: the
@@ -888,6 +917,140 @@ impl Cd1Writer {
         self.write_object(table.data_page, &content)
     }
 
+    // -- creating tables ----------------------------------------------------
+    //
+    // Research notes on the root object (page 2):
+    // * the root object is a plain byte blob; its chunk 0 is unused (zero in
+    //   both the demo infobase and the synthetic test files), chunk 1 starts
+    //   the *directory* chain `next:u32, size:i16, data[250]`;
+    // * the directory payload is `locale[32]`, `tables_count:i32`, then one
+    //   `i32` chunk offset per table description (offsets are in 256-byte
+    //   chunk units and may appear in any order - the demo base stores its
+    //   second directory chunk at offset 110 while descriptions start at 2);
+    // * every table description is itself a chunk chain in the same root
+    //   object, holding the UTF-8 text `{"NAME",0,{"Fields",...},{"Indexes"...},
+    //   {"Recordlock",...},{"Files",data_page,blob_page,index_page}}`;
+    // * there is no explicit "free space" bookkeeping inside the root object:
+    //   a description simply starts on the next free 256-byte chunk, and the
+    //   whole object is rewritten as a unit. Growth of the root object is
+    //   handled by [`Cd1Writer::write_object`], which reuses the object's own
+    //   pages, then free pages, then appends at EOF.
+    //
+    // A new table therefore gets its own data and blob object pages and a new
+    // description chunk chain; the directory is rebuilt (locale and existing
+    // description bytes are copied verbatim, only the offsets change) and the
+    // root object is written back through the normal page machinery.
+
+    /// Take `count` pages from the free list, or append them at EOF.
+    fn alloc_pages(&mut self, count: usize) -> Result<Vec<u32>> {
+        let mut out = Vec::with_capacity(count);
+        while out.len() < count {
+            match self.free_pages.pop() {
+                Some(p) => out.push(p),
+                None => {
+                    let need = count - out.len();
+                    out.extend(self.append_pages(need)?);
+                }
+            }
+        }
+        self.sync_free_count();
+        for &p in &out {
+            self.page_mut(p)?.fill(0);
+        }
+        Ok(out)
+    }
+
+    /// Turn `page` into an empty FAT level 0 object header (`1C FD`, length 0).
+    fn init_object_page(&mut self, page: u32) -> Result<()> {
+        let p = self.page_mut(page)?;
+        p.fill(0);
+        p[0] = 0x1C;
+        p[1] = 0xFD;
+        // FAT level 0 (u16 @2), object length 0 (u64 @16), no FAT entries.
+        Ok(())
+    }
+
+    /// Create a new empty table called `name` and return its description.
+    ///
+    /// The table gets the default schema `_IDRREF B(16)`, `_MARKED L`,
+    /// `_VALUE NVC(100)` (row length 220, byte 0 is the row state marker), a
+    /// fresh data object and a fresh blob object. Duplicate names are
+    /// rejected case-insensitively, matching [`Cd1File::table`].
+    pub fn create_table(&mut self, name: &str) -> Result<Cd1Table> {
+        if name.is_empty() {
+            return Err(Cd1Error::BadValue("table name is empty".into()));
+        }
+        if name.chars().any(|c| c == '"' || c.is_control()) {
+            return Err(Cd1Error::BadValue(format!(
+                "table name {:?} contains a quote or control character",
+                name
+            )));
+        }
+        let root = self.read_object(ROOT_OBJECT_PAGE as u32)?;
+        let dir = read_blob_chain(&root, 1)?;
+        if dir.len() < 36 {
+            return Err(Cd1Error::Truncated);
+        }
+        let mut locale = [0u8; 32];
+        locale.copy_from_slice(&dir[..32]);
+        let count = i32::from_le_bytes([dir[32], dir[33], dir[34], dir[35]]);
+        if count < 0 || count as usize > 100_000 {
+            return Err(Cd1Error::BadValue(format!("bad table count {}", count)));
+        }
+        if dir.len() < 36 + count as usize * 4 {
+            return Err(Cd1Error::Truncated);
+        }
+        let mut descriptions = Vec::with_capacity(count as usize + 1);
+        for i in 0..count as usize {
+            let o = 36 + i * 4;
+            let off =
+                i32::from_le_bytes([dir[o], dir[o + 1], dir[o + 2], dir[o + 3]]) as usize;
+            let raw = read_blob_chain(&root, off)?;
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            let table = Cd1Table::parse(&text)?;
+            if table.name.eq_ignore_ascii_case(name) {
+                return Err(Cd1Error::BadValue(format!(
+                    "table {} already exists",
+                    table.name
+                )));
+            }
+            descriptions.push(raw);
+        }
+
+        let pages = self.alloc_pages(2)?;
+        let (data_page, blob_page) = (pages[0], pages[1]);
+        self.init_object_page(data_page)?;
+        self.init_object_page(blob_page)?;
+        let description = table_description(name, data_page, blob_page);
+        descriptions.push(description.clone().into_bytes());
+
+        let new_root = build_root_object(&root, &locale, &descriptions);
+        self.write_object(ROOT_OBJECT_PAGE as u32, &new_root)?;
+        Cd1Table::parse(&description)
+    }
+
+    /// Append one live row to `table`, setting the given named fields.
+    ///
+    /// The row starts zeroed (byte 0 = 0, i.e. not an empty slot) and is
+    /// written together with the existing rows through
+    /// [`Cd1Writer::write_table_rows`].
+    pub fn write_row(
+        &mut self,
+        table: &Cd1Table,
+        values: &[(&str, Cd1Value)],
+    ) -> Result<Cd1Row> {
+        let mut rows = self.table_rows(table)?;
+        let mut row = Cd1Row {
+            bytes: vec![0u8; table.row_length],
+        };
+        for (name, value) in values {
+            self.set_row_value(table, &mut row, name, value)?;
+        }
+        rows.push(row.clone());
+        self.write_table_rows(table, &rows)?;
+        Ok(row)
+    }
+
     /// Encode `value` into `row` at the position of `field_name`.
     pub fn set_row_value(
         &self,
@@ -1002,6 +1165,46 @@ impl Cd1Writer {
             }),
         )
     }
+}
+
+/// Description text of a newly created table. The schema is the writer's
+/// default: a 16-byte binary id, a marked flag and a 100-char variable text.
+fn table_description(name: &str, data_page: u32, blob_page: u32) -> String {
+    format!(
+        "{{\"{}\",0,\n{{\"Fields\",\n{{\"_IDRREF\",\"B\",0,16,0,\"CS\"}},\n{{\"_MARKED\",\"L\",0,0,0,\"CS\"}},\n{{\"_VALUE\",\"NVC\",0,100,0,\"CI\"}}\n}},\n{{\"Indexes\"}},\n{{\"Recordlock\",\"0\"}},\n{{\"Files\",{}, {},0}}\n}}",
+        name, data_page, blob_page
+    )
+}
+
+/// Rebuild the root object: keep chunk 0, lay the directory out from chunk 1,
+/// then place every description chain after it. Existing description bytes are
+/// copied verbatim, only their chunk offsets change.
+fn build_root_object(old_root: &[u8], locale: &[u8; 32], descriptions: &[Vec<u8>]) -> Vec<u8> {
+    let count = descriptions.len();
+    let dir_len = 36 + count * 4;
+    let dir_chunks = dir_len.div_ceil(BLOB_PAYLOAD);
+    let mut offsets = Vec::with_capacity(count);
+    let mut cursor = 1 + dir_chunks;
+    for d in descriptions {
+        offsets.push(cursor as i32);
+        cursor += d.len().div_ceil(BLOB_PAYLOAD).max(1);
+    }
+    let mut dir = Vec::with_capacity(dir_len);
+    dir.extend_from_slice(locale);
+    dir.extend_from_slice(&(count as i32).to_le_bytes());
+    for o in &offsets {
+        dir.extend_from_slice(&o.to_le_bytes());
+    }
+
+    let mut root = vec![0u8; BLOB_CHUNK];
+    if old_root.len() >= BLOB_CHUNK {
+        root[..BLOB_CHUNK].copy_from_slice(&old_root[..BLOB_CHUNK]);
+    }
+    write_blob_chain(&mut root, 1, &dir);
+    for (i, d) in descriptions.iter().enumerate() {
+        write_blob_chain(&mut root, offsets[i] as usize, d);
+    }
+    root
 }
 
 /// Inverse of [`decode_field`]: produce exactly `field.data_length` bytes,
@@ -1808,5 +2011,185 @@ mod tests {
         let reloaded = Cd1File::from_bytes(w.bytes().to_vec()).unwrap();
         assert_eq!(reloaded.tables.len(), file.tables.len());
         assert_eq!(reloaded.read_object(table.data_page).unwrap(), content);
+    }
+
+    // -- creating tables ----------------------------------------------------
+
+    #[test]
+    fn create_table_appends_an_empty_table() {
+        let file = open_test_file(&["_T1"]);
+        let mut w = Cd1Writer::new(&file);
+        let created = w.create_table("_NEW").unwrap();
+        assert_eq!(created.name, "_NEW");
+        assert_eq!(created.row_length, 220);
+        assert_ne!(created.data_page, 0);
+        assert_ne!(created.blob_page, 0);
+        assert_eq!(created.index_page, 0);
+
+        let reloaded = Cd1File::from_bytes(w.bytes().to_vec()).unwrap();
+        assert_eq!(reloaded.tables.len(), 2);
+        let table = test_table(&reloaded, "_NEW");
+        assert!(reloaded.table_rows(&table).unwrap().is_empty());
+        assert!(reloaded.table("_T1").is_some());
+        assert_eq!(reloaded.read_object(table.data_page).unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn create_table_leaves_existing_tables_unchanged() {
+        let file = open_test_file(&["_T1", "_T2"]);
+        let (t1, t2) = (test_table(&file, "_T1"), test_table(&file, "_T2"));
+        let mut w = Cd1Writer::new(&file);
+        w.write_table_rows(&t1, &test_rows(&t1, 7, 1)).unwrap();
+        w.write_table_rows(&t2, &test_rows(&t2, 3, 2)).unwrap();
+        w.create_table("_NEW").unwrap();
+
+        let reloaded = Cd1File::from_bytes(w.bytes().to_vec()).unwrap();
+        let r1 = test_table(&reloaded, "_T1");
+        let r2 = test_table(&reloaded, "_T2");
+        assert_eq!(reloaded.table_rows(&r1).unwrap().len(), 7);
+        assert_eq!(reloaded.table_rows(&r2).unwrap().len(), 3);
+        assert_eq!(r1.row_length, t1.row_length);
+        assert_eq!(r2.row_length, t2.row_length);
+    }
+
+    #[test]
+    fn write_row_into_created_table_survives_reload() {
+        let file = open_test_file(&["_T1"]);
+        let mut w = Cd1Writer::new(&file);
+        let table = w.create_table("_NEW").unwrap();
+        w.write_row(&table, &[("_VALUE", Cd1Value::Text("hello".into()))])
+            .unwrap();
+        w.write_row(
+            &table,
+            &[
+                ("_VALUE", Cd1Value::Text("world".into())),
+                ("_MARKED", Cd1Value::Bool(true)),
+            ],
+        )
+        .unwrap();
+
+        let reloaded = Cd1File::from_bytes(w.bytes().to_vec()).unwrap();
+        let t = test_table(&reloaded, "_NEW");
+        let rows = reloaded.table_rows(&t).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            reloaded.value(&t, &rows[0], "_VALUE").unwrap(),
+            Cd1Value::Text("hello".into())
+        );
+        assert_eq!(
+            reloaded.value(&t, &rows[1], "_VALUE").unwrap(),
+            Cd1Value::Text("world".into())
+        );
+        assert_eq!(
+            reloaded.value(&t, &rows[1], "_MARKED").unwrap(),
+            Cd1Value::Bool(true)
+        );
+    }
+
+    #[test]
+    fn create_two_tables_with_distinct_objects() {
+        let file = open_test_file(&["_T1"]);
+        let mut w = Cd1Writer::new(&file);
+        let a = w.create_table("_A").unwrap();
+        let b = w.create_table("_B").unwrap();
+        assert_ne!(a.data_page, b.data_page);
+        assert_ne!(a.blob_page, b.blob_page);
+        assert_ne!(a.data_page, a.blob_page);
+
+        let reloaded = Cd1File::from_bytes(w.bytes().to_vec()).unwrap();
+        assert_eq!(reloaded.tables.len(), 3);
+        assert!(reloaded.table_rows(&test_table(&reloaded, "_A")).unwrap().is_empty());
+        assert!(reloaded.table_rows(&test_table(&reloaded, "_B")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn duplicate_table_name_is_rejected_without_changes() {
+        let file = open_test_file(&["_T1"]);
+        let mut w = Cd1Writer::new(&file);
+        let err = w.create_table("_T1").unwrap_err();
+        assert!(matches!(err, Cd1Error::BadValue(_)));
+        // Matching is case-insensitive, like Cd1File::table.
+        assert!(w.create_table("_t1").is_err());
+        assert_eq!(w.bytes(), &file.data[..]);
+    }
+
+    #[test]
+    fn invalid_table_names_are_rejected() {
+        let file = open_test_file(&["_T1"]);
+        let mut w = Cd1Writer::new(&file);
+        assert!(w.create_table("").is_err());
+        assert!(w.create_table("bad\"name").is_err());
+        assert!(w.create_table("bad\nname").is_err());
+        assert_eq!(w.bytes(), &file.data[..]);
+    }
+
+    #[test]
+    fn create_table_does_not_touch_the_source_file() {
+        let file = open_test_file(&["_T1"]);
+        let original = file.data.clone();
+        let tables_before = file.tables.len();
+        let mut w = Cd1Writer::new(&file);
+        w.create_table("_NEW").unwrap();
+        assert_eq!(file.data, original);
+        assert_eq!(file.tables.len(), tables_before);
+    }
+
+    #[test]
+    fn header_page_count_is_consistent_after_create_table() {
+        let file = open_test_file(&["_T1"]);
+        let mut w = Cd1Writer::new(&file);
+        w.create_table("_NEW").unwrap();
+        let total = w.total_pages();
+        let header = u32::from_le_bytes(w.bytes()[0x0C..0x10].try_into().unwrap());
+        assert_eq!(header, total);
+        assert_eq!(w.bytes().len(), total as usize * w.page_size() as usize);
+        // The root object and both new objects are readable from the header.
+        let reloaded = Cd1File::from_bytes(w.bytes().to_vec()).unwrap();
+        let t = test_table(&reloaded, "_NEW");
+        reloaded.read_object(t.data_page).unwrap();
+        reloaded.read_object(t.blob_page).unwrap();
+    }
+
+    #[test]
+    fn create_table_reuses_free_pages() {
+        let file = open_test_file(&["_T1"]);
+        let table = test_table(&file, "_T1");
+        let mut w = Cd1Writer::new(&file);
+        w.write_object(table.data_page, &vec![1u8; TEST_PAGE * 4])
+            .unwrap();
+        w.write_object(table.data_page, &vec![2u8; TEST_PAGE])
+            .unwrap();
+        assert_eq!(w.free_page_count(), 3);
+        let before = w.total_pages();
+        w.create_table("_NEW").unwrap();
+        assert_eq!(w.total_pages(), before, "new objects came from the free list");
+        assert_eq!(w.free_page_count(), 1);
+        assert_eq!(marked_free_pages(&w), 1);
+        assert_eq!(header_free_count(&w), 1);
+    }
+
+    #[test]
+    fn real_infobase_create_table_keeps_reader_working() {
+        // Optional: only runs where the demo infobase copy is available.
+        let path = std::path::Path::new(r"C:\Users\victor\Documents\InfoBaseClone\1Cv8.1CD");
+        if !path.exists() {
+            return;
+        }
+        let file = Cd1File::open(path).unwrap();
+        let before: Vec<String> = file.tables.iter().map(|t| t.name.clone()).collect();
+        let mut w = Cd1Writer::new(&file);
+        w.create_table("_AGENT_C_NEW_TABLE").unwrap();
+
+        let reloaded = Cd1File::from_bytes(w.bytes().to_vec()).unwrap();
+        assert_eq!(reloaded.tables.len(), before.len() + 1);
+        for name in &before {
+            assert!(reloaded.table(name).is_some(), "table {} disappeared", name);
+        }
+        let created = test_table(&reloaded, "_AGENT_C_NEW_TABLE");
+        assert!(reloaded.table_rows(&created).unwrap().is_empty());
+        // Every existing table still loads through the normal reader path.
+        for t in &reloaded.tables {
+            reloaded.table_rows(t).unwrap();
+        }
     }
 }
