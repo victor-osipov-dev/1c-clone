@@ -19,10 +19,9 @@
 
 use std::collections::HashMap;
 
-use crate::meta::loader::{parse_v8_json, V8Value};
+use crate::meta::loader::V8Value;
 use crate::meta::{Configuration, FormKind, ObjectKind};
-use crate::storage::deflate::inflate_raw;
-use crate::storage::{Cd1File, Cd1Value};
+use crate::storage::Cd1File;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormAttr {
@@ -174,61 +173,14 @@ fn object_metadata_file(value: &V8Value) -> Option<(String, Option<String>)> {
 }
 
 fn load_config_v8_files(file: &Cd1File) -> Result<Vec<(String, V8Value)>, String> {
-    let table = file
-        .table("CONFIG")
-        .ok_or_else(|| "CONFIG table not found".to_string())?;
-    let rows = file
-        .table_rows(table)
-        .map_err(|e| format!("CONFIG rows: {}", e))?;
-    let mut out = Vec::new();
-    for (i, row) in rows.iter().enumerate() {
-        if row.is_empty() {
-            continue;
-        }
-        let filename = match file
-            .value(table, row, "FILENAME")
-            .map_err(|e| format!("CONFIG row {} FILENAME: {}", i, e))?
-        {
-            Cd1Value::Text(s) => s,
-            other => {
-                return Err(format!(
-                    "CONFIG row {} FILENAME: expected text, got {:?}",
-                    i, other
-                ))
-            }
-        };
-        let blob = file
-            .value(table, row, "BINARYDATA")
-            .map_err(|e| format!("CONFIG row {} BINARYDATA: {}", i, e))?;
-        let raw = match file.resolve_blob(table, &blob) {
-            Some(Ok(bytes)) => bytes,
-            Some(Err(e)) => return Err(format!("CONFIG row {} BINARYDATA: {}", i, e)),
-            None => Vec::new(),
-        };
-        if raw.is_empty() {
-            continue;
-        }
-        let decoded = match inflate_raw(&raw) {
-            Ok(inflated) => inflated,
-            Err(_) if raw.starts_with(&[0xEF, 0xBB, 0xBF]) => raw,
-            Err(e) => {
-                return Err(format!(
-                    "CONFIG row {} ({}): raw DEFLATE: {}",
-                    i, filename, e
-                ))
-            }
-        };
-        let text = String::from_utf8(decoded).map_err(|e| {
-            format!(
-                "CONFIG row {} ({}): inflated payload is not UTF-8: {}",
-                i, filename, e
-            )
-        })?;
-        let value = parse_v8_json(&text)
-            .map_err(|e| format!("CONFIG row {} ({}): V8 parse: {}", i, filename, e))?;
-        out.push((filename, value));
-    }
-    Ok(out)
+    // Reuse the loader's tolerant CONFIG decoding: the real configuration
+    // mixes V8 metadata with XML forms, module sources and binary resources.
+    Ok(
+        crate::meta::loader::load_config_files(file)?
+            .into_iter()
+            .map(|f| (f.filename, f.value))
+            .collect(),
+    )
 }
 
 fn collect_form_refs(
@@ -584,6 +536,7 @@ pub fn load_form_layouts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::meta::loader::parse_v8_json;
 
     fn synthetic_layout() -> V8Value {
         let text = r##"{4,

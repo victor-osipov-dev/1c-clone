@@ -11,11 +11,12 @@
 //! * table description lists fields `{"Name","Type",null,length,precision,"CS"|"CI"}`
 //!   and `{"Files",data_page,blob_page,index_page}`. Row layout starts at offset 1,
 //!   or 17 when an `RV` version field exists (its 16 bytes sit at offset 1..17);
-//! * value encodings: `B` raw bytes, `L` 1 byte bool, `N` packed BCD nibbles
-//!   (first nibble sign: 0 = negative, 1 = positive), `NVC` u16 char count +
-//!   UTF-16LE, `NC` fixed UTF-16LE, `DT` 7 bytes BCD `YYYYMMDDHHMMSS`,
-//!   `RV` four i32 numbers, `NT`/`I` 8-byte blob reference (offset,size) into the
-//!   table blob object;
+//! * value encodings: `B` raw bytes, `VB` u16 byte count + raw bytes
+//!   (variable-length binary, max length from the description), `L` 1 byte
+//!   bool, `N` packed BCD nibbles (first nibble sign: 0 = negative, 1 =
+//!   positive), `NVC` u16 char count + UTF-16LE, `NC` fixed UTF-16LE, `DT` 7
+//!   bytes BCD `YYYYMMDDHHMMSS`, `RV` four i32 numbers, `NT`/`I` 8-byte blob
+//!   reference (offset,size) into the table blob object;
 //! * optional NULL prefix byte for fields with the null flag (0 = NULL).
 
 use std::fmt;
@@ -238,6 +239,20 @@ pub struct Cd1Field {
     pub data_length: usize,
 }
 
+impl Cd1Field {
+    /// True for a `VB` (variable-length binary) field.
+    ///
+    /// `VB` keeps [`FieldType::Binary`] as its value kind (so the enum stays
+    /// compatible with the rest of the project) but occupies a two-byte-longer
+    /// row slot: a little-endian `u16` byte count followed by the data. A fixed
+    /// `B(n)` field occupies exactly `n` bytes, so the slot size is what tells
+    /// the two apart: `n + 2` for `VB(n)` (plus the NULL byte when present).
+    pub fn is_variable_binary(&self) -> bool {
+        self.ftype == FieldType::Binary
+            && self.data_length == self.length as usize + 2 + self.null_exists as usize
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Cd1Table {
     pub name: String,
@@ -305,16 +320,18 @@ impl Cd1Table {
                 .ok_or_else(|| {
                     Cd1Error::BadTableDescription(format!("{}: bad field line {}", name, line))
                 })?;
-            let ftype = match ftype_code.as_str() {
-                "B" => FieldType::Binary,
-                "L" => FieldType::Bool,
-                "N" => FieldType::Numeric,
-                "NC" => FieldType::TextFixed,
-                "NVC" => FieldType::TextVar,
-                "RV" => FieldType::Version,
-                "NT" => FieldType::Number64,
-                "I" => FieldType::Integer64,
-                "DT" => FieldType::DateTime,
+            let (ftype, base_size) = match ftype_code.as_str() {
+                "B" => (FieldType::Binary, field_base_size(FieldType::Binary, length)?),
+                // VB(n): u16 length prefix + up to n data bytes.
+                "VB" => (FieldType::Binary, length as usize + 2),
+                "L" => (FieldType::Bool, field_base_size(FieldType::Bool, length)?),
+                "N" => (FieldType::Numeric, field_base_size(FieldType::Numeric, length)?),
+                "NC" => (FieldType::TextFixed, field_base_size(FieldType::TextFixed, length)?),
+                "NVC" => (FieldType::TextVar, field_base_size(FieldType::TextVar, length)?),
+                "RV" => (FieldType::Version, field_base_size(FieldType::Version, length)?),
+                "NT" => (FieldType::Number64, field_base_size(FieldType::Number64, length)?),
+                "I" => (FieldType::Integer64, field_base_size(FieldType::Integer64, length)?),
+                "DT" => (FieldType::DateTime, field_base_size(FieldType::DateTime, length)?),
                 other => {
                     return Err(Cd1Error::BadTableDescription(format!(
                         "{}: unknown field type {}",
@@ -322,7 +339,6 @@ impl Cd1Table {
                     )))
                 }
             };
-            let base_size = field_base_size(ftype, length)?;
             let data_length = if null_flag { 1 + base_size } else { base_size };
             let data_offset = if ftype == FieldType::Version {
                 1
@@ -576,20 +592,31 @@ impl Cd1File {
     }
 
     /// Read a blob (256-byte chunk chain) from a table's blob object.
+    ///
+    /// The blob object is addressed page by page instead of being read into
+    /// memory first: real infobases keep this object huge (the accounting
+    /// base's `CONFIG` blob object is ~557 MB) and resolving one small blob
+    /// would otherwise copy all of it. Each 256-byte chunk lies inside one
+    /// page because the page size is a multiple of 256.
     pub fn read_blob_data(&self, blob_page: u32, chunk_offset: u32, size: u32) -> Result<Vec<u8>> {
         if size == 0 {
             return Ok(Vec::new());
         }
-        let obj = self.read_object(blob_page)?;
+        let (_fat_level, length, pages) =
+            object_page_list(&self.data, self.page_size, blob_page)?;
+        let page_size = self.page_size as usize;
         let mut out = Vec::with_capacity(size as usize);
         let mut pos = chunk_offset as usize;
         for _ in 0..1_000_000 {
             let start = pos.checked_mul(BLOB_CHUNK).ok_or(Cd1Error::Truncated)?;
-            let end = start + BLOB_CHUNK;
-            if end > obj.len() {
+            if start + BLOB_CHUNK > length {
                 return Err(Cd1Error::Truncated);
             }
-            let block = &obj[start..end];
+            let page_index = start / page_size;
+            let within = start % page_size;
+            let page_num = *pages.get(page_index).ok_or(Cd1Error::Truncated)?;
+            let page = page_at(&self.data, self.page_size, page_num)?;
+            let block = &page[within..within + BLOB_CHUNK];
             let next = u32::from_le_bytes([block[0], block[1], block[2], block[3]]);
             let chunk_size = i16::from_le_bytes([block[4], block[5]]);
             if chunk_size < 0 {
@@ -1535,15 +1562,29 @@ fn encode_field(field: &Cd1Field, value: &Cd1Value) -> Result<Vec<u8>> {
                     field.name, value
                 )));
             };
-            if bytes.len() > base.len() {
+            let payload = if field.is_variable_binary() {
+                if bytes.len() > field.length as usize || bytes.len() > base.len() - 2 {
+                    return Err(Cd1Error::BadValue(format!(
+                        "{}: {} bytes do not fit VB({})",
+                        field.name,
+                        bytes.len(),
+                        field.length
+                    )));
+                }
+                base[0..2].copy_from_slice(&(bytes.len() as u16).to_le_bytes());
+                &mut base[2..]
+            } else {
+                base
+            };
+            if bytes.len() > payload.len() {
                 return Err(Cd1Error::BadValue(format!(
                     "{}: {} bytes do not fit {}",
                     field.name,
                     bytes.len(),
-                    base.len()
+                    payload.len()
                 )));
             }
-            base[..bytes.len()].copy_from_slice(bytes);
+            payload[..bytes.len()].copy_from_slice(bytes);
         }
         FieldType::Bool => {
             let Cd1Value::Bool(b) = value else {
@@ -1699,7 +1740,26 @@ fn encode_bcd(value: f64, field: &Cd1Field) -> Result<Vec<u8>> {
 
 fn decode_field(field: &Cd1Field, buf: &[u8]) -> Result<Cd1Value> {
     match field.ftype {
-        FieldType::Binary => Ok(Cd1Value::Binary(buf.to_vec())),
+        FieldType::Binary => {
+            if field.is_variable_binary() {
+                if buf.len() < 2 {
+                    return Err(Cd1Error::Truncated);
+                }
+                let n = u16::from_le_bytes([buf[0], buf[1]]) as usize;
+                if n > field.length as usize || 2 + n > buf.len() {
+                    return Err(Cd1Error::BadValue(format!(
+                        "{}: bad VB length {} (max {}, slot {})",
+                        field.name,
+                        n,
+                        field.length,
+                        buf.len()
+                    )));
+                }
+                Ok(Cd1Value::Binary(buf[2..2 + n].to_vec()))
+            } else {
+                Ok(Cd1Value::Binary(buf.to_vec()))
+            }
+        }
         FieldType::Bool => Ok(Cd1Value::Bool(buf.first().copied().unwrap_or(0) != 0)),
         FieldType::Numeric => {
             let hex: String = buf.iter().map(|b| format!("{:02X}", b)).collect();
@@ -1899,6 +1959,73 @@ mod tests {
         assert_eq!(
             decode_field(&field, &buf).unwrap(),
             Cd1Value::Text("000".into())
+        );
+    }
+
+    #[test]
+    fn parses_vb_field_layout() {
+        // Real shape from the accounting infobase's BINARYDATA table.
+        let desc = "{\"BINARYDATA\",0,\n{\"Fields\",\n{\"F_KEY\",\"VB\",0,16,0,\"CS\"},\n{\"F_OFF\",\"N\",0,18,0,\"CS\"},\n{\"F_DATA\",\"I\",0,0,0,\"CS\"}\n},\n{\"Indexes\"},\n{\"Recordlock\",\"0\"},\n{\"Files\",10,11,12}\n}";
+        let t = Cd1Table::parse(desc).unwrap();
+        assert_eq!(t.row_length, 37);
+        let key = t.field("F_KEY").unwrap();
+        assert_eq!(key.ftype, FieldType::Binary);
+        assert!(key.is_variable_binary());
+        assert_eq!((key.data_offset, key.data_length), (1, 18));
+        let off = t.field("F_OFF").unwrap();
+        assert!(!off.is_variable_binary());
+        assert_eq!((off.data_offset, off.data_length), (19, 10));
+        assert_eq!(t.field("F_DATA").unwrap().data_offset, 29);
+    }
+
+    #[test]
+    fn decodes_and_encodes_vb() {
+        let field = Cd1Field {
+            name: "F_KEY".into(),
+            ftype: FieldType::Binary,
+            null_exists: false,
+            length: 16,
+            precision: 0,
+            case_sensitive: true,
+            data_offset: 0,
+            data_length: 18,
+        };
+        // u16 length prefix 3, then three bytes, then padding.
+        let buf = [
+            0x03, 0x00, 0xAA, 0xBB, 0xCC, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        assert_eq!(
+            decode_field(&field, &buf).unwrap(),
+            Cd1Value::Binary(vec![0xAA, 0xBB, 0xCC])
+        );
+        // Empty value: prefix 0.
+        assert_eq!(
+            decode_field(&field, &[0u8; 18]).unwrap(),
+            Cd1Value::Binary(Vec::new())
+        );
+        // Prefix larger than the field's max length is rejected.
+        let mut bad = [0u8; 18];
+        bad[0] = 17;
+        assert!(decode_field(&field, &bad).is_err());
+
+        let encoded = encode_field(&field, &Cd1Value::Binary(vec![1, 2, 3])).unwrap();
+        assert_eq!(&encoded[..5], &[3, 0, 1, 2, 3]);
+        assert_eq!(
+            decode_field(&field, &encoded).unwrap(),
+            Cd1Value::Binary(vec![1, 2, 3])
+        );
+        assert!(encode_field(&field, &Cd1Value::Binary(vec![0; 17])).is_err());
+
+        // A fixed B(16) field is not treated as VB: no prefix is stripped.
+        let fixed = Cd1Field {
+            length: 16,
+            data_length: 16,
+            ..field.clone()
+        };
+        assert!(!fixed.is_variable_binary());
+        assert_eq!(
+            decode_field(&fixed, &[0x03, 0x00, 0xAA, 0xBB]).unwrap(),
+            Cd1Value::Binary(vec![0x03, 0x00, 0xAA, 0xBB])
         );
     }
 

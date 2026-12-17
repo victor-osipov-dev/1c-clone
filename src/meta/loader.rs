@@ -1095,9 +1095,9 @@ pub fn inspect_database(file: &Cd1File) -> Result<DatabaseInfo, String> {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-struct ConfigFile {
-    filename: String,
-    value: V8Value,
+pub(crate) struct ConfigFile {
+    pub(crate) filename: String,
+    pub(crate) value: V8Value,
 }
 
 #[derive(Debug, Clone)]
@@ -1107,7 +1107,23 @@ struct NamedDesc {
     synonym: String,
 }
 
-fn load_config_files(file: &Cd1File) -> Result<Vec<ConfigFile>, String> {
+/// Offset where a CONFIG payload's V8 text starts, if the payload is V8 text.
+///
+/// Most metadata files are a UTF-8 BOM followed by the V8 value. Spreadsheet
+/// templates (`.mxl`) are wrapped in a `MOXCEL` container whose header precedes
+/// the same BOM + V8 text. XML forms, module sources and other binary resources
+/// are not V8 text and are skipped by the caller.
+fn v8_payload_offset(bytes: &[u8]) -> Option<usize> {
+    if bytes.starts_with(UTF8_BOM) || bytes.starts_with(b"{") {
+        return Some(0);
+    }
+    if bytes.starts_with(b"MOXCEL") {
+        return bytes.windows(3).position(|w| w == UTF8_BOM);
+    }
+    None
+}
+
+pub(crate) fn load_config_files(file: &Cd1File) -> Result<Vec<ConfigFile>, String> {
     let table = match file.table("CONFIG") {
         Some(t) => t,
         None => return Ok(Vec::new()),
@@ -1146,21 +1162,28 @@ fn load_config_files(file: &Cd1File) -> Result<Vec<ConfigFile>, String> {
         let decoded = match inflate_raw(&raw) {
             Ok(inflated) => inflated,
             Err(_) if raw.starts_with(UTF8_BOM) => raw,
-            Err(e) => {
-                return Err(format!(
-                    "CONFIG row {} ({}): raw DEFLATE: {}",
-                    i, filename, e
-                ))
-            }
+            // A few real payloads use a DEFLATE variant we cannot inflate;
+            // they are binary resources, not metadata, so skip them.
+            Err(_) => continue,
         };
-        let text = String::from_utf8(decoded).map_err(|e| {
-            format!(
-                "CONFIG row {} ({}): inflated payload is not UTF-8: {}",
-                i, filename, e
-            )
-        })?;
-        let value = parse_v8_json(&text)
-            .map_err(|e| format!("CONFIG row {} ({}): V8 parse: {}", i, filename, e))?;
+        // CONFIG mixes V8 metadata with XML forms, module sources and other
+        // binary resources in the same table. Only decode the V8 text ones.
+        let Some(start) = v8_payload_offset(&decoded) else {
+            continue;
+        };
+        let Ok(text) = std::str::from_utf8(&decoded[start..]) else {
+            continue;
+        };
+        if !text
+            .trim_start_matches('\u{feff}')
+            .trim_start()
+            .starts_with('{')
+        {
+            continue;
+        }
+        let Ok(value) = parse_v8_json(text) else {
+            continue;
+        };
         out.push(ConfigFile { filename, value });
     }
     Ok(out)
@@ -1177,18 +1200,38 @@ fn parse_synonym(value: &V8Value) -> Option<String> {
     None
 }
 
+fn is_guid_token(s: &str) -> bool {
+    s.len() == 36
+        && s.as_bytes().iter().enumerate().all(|(i, &b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
 fn named_desc(value: &V8Value) -> Option<NamedDesc> {
+    // Two descriptor shapes occur in real bases:
+    //   {3,{1,0,<guid>},"Name",{1,"ru","Synonym"},...}   (demo/older)
+    //   {1,{0,0,<guid>},"Name",{1,"ru","Synonym"},"",0,0} (8.3 accounting)
+    // Both carry the GUID as the last item of a small id list.
     let list = value.as_list()?;
-    if list.len() < 4 || list[0].as_f64() != Some(3.0) {
+    if list.len() < 4 {
         return None;
     }
     let id_list = list[1].as_list()?;
-    if id_list.len() < 3 || id_list[0].as_f64() != Some(1.0) || id_list[1].as_f64() != Some(0.0) {
+    if id_list.len() < 3 {
         return None;
     }
-    let guid = value_token(&id_list[2])?.to_string();
+    let guid = value_token(id_list.last()?)?.to_string();
+    if !is_guid_token(&guid) {
+        return None;
+    }
     let name = list[2].as_str()?.to_string();
-    let synonym = parse_synonym(&list[3]).unwrap_or_else(|| name.clone());
+    if name.is_empty() {
+        return None;
+    }
+    let synonym = parse_synonym(&list[3])
+        .or_else(|| list[3].as_str().map(str::to_string))
+        .unwrap_or_else(|| name.clone());
     Some(NamedDesc {
         guid,
         name,
@@ -1228,13 +1271,30 @@ fn object_metadata_info(value: &V8Value) -> Option<(NamedDesc, Option<String>, O
         return None;
     }
     let header = top[1].as_list()?;
-    if header.len() < 10 {
+    if header.len() < 2 {
         return None;
     }
-    let desc = header.iter().find_map(name_container_desc)?;
+    // The main descriptor is nested inside the header payload in real 8.3
+    // metadata (e.g. header = [14, {27,{2,{1,{0,0,guid},"Name",...},...},...}]),
+    // so search the header recursively for the first named descriptor.
+    let desc = header[1..].iter().find_map(find_named_desc)?;
     let type_guid = header.get(3).and_then(value_token).map(str::to_string);
     let header_code = header[0].as_f64().map(|n| n as i64);
     Some((desc, type_guid, header_code))
+}
+
+fn find_named_desc(value: &V8Value) -> Option<NamedDesc> {
+    if let Some(desc) = named_desc(value) {
+        return Some(desc);
+    }
+    if let V8Value::List(items) = value {
+        for item in items {
+            if let Some(desc) = find_named_desc(item) {
+                return Some(desc);
+            }
+        }
+    }
+    None
 }
 
 fn collect_named_descs(value: &V8Value, out: &mut Vec<NamedDesc>) {
@@ -1433,9 +1493,18 @@ fn infer_form_kind(name: &str) -> FormKind {
 }
 
 fn kind_from_header_code(code: Option<i64>) -> Option<ObjectKind> {
-    // Modeled fallback for metadata files not present in the PARAMS .si mapping:
-    // observed object header codes 57 (Catalog) and 40 (Document).
+    // Modeled fallback for metadata files not present in the PARAMS .si
+    // mapping. Codes observed on the accounting configuration (joined against
+    // DBNames table-name prefixes): 14 Const, 20 Enum, 26 AccumRg,
+    // 30 InfoRg, 38 Document, 54 Reference (catalog).
     match code {
+        Some(14) => Some(ObjectKind::Constant),
+        Some(20) => Some(ObjectKind::Enumeration),
+        Some(26) => Some(ObjectKind::AccumulationRegister),
+        Some(30) => Some(ObjectKind::InformationRegister),
+        Some(38) => Some(ObjectKind::Document),
+        Some(54) => Some(ObjectKind::Catalog),
+        // Older bases used 57 (Catalog) and 40 (Document).
         Some(57) => Some(ObjectKind::Catalog),
         Some(40) => Some(ObjectKind::Document),
         _ => None,
@@ -2220,6 +2289,42 @@ pub fn load_database(file: &Cd1File) -> Result<(Configuration, crate::core::Db),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loads_real_accounting_configuration_when_available() {
+        // The 1.1 GB real base takes ~10 minutes to load, so it only runs on
+        // request: set CLONE1C_REAL_BASE_TEST=1.
+        if std::env::var("CLONE1C_REAL_BASE_TEST").is_err() {
+            return;
+        }
+        let path = std::path::Path::new(r"C:\Users\victor\Documents\AccBase\1Cv8.1CD");
+        if !path.exists() {
+            return;
+        }
+        let file = Cd1File::open(path).unwrap();
+        // All 6098 table descriptions of the real base parse, including the
+        // VB field of BINARYDATA (u16 length prefix + data).
+        assert!(file.tables.len() > 6000);
+        let binary = file.table("BINARYDATA").expect("BINARYDATA table");
+        let key = binary.field("F_KEY").expect("F_KEY field");
+        assert!(key.is_variable_binary());
+        assert_eq!(key.data_length, 18);
+
+        let config = load_configuration(&file).unwrap();
+        assert!(config.objects.len() > 1000, "objects={}", config.objects.len());
+        assert!(config
+            .objects
+            .iter()
+            .any(|o| o.kind == ObjectKind::Catalog));
+        assert!(config
+            .objects
+            .iter()
+            .any(|o| o.kind == ObjectKind::Document));
+        assert!(config
+            .objects
+            .iter()
+            .any(|o| o.kind == ObjectKind::InformationRegister));
+    }
 
     const SAMPLE_SCHEMA: &str = "{0,\r\n{2,\r\n{\"Reference53\",\"N\",53,\"\",\r\n{2,\r\n{\"ID\",0,\r\n{1,\r\n{\"R\",0,0,\"Reference53\",2}\r\n},\"\",0},\r\n{\"Code\",0,\r\n{1,\r\n{\"S\",2147483657,0,\"\",0}\r\n},\"\",0}\r\n},\r\n{0},\r\n{1,\r\n{\"Code\",1,\r\n{1,\"Code\"},0,0,0,\r\n{0},0,0}\r\n},1,\"R\",\r\n{0},\r\n{0},\"\",0,0},\r\n{\"Document56\",\"N\",56,\"\",\r\n{1,\r\n{\"Fld59\",1,\r\n{1,\r\n{\"R\",0,0,\"Reference53\",3}\r\n},\"\",0}\r\n},\r\n{1,\r\n{\"VT57\",\"I\",0,\"Document56\",\r\n{1,\r\n{\"Qty\",0,\r\n{1,\r\n{\"N\",10,1,\"\",0}\r\n},\"\",0}\r\n},\r\n{0},\r\n{0},1,\"S\",\r\n{0},\r\n{0},\"\",0,0}\r\n},\r\n{1,\r\n{\"ByDocNum\",1,\r\n{2,\"Fld59\",\"ID\"},0,0,0,\r\n{0},0,0}\r\n},1,\"R\",\r\n{0},\r\n{0},\"\",0,0}\r\n}\r\n}";
 
