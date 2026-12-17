@@ -9,6 +9,7 @@
 
 pub mod demo;
 pub mod loader;
+pub mod v8text;
 pub mod forms;
 pub mod rights;
 pub mod extension;
