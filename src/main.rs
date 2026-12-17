@@ -8,7 +8,7 @@
 use clone1c_rust::api::{self, ApplyMode, Session};
 use clone1c_rust::apply_config::ApplyReport;
 use clone1c_rust::core::Db;
-use clone1c_rust::designer::Project;
+use clone1c_rust::designer::{ConfigDiff, DiffEntry, Project};
 use clone1c_rust::jesc;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -187,6 +187,43 @@ fn report_json(report: &ApplyReport, mode: ApplyMode) -> String {
     )
 }
 
+/// JSON preview of a configuration apply: the diff summary, one array per
+/// change class and whether applying it would lose stored data.
+fn preview_json(diff: &ConfigDiff, db: &Db) -> String {
+    fn names(entries: &[DiffEntry]) -> String {
+        entries
+            .iter()
+            .map(|e| jesc(&e.object))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+    fn attrs(entries: &[DiffEntry]) -> String {
+        entries
+            .iter()
+            .map(|e| {
+                format!(
+                    "[{},{}]",
+                    jesc(&e.object),
+                    jesc(e.attribute.as_deref().unwrap_or(""))
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+    format!(
+        "{{\"ok\":true,\"summary\":{},\"addedObjects\":[{}],\"removedObjects\":[{}],\"changedObjects\":[{}],\"addedAttributes\":[{}],\"removedAttributes\":[{}],\"changedAttributes\":[{}],\"droppedPostingRules\":{},\"destructive\":{}}}",
+        jesc(&diff.summary()),
+        names(&diff.added_objects),
+        names(&diff.removed_objects),
+        names(&diff.changed_objects),
+        attrs(&diff.added_attributes),
+        attrs(&diff.removed_attributes),
+        attrs(&diff.changed_attributes),
+        diff.dropped_posting_rules,
+        diff.has_destructive_changes(db)
+    )
+}
+
 fn respond(stream: &mut TcpStream, code: u16, body: &str) {
     let head = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -261,6 +298,47 @@ fn handle(
                 jesc(&detail)
             );
             respond(&mut stream, 200, &body);
+        }
+        "/designer/apply/preview" => {
+            if method != "POST" {
+                respond(
+                    &mut stream,
+                    405,
+                    "{\"ok\":false,\"error\":\"use POST /designer/apply/preview\"}",
+                );
+                return;
+            }
+            let Some(project_path) = json_string(body, "project") else {
+                respond(
+                    &mut stream,
+                    400,
+                    &json_error("expected a JSON body {\"project\": \"<path>\"}"),
+                );
+                return;
+            };
+            let mode = match ApplyMode::parse(json_string(body, "mode").as_deref()) {
+                Ok(mode) => mode,
+                Err(e) => {
+                    respond(&mut stream, 400, &json_error(&e));
+                    return;
+                }
+            };
+            let project = match Project::open(&project_path) {
+                Ok(project) => project,
+                Err(e) => {
+                    respond(&mut stream, 400, &json_error(&e.to_string()));
+                    return;
+                }
+            };
+            let mut guard = app.lock().unwrap();
+            if guard.is_none() {
+                *guard = Some(base_session(base, base_source));
+            }
+            let session = guard.as_mut().unwrap();
+            match session.preview_configuration_apply(&project.model, mode) {
+                Ok(diff) => respond(&mut stream, 200, &preview_json(&diff, &session.db)),
+                Err(e) => respond(&mut stream, 200, &json_error(&e)),
+            }
         }
         "/designer/apply" => {
             if method != "POST" {
