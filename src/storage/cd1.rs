@@ -626,27 +626,62 @@ fn read_object_from(data: &[u8], page_size: u32, page_num: u32) -> Result<Vec<u8
     Ok(out)
 }
 
+/// Page signature of a reclaimed page (as found in real infobases: the
+/// otherwise unused page 1 of the demo base is marked `1C FF`).
+const FREE_PAGE_SIGNATURE: [u8; 2] = [0x1C, 0xFF];
+/// File header field holding the number of free pages (u32). In the demo
+/// infobase (441 pages) and the snapshot base (14 pages) it equals the number
+/// of `1C FF` pages found in the file, so it is treated as the free-page count.
+const FREE_PAGE_COUNT_OFFSET: usize = 0x10;
+
+/// Collect the pages marked free (`1C FF` signature, payload zeroed).
+///
+/// Free pages are recovered by scanning the file instead of trusting a chain
+/// head: the observed header only stores the count, and existing free pages
+/// have a zero "next" pointer. A page only counts as free when everything
+/// after the 8-byte header is zero, so data pages cannot be mistaken for free
+/// ones by a chance signature.
+fn scan_free_pages(data: &[u8], page_size: u32, total_pages: u32) -> Vec<u32> {
+    let ps = page_size as usize;
+    let mut out = Vec::new();
+    for n in 0..total_pages {
+        let start = n as usize * ps;
+        let page = &data[start..start + ps];
+        if page[0] == FREE_PAGE_SIGNATURE[0] && page[1] == FREE_PAGE_SIGNATURE[1] {
+            if page[8..].iter().all(|&b| b == 0) {
+                out.push(n);
+            }
+        }
+    }
+    out
+}
+
 /// Mutable copy of a `1Cv8.1CD` file used for write-back.
 ///
-/// Only the *data objects* of existing tables are rewritten. New pages are
-/// appended at the end of the file and the header page count is updated;
-/// objects with FAT level 1 cannot grow (a clear error is returned) and
-/// indexes/blobs are left untouched (see the module-level limitations in the
-/// project docs).
+/// Only the *data objects* of existing tables are rewritten. Pages that an
+/// object no longer needs are reclaimed: they are marked free (`1C FF`
+/// signature, header free count updated) and reused by later writes before
+/// the file is extended. Objects with FAT level 1 cannot grow (a clear error is
+/// returned) and indexes/blobs are left untouched (see the module-level
+/// limitations in the project docs).
 pub struct Cd1Writer {
     data: Vec<u8>,
     page_size: u32,
     total_pages: u32,
+    /// Pages available for reuse, in no particular order (LIFO).
+    free_pages: Vec<u32>,
 }
 
 impl Cd1Writer {
     /// Clone the raw bytes of an opened file into a writable buffer.
     pub fn new(file: &Cd1File) -> Cd1Writer {
         let total_pages = (file.data.len() / file.page_size as usize) as u32;
+        let free_pages = scan_free_pages(&file.data, file.page_size, total_pages);
         Cd1Writer {
             data: file.data.clone(),
             page_size: file.page_size,
             total_pages,
+            free_pages,
         }
     }
 
@@ -698,10 +733,33 @@ impl Cd1Writer {
         Ok(out)
     }
 
+    /// Number of pages currently available for reuse.
+    pub fn free_page_count(&self) -> usize {
+        self.free_pages.len()
+    }
+
+    /// Keep the header free-page count in sync with the in-memory free list.
+    fn sync_free_count(&mut self) {
+        self.data[FREE_PAGE_COUNT_OFFSET..FREE_PAGE_COUNT_OFFSET + 4]
+            .copy_from_slice(&(self.free_pages.len() as u32).to_le_bytes());
+    }
+
+    /// Mark `page` free and remember it for reuse.
+    fn release_page(&mut self, page: u32) -> Result<()> {
+        let p = self.page_mut(page)?;
+        p.fill(0);
+        p[0] = FREE_PAGE_SIGNATURE[0];
+        p[1] = FREE_PAGE_SIGNATURE[1];
+        self.free_pages.push(page);
+        Ok(())
+    }
+
     /// Replace the content of the object whose header lives at `page_num`.
     ///
-    /// Existing data pages are reused when the new content fits; otherwise
-    /// new pages are appended. Only FAT level 0 objects are supported.
+    /// Existing data pages are reused when the new content fits; surplus pages
+    /// are returned to the free list. When the object grows, pages from the
+    /// free list are used before the file is extended. Only FAT level 0 objects
+    /// are supported.
     pub fn write_object(&mut self, page_num: u32, content: &[u8]) -> Result<()> {
         let page_size = self.page_size as usize;
         let header = self.page(page_num)?.to_vec();
@@ -743,14 +801,36 @@ impl Cd1Writer {
                 needed, entries
             )));
         }
+        let mut free_changed = false;
         let pages: Vec<u32> = if needed <= existing.len() {
-            existing[..needed].to_vec()
+            // Keep the object's own pages, reclaim the surplus.
+            let keep = existing[..needed].to_vec();
+            for &p in &existing[needed..] {
+                self.release_page(p)?;
+                free_changed = true;
+            }
+            keep
         } else {
             let mut p = existing;
             let extra = needed - p.len();
-            p.extend(self.append_pages(extra)?);
+            let mut to_append = 0;
+            for _ in 0..extra {
+                match self.free_pages.pop() {
+                    Some(free) => {
+                        p.push(free);
+                        free_changed = true;
+                    }
+                    None => to_append += 1,
+                }
+            }
+            if to_append > 0 {
+                p.extend(self.append_pages(to_append)?);
+            }
             p
         };
+        if free_changed {
+            self.sync_free_count();
+        }
         for (i, &p) in pages.iter().enumerate() {
             let start = i * page_size;
             let end = (start + page_size).min(content.len());
@@ -1374,5 +1454,359 @@ mod tests {
             Cd1Value::Text("000000123".into())
         );
         assert!(encode_field(&text, &Cd1Value::Text("1234567890".into())).is_err());
+    }
+
+    // -- page reuse / space reclamation -------------------------------------
+
+    const TEST_PAGE: usize = 4096;
+
+    /// Table description with a 16-byte binary id and a 9-char text field
+    /// (row length 37), pointing `Files` at `data_page`.
+    fn describe_test_table(name: &str, data_page: u32) -> String {
+        format!(
+            "{{\"{}\",0,\n{{\"Fields\",\n{{\"_IDRREF\",\"B\",0,16,0,\"CS\"}},\n{{\"_NUMBER\",\"NVC\",0,9,0,\"CI\"}}\n}},\n{{\"Indexes\",\n{{\"_IDRREFIDX\",1,\n{{\"_IDRREF\",16}}\n}}\n}},\n{{\"Recordlock\",\"0\"}},\n{{\"Files\",{},0,0}}\n}}",
+            name, data_page
+        )
+    }
+
+    fn write_test_object_header(data: &mut [u8], page: u32, length: usize, pages: &[u32]) {
+        let base = page as usize * TEST_PAGE;
+        data[base] = 0x1C;
+        data[base + 1] = 0xFD;
+        data[base + 16..base + 24].copy_from_slice(&(length as u64).to_le_bytes());
+        for (i, p) in pages.iter().enumerate() {
+            let o = base + 24 + i * 4;
+            data[o..o + 4].copy_from_slice(&p.to_le_bytes());
+        }
+    }
+
+    /// Minimal valid `1Cv8.1CD` (4096-byte pages) with one empty data object
+    /// per table name.
+    fn build_test_file(table_names: &[&str]) -> Vec<u8> {
+        const PAGE: usize = TEST_PAGE;
+        let mut next = 3u32; // 0 header, 1 unused, 2 root object header
+        let data_pages: Vec<u32> = (0..table_names.len())
+            .map(|_| {
+                let p = next;
+                next += 1;
+                p
+            })
+            .collect();
+        let descriptions: Vec<String> = table_names
+            .iter()
+            .zip(&data_pages)
+            .map(|(name, &page)| describe_test_table(name, page))
+            .collect();
+
+        let dir_len = 36 + descriptions.len() * 4;
+        let dir_chunks = dir_len.div_ceil(250);
+        let mut offsets = Vec::new();
+        let mut chunk = 1 + dir_chunks;
+        for desc in &descriptions {
+            offsets.push(chunk as i32);
+            chunk += desc.len().div_ceil(250);
+        }
+        let mut directory = vec![0u8; dir_len];
+        directory[32..36].copy_from_slice(&(descriptions.len() as i32).to_le_bytes());
+        for (i, off) in offsets.iter().enumerate() {
+            directory[36 + i * 4..40 + i * 4].copy_from_slice(&off.to_le_bytes());
+        }
+        let mut root = vec![0u8; 256]; // chunk 0 unused: directory starts at chunk 1
+        root.resize(256 + dir_chunks * 256, 0);
+        for c in 0..dir_chunks {
+            let base = (1 + c) * 256;
+            let next_chunk = if c + 1 < dir_chunks {
+                (1 + c + 1) as u32
+            } else {
+                0
+            };
+            root[base..base + 4].copy_from_slice(&next_chunk.to_le_bytes());
+            let part = &directory[c * 250..((c + 1) * 250).min(directory.len())];
+            root[base + 4..base + 6].copy_from_slice(&(part.len() as i16).to_le_bytes());
+            root[base + 6..base + 6 + part.len()].copy_from_slice(part);
+        }
+        for desc in &descriptions {
+            let bytes = desc.as_bytes();
+            let chunks = bytes.len().div_ceil(250);
+            let start_chunk = root.len() / 256;
+            root.resize(root.len() + chunks * 256, 0);
+            for c in 0..chunks {
+                let base = (start_chunk + c) * 256;
+                let next_chunk = if c + 1 < chunks {
+                    (start_chunk + c + 1) as u32
+                } else {
+                    0
+                };
+                root[base..base + 4].copy_from_slice(&next_chunk.to_le_bytes());
+                let part = &bytes[c * 250..((c + 1) * 250).min(bytes.len())];
+                root[base + 4..base + 6].copy_from_slice(&(part.len() as i16).to_le_bytes());
+                root[base + 6..base + 6 + part.len()].copy_from_slice(part);
+            }
+        }
+        let root_pages_count = root.len().div_ceil(PAGE);
+        let root_data_pages: Vec<u32> = (0..root_pages_count).map(|i| next + i as u32).collect();
+        next += root_pages_count as u32;
+        let total = next as usize;
+        let mut data = vec![0u8; total * PAGE];
+        data[0..8].copy_from_slice(b"1CDBMSV8");
+        data[8..12].copy_from_slice(&[8, 3, 8, 0]);
+        data[12..16].copy_from_slice(&(total as u32).to_le_bytes());
+        data[20..24].copy_from_slice(&(PAGE as u32).to_le_bytes());
+        write_test_object_header(&mut data, 2, root.len(), &root_data_pages);
+        for (i, page) in root_data_pages.iter().enumerate() {
+            let start = i * PAGE;
+            let end = (start + PAGE).min(root.len());
+            let base = *page as usize * PAGE;
+            data[base..base + end - start].copy_from_slice(&root[start..end]);
+        }
+        for &page in &data_pages {
+            write_test_object_header(&mut data, page, 0, &[]);
+        }
+        data
+    }
+
+    fn open_test_file(table_names: &[&str]) -> Cd1File {
+        Cd1File::from_bytes(build_test_file(table_names)).unwrap()
+    }
+
+    fn test_table(file: &Cd1File, name: &str) -> Cd1Table {
+        file.table(name).unwrap_or_else(|| {
+            panic!(
+                "table {} in test file (have {:?})",
+                name,
+                file.tables.iter().map(|t| &t.name).collect::<Vec<_>>()
+            )
+        })
+        .clone()
+    }
+
+    fn test_rows(table: &Cd1Table, count: usize, seed: u8) -> Vec<Cd1Row> {
+        (0..count)
+            .map(|i| {
+                let mut bytes = vec![0u8; table.row_length];
+                for (j, b) in bytes.iter_mut().enumerate() {
+                    *b = seed.wrapping_add((i * 31 + j) as u8);
+                }
+                Cd1Row { bytes }
+            })
+            .collect()
+    }
+
+    fn row_bytes(rows: &[Cd1Row]) -> Vec<Vec<u8>> {
+        rows.iter().map(|r| r.bytes.clone()).collect()
+    }
+
+    fn header_free_count(w: &Cd1Writer) -> u32 {
+        u32::from_le_bytes(w.bytes()[0x10..0x14].try_into().unwrap())
+    }
+
+    fn marked_free_pages(w: &Cd1Writer) -> usize {
+        w.bytes()
+            .chunks_exact(w.page_size() as usize)
+            .filter(|p| p[0] == 0x1C && p[1] == 0xFF)
+            .count()
+    }
+
+    #[test]
+    fn repeated_saves_do_not_grow_the_file() {
+        let file = open_test_file(&["_T1"]);
+        let table = test_table(&file, "_T1");
+        let mut w = Cd1Writer::new(&file);
+        w.write_object(table.data_page, &vec![0xABu8; TEST_PAGE * 4 + 17])
+            .unwrap();
+        let small = vec![0xCDu8; TEST_PAGE + 3];
+        w.write_object(table.data_page, &small).unwrap();
+        let after_second = w.bytes().len();
+        w.write_object(table.data_page, &small).unwrap();
+        assert_eq!(after_second, w.bytes().len());
+        assert_eq!(w.read_object(table.data_page).unwrap(), small);
+    }
+
+    #[test]
+    fn reader_still_loads_all_tables_after_reuse() {
+        let file = open_test_file(&["_T1", "_T2"]);
+        let t1 = test_table(&file, "_T1");
+        let t2 = test_table(&file, "_T2");
+        let mut w = Cd1Writer::new(&file);
+        w.write_object(t1.data_page, &vec![1u8; TEST_PAGE * 2]).unwrap();
+        w.write_object(t2.data_page, &vec![2u8; TEST_PAGE * 3]).unwrap();
+        w.write_object(t1.data_page, &vec![3u8; 10]).unwrap();
+        w.write_object(t2.data_page, &vec![4u8; TEST_PAGE * 4]).unwrap();
+
+        let reloaded = Cd1File::from_bytes(w.bytes().to_vec()).unwrap();
+        assert_eq!(reloaded.tables.len(), 2);
+        assert!(reloaded.table("_T1").is_some());
+        assert!(reloaded.table("_T2").is_some());
+        assert_eq!(reloaded.read_object(t1.data_page).unwrap(), vec![3u8; 10]);
+        assert_eq!(
+            reloaded.read_object(t2.data_page).unwrap(),
+            vec![4u8; TEST_PAGE * 4]
+        );
+    }
+
+    #[test]
+    fn shrink_then_grow_reuses_pages() {
+        let file = open_test_file(&["_T1", "_T2"]);
+        let t1 = test_table(&file, "_T1");
+        let t2 = test_table(&file, "_T2");
+        let mut w = Cd1Writer::new(&file);
+        w.write_object(t1.data_page, &vec![1u8; TEST_PAGE * 5]).unwrap();
+        let grown = w.total_pages();
+        w.write_object(t1.data_page, &vec![2u8; TEST_PAGE]).unwrap();
+        w.write_object(t2.data_page, &vec![3u8; TEST_PAGE * 4]).unwrap();
+        assert_eq!(w.total_pages(), grown, "4 freed pages cover the growth");
+        assert_eq!(w.read_object(t2.data_page).unwrap(), vec![3u8; TEST_PAGE * 4]);
+    }
+
+    #[test]
+    fn free_list_persists_across_writer_instances() {
+        let file = open_test_file(&["_T1", "_T2"]);
+        let t1 = test_table(&file, "_T1");
+        let mut w1 = Cd1Writer::new(&file);
+        w1.write_object(t1.data_page, &vec![1u8; TEST_PAGE * 4]).unwrap();
+        w1.write_object(t1.data_page, &vec![2u8; TEST_PAGE]).unwrap();
+        assert_eq!(w1.free_page_count(), 3);
+
+        let reopened = Cd1File::from_bytes(w1.bytes().to_vec()).unwrap();
+        let t2 = test_table(&reopened, "_T2");
+        let mut w2 = Cd1Writer::new(&reopened);
+        assert_eq!(w2.free_page_count(), 3, "free pages recovered from the file");
+        let before = w2.total_pages();
+        w2.write_object(t2.data_page, &vec![9u8; TEST_PAGE * 3]).unwrap();
+        assert_eq!(w2.total_pages(), before, "growth came from the free list");
+        assert_eq!(w2.free_page_count(), 0);
+    }
+
+    #[test]
+    fn mixed_objects_share_the_free_list() {
+        let file = open_test_file(&["_T1", "_T2", "_T3"]);
+        let (t1, t2, t3) = (
+            test_table(&file, "_T1"),
+            test_table(&file, "_T2"),
+            test_table(&file, "_T3"),
+        );
+        let mut w = Cd1Writer::new(&file);
+        for t in [&t1, &t2, &t3] {
+            w.write_object(t.data_page, &vec![7u8; TEST_PAGE * 2]).unwrap();
+        }
+        let grown = w.total_pages();
+        w.write_object(t1.data_page, &vec![1u8; TEST_PAGE]).unwrap();
+        w.write_object(t3.data_page, &vec![3u8; TEST_PAGE]).unwrap();
+        w.write_object(t2.data_page, &vec![2u8; TEST_PAGE * 4]).unwrap();
+        assert_eq!(w.total_pages(), grown);
+        assert_eq!(w.read_object(t1.data_page).unwrap(), vec![1u8; TEST_PAGE]);
+        assert_eq!(w.read_object(t2.data_page).unwrap(), vec![2u8; TEST_PAGE * 4]);
+        assert_eq!(w.read_object(t3.data_page).unwrap(), vec![3u8; TEST_PAGE]);
+    }
+
+    #[test]
+    fn source_file_is_not_modified() {
+        let file = open_test_file(&["_T1"]);
+        let table = test_table(&file, "_T1");
+        let original = file.read_object(table.data_page).unwrap();
+        let mut w = Cd1Writer::new(&file);
+        w.write_object(table.data_page, &vec![5u8; TEST_PAGE * 3]).unwrap();
+        w.write_object(table.data_page, &vec![6u8; 1]).unwrap();
+        assert_eq!(file.read_object(table.data_page).unwrap(), original);
+    }
+
+    #[test]
+    fn reload_equals_expected_rows_after_shrink_and_grow() {
+        let file = open_test_file(&["_T1"]);
+        let table = test_table(&file, "_T1");
+        let mut w = Cd1Writer::new(&file);
+        w.write_table_rows(&table, &test_rows(&table, 20, 1)).unwrap();
+        w.write_table_rows(&table, &test_rows(&table, 5, 2)).unwrap();
+        let expected = test_rows(&table, 12, 3);
+        w.write_table_rows(&table, &expected).unwrap();
+
+        let reloaded = Cd1File::from_bytes(w.bytes().to_vec()).unwrap();
+        let table2 = reloaded.table("_T1").unwrap();
+        assert_eq!(row_bytes(&reloaded.table_rows(table2).unwrap()), row_bytes(&expected));
+    }
+
+    #[test]
+    fn header_free_count_matches_marked_pages() {
+        let file = open_test_file(&["_T1", "_T2"]);
+        let t1 = test_table(&file, "_T1");
+        let t2 = test_table(&file, "_T2");
+        let mut w = Cd1Writer::new(&file);
+        w.write_object(t1.data_page, &vec![1u8; TEST_PAGE * 4]).unwrap();
+        w.write_object(t1.data_page, &vec![2u8; TEST_PAGE]).unwrap();
+        let count = w.free_page_count();
+        assert_eq!(count, 3);
+        assert_eq!(marked_free_pages(&w), count);
+        assert_eq!(header_free_count(&w) as usize, count);
+
+        w.write_object(t2.data_page, &vec![3u8; TEST_PAGE * 2]).unwrap();
+        assert_eq!(w.free_page_count(), 1);
+        assert_eq!(marked_free_pages(&w), 1);
+        assert_eq!(header_free_count(&w), 1);
+    }
+
+    #[test]
+    fn shrinking_to_empty_releases_every_page() {
+        let file = open_test_file(&["_T1"]);
+        let table = test_table(&file, "_T1");
+        let mut w = Cd1Writer::new(&file);
+        w.write_object(table.data_page, &vec![1u8; TEST_PAGE * 3]).unwrap();
+        w.write_object(table.data_page, &[]).unwrap();
+        assert!(w.read_object(table.data_page).unwrap().is_empty());
+        assert!(w.free_page_count() >= 3);
+        assert_eq!(w.free_page_count(), marked_free_pages(&w));
+    }
+
+    #[test]
+    fn free_list_has_no_duplicate_pages() {
+        let file = open_test_file(&["_T1", "_T2"]);
+        let t1 = test_table(&file, "_T1");
+        let t2 = test_table(&file, "_T2");
+        let mut w = Cd1Writer::new(&file);
+        w.write_object(t1.data_page, &vec![1u8; TEST_PAGE * 3]).unwrap();
+        w.write_object(t2.data_page, &vec![2u8; TEST_PAGE * 3]).unwrap();
+        w.write_object(t1.data_page, &vec![3u8; TEST_PAGE]).unwrap();
+        w.write_object(t2.data_page, &vec![4u8; TEST_PAGE]).unwrap();
+        let mut pages = w.free_pages.clone();
+        assert_eq!(pages.len(), 4);
+        pages.sort_unstable();
+        pages.dedup();
+        assert_eq!(pages.len(), 4);
+    }
+
+    #[test]
+    fn real_infobase_rewrite_is_stable() {
+        // Optional: only runs where the demo infobase copy is available.
+        let path = std::path::Path::new(r"C:\Users\victor\Documents\InfoBaseClone\1Cv8.1CD");
+        if !path.exists() {
+            return;
+        }
+        let file = Cd1File::open(path).unwrap();
+        let mut w = Cd1Writer::new(&file);
+        let initial_free = w.free_page_count();
+        assert_eq!(
+            initial_free,
+            marked_free_pages(&w),
+            "the demo base has one marked free page"
+        );
+        // Smallest non-empty FAT level 0 data object keeps the test quick.
+        let target = file
+            .tables
+            .iter()
+            .filter_map(|t| match object_page_list(&file.data, file.page_size, t.data_page) {
+                Ok((0, len, _)) if len > 0 => Some((len, t.clone())),
+                _ => None,
+            })
+            .min_by_key(|(len, _)| *len)
+            .map(|(_, t)| t);
+        let Some(table) = target else { return };
+        let content = w.read_object(table.data_page).unwrap();
+        let pages_before = w.total_pages();
+        w.write_object(table.data_page, &content).unwrap();
+        w.write_object(table.data_page, &content).unwrap();
+        assert_eq!(w.total_pages(), pages_before);
+        assert_eq!(w.free_page_count(), initial_free);
+        let reloaded = Cd1File::from_bytes(w.bytes().to_vec()).unwrap();
+        assert_eq!(reloaded.tables.len(), file.tables.len());
+        assert_eq!(reloaded.read_object(table.data_page).unwrap(), content);
     }
 }
