@@ -11,11 +11,16 @@
 //!
 //! # Scope
 //!
-//! The model only represents catalogs and documents, so only those object
-//! kinds are compared. Registers, reports and other objects of the current
-//! configuration are left out of the diff: the model does not manage them, and
-//! reporting them as removed would be misleading. Tabular columns are named
-//! `<section>.<column>` (the same convention as [`crate::core::migration`]);
+//! The model represents catalogs, documents, accumulation registers and
+//! information registers, so only those object kinds are compared. Reports and
+//! other objects of the current configuration are left out of the diff: the
+//! model does not manage them, and reporting them as removed would be
+//! misleading. Registers are compared by name like other objects; their
+//! dimensions and resources are compared through the flattened attribute list,
+//! and an accumulation register's Balances/Turnovers kind is not represented in
+//! [`meta::MetadataObject`] so a change of it is not reported. Tabular columns
+//! are named `<section>.<column>` (the same convention as
+//! [`crate::core::migration`]);
 //! attributes of the object itself use the bare attribute name.
 //!
 //! Object identity is the object name: an object whose kind changed is
@@ -169,7 +174,13 @@ pub fn diff_model_against_db(model: &ConfigModel, db: &Db) -> ConfigDiff {
 
 /// Object kinds the editable model can represent.
 fn modeled_kind(kind: &ObjectKind) -> bool {
-    matches!(kind, ObjectKind::Catalog | ObjectKind::Document)
+    matches!(
+        kind,
+        ObjectKind::Catalog
+            | ObjectKind::Document
+            | ObjectKind::AccumulationRegister
+            | ObjectKind::InformationRegister
+    )
 }
 
 fn kind_ru(kind: &ObjectKind) -> &'static str {
@@ -437,7 +448,7 @@ mod tests {
     use super::*;
     use crate::core::{PostingRule, Value};
     use crate::designer::model::{
-        AttrDef, FormDef, FormKind, ObjectRef, TabularDef, TypeDef,
+        AccKind, AttrDef, FormDef, FormKind, ObjectRef, RegisterRef, TabularDef, TypeDef,
     };
 
     fn attr(name: &str, ty: meta::TypeDef) -> meta::Attribute {
@@ -528,6 +539,43 @@ mod tests {
     }
 
     #[test]
+    fn added_registers_and_register_fields_are_reported() {
+        let config = base_model().to_configuration();
+        let mut model = base_model();
+        model
+            .add_accumulation_register("Остатки", "Остатки", AccKind::Turnovers)
+            .unwrap();
+        model
+            .add_information_register("Курсы", "Курсы", true)
+            .unwrap();
+        let diff = diff_model_against_configuration(&model, &config);
+        let names: Vec<&str> = diff.added_objects.iter().map(|e| e.object.as_str()).collect();
+        assert_eq!(names, vec!["Остатки", "Курсы"]);
+        assert_eq!(diff.added_objects[0].detail, "Регистр накопления");
+        assert_eq!(diff.added_objects[1].detail, "Регистр сведений");
+
+        // A field added to an existing register is an attribute change.
+        let config = model.to_configuration();
+        model
+            .add_register_resource(
+                &RegisterRef::information("Курсы"),
+                AttrDef::new(
+                    "Курс",
+                    "Курс",
+                    TypeDef::Number {
+                        precision: 10,
+                        scale: 4,
+                    },
+                ),
+            )
+            .unwrap();
+        let diff = diff_model_against_configuration(&model, &config);
+        assert_eq!(diff.added_attributes.len(), 1);
+        assert_eq!(diff.added_attributes[0].object, "Курсы");
+        assert_eq!(diff.added_attributes[0].attribute.as_deref(), Some("Курс"));
+    }
+
+    #[test]
     fn removed_object_is_reported() {
         let model = base_model();
         let mut config = base_model().to_configuration();
@@ -543,8 +591,8 @@ mod tests {
         let model = base_model();
         let mut config = base_model().to_configuration();
         config.objects.push(meta::MetadataObject {
-            kind: ObjectKind::AccumulationRegister,
-            ..catalog("Остатки")
+            kind: ObjectKind::Report,
+            ..catalog("Отчет")
         });
         let diff = diff_model_against_configuration(&model, &config);
         assert!(diff.is_empty(), "{:?}", diff);
