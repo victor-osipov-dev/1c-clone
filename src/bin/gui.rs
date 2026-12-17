@@ -5,7 +5,7 @@
 // docItem buttons h=24 (Провести и закрыть yellow w=160), Номер/Дата separate
 // lines (pitch 33), table header h=28 no vertical dividers, row pitch 28,
 // column proportions 5.2/67.5/7.4/6.4/6.4/rest.
-use clone1c_rust::api::Session;
+use clone1c_rust::api::{ApplyMode, Session};
 use clone1c_rust::apply_config::ApplyReport;
 use clone1c_rust::core::Value;
 use clone1c_rust::designer::editor;
@@ -278,10 +278,35 @@ fn apply_summary(report: &ApplyReport) -> String {
     if m.dropped_posting_rules > 0 {
         parts.push(format!("правил проведения удалено: {}", m.dropped_posting_rules));
     }
+    // Merge-style applies keep base objects the project does not mention;
+    // full synchronization has nothing kept (the field stays 0).
+    if report.kept_objects > 0 {
+        parts.push(format!("оставлено объектов: {}", report.kept_objects));
+    }
     if parts.is_empty() {
         "изменений нет".to_string()
     } else {
         parts.join(", ")
+    }
+}
+
+/// Objects described by an editable model (catalogs, documents and both
+/// register kinds), used to compare a project with the running base.
+fn model_object_count(model: &ConfigModel) -> usize {
+    model.catalogs.len()
+        + model.documents.len()
+        + model.accumulation_registers.len()
+        + model.information_registers.len()
+}
+
+/// Default mode of the apply confirmation: a project smaller than the base
+/// probably describes only part of it, so merging is the safe default; an
+/// equal or larger project defaults to a full synchronization.
+fn default_apply_mode(project_objects: usize, base_objects: usize) -> ApplyMode {
+    if project_objects < base_objects {
+        ApplyMode::Merge
+    } else {
+        ApplyMode::Full
     }
 }
 
@@ -337,12 +362,17 @@ fn path_dialog_cancel_rect(rect: egui::Rect) -> egui::Rect {
 }
 
 /// Hit rectangles of the apply-confirmation dialog. Geometry follows the
-/// measured close confirmation (340x150, 69x27 buttons, Да focused yellow).
+/// measured close confirmation (340x150, 69x27 buttons, Да focused yellow);
+/// the two mode rows are appended between the project name and the buttons.
 struct ApplyConfirmRects {
     dlg: egui::Rect,
     yes: egui::Rect,
     no: egui::Rect,
     cancel: egui::Rect,
+    /// «Слить с базой» radio row.
+    merge: egui::Rect,
+    /// «Полная синхронизация» radio row.
+    full: egui::Rect,
 }
 
 fn apply_confirm_rects(base: egui::Pos2, w: f32, h: f32) -> ApplyConfirmRects {
@@ -355,7 +385,22 @@ fn apply_confirm_rects(base: egui::Pos2, w: f32, h: f32) -> ApplyConfirmRects {
     let cancel = egui::Rect::from_min_size(egui::pos2(dlg.right() - 12.0 - 69.0, by), egui::vec2(69.0, 27.0));
     let no = egui::Rect::from_min_size(egui::pos2(cancel.left() - 8.0 - 69.0, by), egui::vec2(69.0, 27.0));
     let yes = egui::Rect::from_min_size(egui::pos2(no.left() - 8.0 - 69.0, by), egui::vec2(69.0, 27.0));
-    ApplyConfirmRects { dlg, yes, no, cancel }
+    // Rows sit below the project name (top+44) and above the buttons (top+110).
+    let row_w = dw - 32.0;
+    let merge = egui::Rect::from_min_size(egui::pos2(dx + 16.0, dy + 62.0), egui::vec2(row_w, 20.0));
+    let full = egui::Rect::from_min_size(egui::pos2(dx + 16.0, dy + 84.0), egui::vec2(row_w, 20.0));
+    ApplyConfirmRects { dlg, yes, no, cancel, merge, full }
+}
+
+/// Radio-style choice row of a measured dialog: 12px circle at the left of
+/// `row`, filled dot when selected, 13px black label after it.
+fn draw_radio_row(p: &egui::Painter, row: egui::Rect, label: &str, selected: bool) {
+    let center = egui::pos2(row.left() + 6.0, row.center().y);
+    p.circle_stroke(center, 6.0, egui::Stroke::new(1.0, BTN_BORDER_A0));
+    if selected {
+        p.circle_filled(center, 3.0, egui::Color32::BLACK);
+    }
+    text(p, row.left() + 20.0, row.top() + 2.0, label, 13.0, egui::Color32::BLACK);
 }
 
 fn object_kind_label(k: &ObjectKind) -> &'static str {
@@ -1216,6 +1261,8 @@ struct App {
     path_dialog: Option<PathDialog>,
     /// «Применить конфигурацию базы данных» confirmation is showing.
     apply_confirm: bool,
+    /// Mode chosen in that confirmation (merge or full synchronization).
+    apply_mode: ApplyMode,
     project_notice: Option<(String, f64)>,
     last_window_title: String,
     editor_open: bool,
@@ -1343,6 +1390,7 @@ impl Default for App {
             file_menu_open: false,
             path_dialog: None,
             apply_confirm: false,
+            apply_mode: ApplyMode::Full,
             project_notice: None,
             last_window_title: String::new(),
             editor_open: false,
@@ -3482,6 +3530,13 @@ impl App {
     /// Make `project` the current one and mirror it into the designer tree.
     fn adopt_project(&mut self, project: Project) {
         self.session.db.config = project.model.to_configuration();
+        self.reset_designer_view();
+        self.project = Some(project);
+    }
+
+    /// Reset the transient designer tree/properties state (after the session
+    /// configuration changed underneath it).
+    fn reset_designer_view(&mut self) {
         self.designer_sel = "root".into();
         self.designer_expanded = HashSet::from(["root".to_string()]);
         self.designer_props = None;
@@ -3492,7 +3547,6 @@ impl App {
         self.designer_type_menu = None;
         self.designer_kind_menu = None;
         self.designer_warning = None;
-        self.project = Some(project);
     }
 
     fn open_project_path(&mut self, path: &Path, now: f64) {
@@ -3690,7 +3744,13 @@ impl App {
             FileAction::SaveAs => self.open_path_dialog(DialogAction::SaveAs),
             FileAction::OpenRecent(path) => self.open_project_path(&path, now),
             FileAction::ApplyConfig => {
-                if self.project.is_some() {
+                if let Some(project) = self.project.as_ref() {
+                    // A project smaller than the running base defaults to a
+                    // merge so the base objects it does not describe survive.
+                    self.apply_mode = default_apply_mode(
+                        model_object_count(&project.model),
+                        self.session.db.config.objects.len(),
+                    );
                     self.apply_confirm = true;
                 } else {
                     self.notify("Нет открытого проекта", now);
@@ -3716,6 +3776,9 @@ impl App {
 
     /// Apply the project model to the running database and rebuild the view.
     ///
+    /// The mode chosen in the confirmation picks a full synchronization
+    /// ([`Session::apply_configuration`]) or a merge that keeps base objects the
+    /// project does not mention ([`Session::apply_configuration_merged`]).
     /// On success the designer tree and properties are rebuilt from the
     /// applied model. The project is saved (clearing its dirty flag) only when
     /// it already has a path, see [`save_project_after_apply`]; a never-saved
@@ -3725,7 +3788,16 @@ impl App {
             self.notify("Нет открытого проекта", now);
             return;
         };
-        match self.session.apply_configuration(&project.model) {
+        let mode = self.apply_mode;
+        // Full sync returns an ApplyError, merge a String: unify for the notice.
+        let outcome: Result<ApplyReport, String> = match mode {
+            ApplyMode::Merge => self.session.apply_configuration_merged(&project.model),
+            ApplyMode::Full => self
+                .session
+                .apply_configuration(&project.model)
+                .map_err(|e| e.to_string()),
+        };
+        match outcome {
             Ok(report) => {
                 let mut project = project;
                 let summary = apply_summary(&report);
@@ -3737,9 +3809,17 @@ impl App {
                         self.save_recent_list();
                     }
                 }
-                // The session now runs the applied configuration; rebuilding
-                // from the project model drops stale tree/properties state.
-                self.adopt_project(project);
+                if mode.is_merge() {
+                    // The session now holds the merged configuration: keep it
+                    // (the project is only the part it describes) and rebuild
+                    // the tree from the session instead of adopting the model.
+                    self.reset_designer_view();
+                    self.project = Some(project);
+                } else {
+                    // The session now runs the applied configuration; rebuilding
+                    // from the project model drops stale tree/properties state.
+                    self.adopt_project(project);
+                }
                 self.toast_lines =
                     Some(("Конфигурация применена".to_string(), summary, now));
             }
@@ -4069,6 +4149,18 @@ impl App {
             &ellipsize(&name, 52),
             12.0,
             MENU_HINT,
+        );
+        draw_radio_row(
+            p,
+            r.merge,
+            "Слить с базой",
+            self.apply_mode == ApplyMode::Merge,
+        );
+        draw_radio_row(
+            p,
+            r.full,
+            "Полная синхронизация",
+            self.apply_mode == ApplyMode::Full,
         );
         p.rect_stroke(
             egui::Rect::from_min_size(
@@ -4544,7 +4636,11 @@ impl App {
             if let Some(pos) = pointer {
                 if self.apply_confirm {
                     let r = apply_confirm_rects(egui::pos2(x, y), w, bottom - y);
-                    if r.yes.contains(pos) {
+                    if r.merge.contains(pos) {
+                        self.apply_mode = ApplyMode::Merge;
+                    } else if r.full.contains(pos) {
+                        self.apply_mode = ApplyMode::Full;
+                    } else if r.yes.contains(pos) {
                         self.apply_confirm = false;
                         self.apply_project_configuration(now);
                     } else if r.no.contains(pos) || r.cancel.contains(pos) {
@@ -6464,6 +6560,50 @@ mod tests {
         ] {
             assert!(summary.contains(part), "{:?} missing {:?}", summary, part);
         }
+    }
+
+    #[test]
+    fn apply_summary_reports_objects_kept_by_a_merge() {
+        let mut report = ApplyReport::default();
+        report.kept_objects = 4;
+        let summary = apply_summary(&report);
+        assert!(summary.contains("оставлено объектов: 4"), "{:?}", summary);
+    }
+
+    #[test]
+    fn apply_mode_defaults_to_merge_only_for_a_smaller_project() {
+        assert_eq!(default_apply_mode(2, 5), ApplyMode::Merge);
+        assert_eq!(default_apply_mode(5, 5), ApplyMode::Full);
+        assert_eq!(default_apply_mode(6, 5), ApplyMode::Full);
+    }
+
+    #[test]
+    fn model_object_count_covers_objects_and_registers() {
+        use clone1c_rust::designer::model::AccKind;
+        let mut model = ConfigModel::new("М", "М");
+        assert_eq!(model_object_count(&model), 0);
+        model.add_catalog("Спр", "Спр").unwrap();
+        model.add_document("Док", "Док").unwrap();
+        model
+            .add_accumulation_register("РегН", "РегН", AccKind::Balances)
+            .unwrap();
+        model.add_information_register("РегС", "РегС", false).unwrap();
+        assert_eq!(model_object_count(&model), 4);
+    }
+
+    #[test]
+    fn apply_mode_rows_fit_between_the_name_and_the_buttons() {
+        let r = apply_confirm_rects(egui::pos2(0.0, 0.0), 1000.0, 600.0);
+        for row in [r.merge, r.full] {
+            assert!(row.top() >= r.dlg.top(), "{:?}", row);
+            assert!(row.bottom() <= r.dlg.bottom(), "{:?}", row);
+        }
+        assert!(r.merge.bottom() <= r.full.top());
+        assert!(r.full.bottom() < r.yes.top());
+        // The measured button size is unchanged.
+        assert_eq!((r.yes.width(), r.yes.height()), (69.0, 27.0));
+        assert!(r.merge.left() > r.dlg.left());
+        assert!(r.merge.right() < r.dlg.right());
     }
 
     #[test]
