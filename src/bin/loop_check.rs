@@ -5,9 +5,9 @@
 //!
 //! a) load the designer project `examples/gui_project.txt`;
 //! b) load the base copy into a [`Db`] and apply the project model on top of the
-//!    base configuration with [`apply_config::apply_to_db`] (merging the project
-//!    edits into the base model keeps existing data, so the migration does not
-//!    refuse the update as data loss);
+//!    base configuration with [`apply_config::apply_model_merged`] (a merge
+//!    keeps every base object the project does not mention, so the migration
+//!    cannot refuse the update as data loss);
 //! c) create an enterprise [`Session`] from the result, add a catalog item, a
 //!    document with a tabular line, write and post it;
 //! d) save the database into a second 1CD copy with
@@ -16,7 +16,10 @@
 //!    data also reads back under the applied configuration);
 //! f) export the CONFIG bundle of the source, save it unchanged into a third
 //!    copy and reload the configuration with
-//!    [`persist::save_configuration_to_copy`].
+//!    [`persist::save_configuration_to_copy`];
+//! g) save the CONFIG of the source edited with the project model into a fourth
+//!    copy ([`meta::config_edit::save_model_to_copy`]) and reload it: a plain
+//!    configuration reload now sees the project's changes.
 //!
 //! Every step prints one `PASS`/`FAIL` line; the process exits with code 1 when
 //! a step fails and prints a final summary. Documented limitations found on the
@@ -26,9 +29,9 @@ use clone1c_rust::api::Session;
 use clone1c_rust::apply_config;
 use clone1c_rust::core::persist;
 use clone1c_rust::core::{Db, Ref, Value};
-use clone1c_rust::designer::model::{
-    AccKind, AttrDef, ConfigModel, RegisterRef, TabularDef, TypeDef,
-};
+use clone1c_rust::designer::model::{AccKind, AttrDef, ConfigModel, RegisterRef, TypeDef};
+#[cfg(test)]
+use clone1c_rust::designer::model::TabularDef;
 use clone1c_rust::designer::Project;
 use clone1c_rust::meta;
 use clone1c_rust::storage::Cd1File;
@@ -127,6 +130,11 @@ impl Drop for TempDir {
 /// Objects, attributes, tabular sections, forms and registers that already
 /// exist in `base` are kept as they are (the base is the source of truth for
 /// stored data); only missing ones are added from `project`.
+///
+/// Test-only: the loop itself now applies the project with
+/// [`apply_config::apply_model_merged`], which performs this merge (and more)
+/// on the database configuration.
+#[cfg(test)]
 fn merge_models(base: &ConfigModel, project: &ConfigModel) -> ConfigModel {
     let mut merged = base.clone();
     for catalog in &project.catalogs {
@@ -161,6 +169,7 @@ fn merge_models(base: &ConfigModel, project: &ConfigModel) -> ConfigModel {
 }
 
 /// Append attributes of `source` that `target` does not have (by name).
+#[cfg(test)]
 fn merge_attributes(target: &mut Vec<AttrDef>, source: &[AttrDef]) {
     for attribute in source {
         if !target.iter().any(|a| a.name == attribute.name) {
@@ -171,6 +180,7 @@ fn merge_attributes(target: &mut Vec<AttrDef>, source: &[AttrDef]) {
 
 /// Append tabular sections of `source` that `target` does not have; an
 /// existing section gets the missing attributes.
+#[cfg(test)]
 fn merge_tabular(target: &mut Vec<TabularDef>, source: &[TabularDef]) {
     for section in source {
         match target.iter_mut().find(|s| s.name == section.name) {
@@ -191,6 +201,87 @@ fn object_has_attribute(config: &meta::Configuration, object: &str, name: &str) 
                     .any(|ts| ts.attribute(name).is_some())
         })
         .unwrap_or(false)
+}
+
+/// Check that every base object `modeled` does not mention is still present
+/// and unchanged in `applied`; returns how many were checked.
+///
+/// This is the merge guarantee the loop relies on: a merged apply may add or
+/// update modeled objects, but it must never remove or rewrite a base object
+/// the project is silent about.
+fn check_base_objects_kept(
+    base: &meta::Configuration,
+    applied: &meta::Configuration,
+    modeled: &meta::Configuration,
+) -> Result<usize, String> {
+    let mut kept = 0;
+    for object in &base.objects {
+        if modeled.object(&object.name).is_some() {
+            continue;
+        }
+        match applied.object(&object.name) {
+            Some(current) if current == object => kept += 1,
+            Some(_) => {
+                return Err(format!(
+                    "base object {} was changed by the merged apply",
+                    object.name
+                ))
+            }
+            None => {
+                return Err(format!(
+                    "base object {} was removed by the merged apply",
+                    object.name
+                ))
+            }
+        }
+    }
+    Ok(kept)
+}
+
+/// Check that a reloaded configuration carries the model's configuration and
+/// catalog/document synonyms; returns how many objects matched.
+fn check_config_matches_model(
+    config: &meta::Configuration,
+    model: &ConfigModel,
+) -> Result<usize, String> {
+    if config.synonym != model.synonym {
+        return Err(format!(
+            "configuration synonym is {:?}, expected {:?}",
+            config.synonym, model.synonym
+        ));
+    }
+    let mut checked = 0;
+    for catalog in &model.catalogs {
+        let object = config
+            .object(&catalog.name)
+            .ok_or_else(|| format!("catalog {} is missing from the CONFIG", catalog.name))?;
+        if object.kind != meta::ObjectKind::Catalog {
+            return Err(format!("{} is not a catalog in CONFIG", catalog.name));
+        }
+        if object.synonym != catalog.synonym {
+            return Err(format!(
+                "catalog {} synonym is {:?}, expected {:?}",
+                catalog.name, object.synonym, catalog.synonym
+            ));
+        }
+        checked += 1;
+    }
+    for document in &model.documents {
+        let object = config
+            .object(&document.name)
+            .ok_or_else(|| format!("document {} is missing from the CONFIG", document.name))?;
+        if object.kind != meta::ObjectKind::Document {
+            return Err(format!("{} is not a document in CONFIG", document.name));
+        }
+        if object.synonym != document.synonym {
+            return Err(format!(
+                "document {} synonym is {:?}, expected {:?}",
+                document.name, object.synonym, document.synonym
+            ));
+        }
+        checked += 1;
+    }
+    Ok(checked)
 }
 
 /// Check that the saved catalog item and document are readable from a
@@ -326,11 +417,13 @@ fn run(report: &mut Report) -> Result<(), String> {
     // a) project ------------------------------------------------------------
     let project = step(report, "a)", load_project())?;
 
-    // b) base copy + apply --------------------------------------------------
+    // b) base copy + merge-style apply --------------------------------------
     let source_cd1 = Cd1File::open(&source).map_err(|e| format!("opening source: {}", e))?;
     let (base_config, db) = persist::load_from_cd1(&source_cd1)
         .map_err(|e| format!("loading the base copy: {}", e))?;
-    let mut model = merge_models(&ConfigModel::from_configuration(&base_config), &project);
+    // The project is applied as-is on top of the base; the register is only
+    // added so the posted document has somewhere to write its movements.
+    let mut model = project.clone();
     model
         .add_accumulation_register(REGISTER, "Остатки товаров", AccKind::Balances)
         .map_err(|e| format!("adding register {}: {}", REGISTER, e))?;
@@ -362,7 +455,7 @@ fn run(report: &mut Report) -> Result<(), String> {
         .map_err(|e| format!("adding register resource: {}", e))?;
 
     let mut db = db;
-    let apply_report = apply_config::apply_to_db(&model, &mut db)
+    let apply_report = apply_config::apply_model_merged(&model, &mut db)
         .map_err(|e| format!("applying the project model: {}", e))?;
     if !object_has_attribute(&db.config, CATALOG, "Наименование") {
         return Err(format!("{} has no Наименование attribute after apply", CATALOG));
@@ -370,13 +463,29 @@ fn run(report: &mut Report) -> Result<(), String> {
     if db.config.object(REGISTER).is_none() {
         return Err(format!("register {} is missing after apply", REGISTER));
     }
+    // Merge guarantee: base objects the project does not mention survive
+    // unchanged (the full apply would have removed them).
+    let modeled = model.to_configuration();
+    let kept = check_base_objects_kept(&base_config, &db.config, &modeled)?;
+    if kept != apply_report.kept_objects {
+        return Err(format!(
+            "{} base objects kept in the configuration, but the apply reported {}",
+            kept, apply_report.kept_objects
+        ));
+    }
+    if kept == 0 {
+        report.note(
+            "the base has no object outside the project, so no base-only object can be \
+             observed here: the keep guarantee is covered by the helper tests.",
+        );
+    }
     report.pass(
         "b)",
         &format!(
-            "applied project on the base copy: {} added, {} removed, {} changed objects",
+            "merged project on the base copy: {} added, {} changed objects, {} base objects kept",
             apply_report.migration.added_objects.len(),
-            apply_report.migration.removed_objects.len(),
-            apply_report.changed_objects.len()
+            apply_report.changed_objects.len(),
+            kept
         ),
     );
     let applied_config = db.config.clone();
@@ -451,7 +560,7 @@ fn run(report: &mut Report) -> Result<(), String> {
     report.note(
         "save_to_cd1 rewrites data tables only, not CONFIG: a plain reload of the data copy \
          returns the source configuration; the applied model must be reloaded with \
-         load_demo (as checked here) or written separately (see step f).",
+         load_demo (as checked here) or written separately (see step g).",
     );
 
     // f) CONFIG bundle round trip -------------------------------------------
@@ -471,6 +580,22 @@ fn run(report: &mut Report) -> Result<(), String> {
             "CONFIG bundle ({} files) saved unchanged and reloaded: {} objects",
             bundle.matches("#FILE ").count(),
             after.objects.len()
+        ),
+    );
+
+    // g) CONFIG edited with the project model -------------------------------
+    let model_copy = dir.0.join("config-model.1CD");
+    let edit_report = meta::config_edit::save_model_to_copy(&source, &model_copy, &project)
+        .map_err(|e| format!("saving the project CONFIG: {}", e))?;
+    let model_config = load_config(&model_copy)?;
+    let matched = check_config_matches_model(&model_config, &project)?;
+    report.pass(
+        "g)",
+        &format!(
+            "CONFIG saved from the project ({} files, {} fields) and reloaded: {} model objects match",
+            edit_report.changed_files.len(),
+            edit_report.changed_fields,
+            matched
         ),
     );
 
@@ -657,6 +782,81 @@ mod tests {
         assert!(object_has_attribute(&config, "Д", "Колонка"));
         assert!(!object_has_attribute(&config, "С", "Колонка"));
         assert!(!object_has_attribute(&config, "Нет", "Свой"));
+    }
+
+    fn base_with_two_objects() -> meta::Configuration {
+        let mut model = ConfigModel::new("База", "База");
+        model.add_catalog("Старый", "Старый").unwrap();
+        model.add_document("Документ", "Документ").unwrap();
+        model.to_configuration()
+    }
+
+    #[test]
+    fn base_only_objects_are_counted_as_kept() {
+        let base = base_with_two_objects();
+        let modeled = ConfigModel::new("Проект", "Проект").to_configuration();
+        assert_eq!(check_base_objects_kept(&base, &base, &modeled).unwrap(), 2);
+    }
+
+    #[test]
+    fn base_only_check_detects_removed_and_changed_objects() {
+        let base = base_with_two_objects();
+        let modeled = ConfigModel::new("Проект", "Проект").to_configuration();
+
+        let mut removed = base.clone();
+        removed.objects.retain(|o| o.name != "Старый");
+        let err = check_base_objects_kept(&base, &removed, &modeled).unwrap_err();
+        assert!(err.contains("Старый") && err.contains("removed"), "{}", err);
+
+        let mut changed = base.clone();
+        changed
+            .objects
+            .iter_mut()
+            .find(|o| o.name == "Документ")
+            .unwrap()
+            .synonym = "Другой".into();
+        let err = check_base_objects_kept(&base, &changed, &modeled).unwrap_err();
+        assert!(err.contains("Документ") && err.contains("changed"), "{}", err);
+    }
+
+    #[test]
+    fn modeled_objects_are_not_counted_as_kept() {
+        let base = base_with_two_objects();
+        let mut model = ConfigModel::new("Проект", "Проект");
+        model.add_catalog("Старый", "Старый").unwrap();
+        let modeled = model.to_configuration();
+        assert_eq!(check_base_objects_kept(&base, &base, &modeled).unwrap(), 1);
+    }
+
+    #[test]
+    fn config_check_accepts_model_synonyms() {
+        let mut model = ConfigModel::new("Проект", "Проект");
+        model.add_catalog("Справочник", "Синоним справочника").unwrap();
+        model.add_document("Документ", "Синоним документа").unwrap();
+        let config = model.to_configuration();
+        assert_eq!(check_config_matches_model(&config, &model).unwrap(), 2);
+    }
+
+    #[test]
+    fn config_check_detects_synonym_differences() {
+        let mut model = ConfigModel::new("Проект", "Проект");
+        model.add_catalog("Справочник", "Синоним справочника").unwrap();
+        let config = model.to_configuration();
+
+        let mut wrong_config = config.clone();
+        wrong_config.synonym = "Другой".into();
+        let err = check_config_matches_model(&wrong_config, &model).unwrap_err();
+        assert!(err.contains("configuration synonym"), "{}", err);
+
+        let mut wrong_object = config.clone();
+        wrong_object.objects[0].synonym = "Другой".into();
+        let err = check_config_matches_model(&wrong_object, &model).unwrap_err();
+        assert!(err.contains("Справочник"), "{}", err);
+
+        let mut missing = config;
+        missing.objects.clear();
+        let err = check_config_matches_model(&missing, &model).unwrap_err();
+        assert!(err.contains("missing"), "{}", err);
     }
 
     #[test]
