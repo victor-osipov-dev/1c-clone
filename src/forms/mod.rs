@@ -5,6 +5,7 @@
 //! maps this model onto the measured 1C skin; the data layer binds it to `core`.
 //! This replaces the hand-coded screens as the engine matures.
 
+pub mod default_forms;
 pub mod runtime;
 
 pub use runtime::{CloseDecision, FormError, ItemForm, ListForm, ListRow};

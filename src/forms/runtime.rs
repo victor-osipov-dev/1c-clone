@@ -11,7 +11,7 @@
 //! events run read-only; write events run inside a `core::Db` transaction so
 //! `Отказ` or a module error rolls back both the database and the form.
 
-use super::FormModel;
+use super::{default_forms, FormModel};
 use crate::core::{CatalogItem, Db, DbError, DocumentObject, TabularRow, Value};
 use crate::lang::{FormEvent, FormEventInput, FormEventOutcome, Interp};
 use crate::meta::ObjectKind;
@@ -120,9 +120,21 @@ fn require_kind(db: &Db, name: &str, kind: ObjectKind) -> Result<(), FormError> 
     Ok(())
 }
 
+/// Item form model for an object.
+///
+/// A form configured on the metadata object is preferred; when the object has
+/// no item form at all, the auto-generated default form from
+/// [`default_forms`] is used, so an object without forms can still be opened
+/// and edited.
 fn build_model(db: &Db, name: &str) -> Result<FormModel, FormError> {
-    FormModel::build_item(&db.config, name)
-        .ok_or_else(|| FormError::BadField(name.to_string()))
+    let obj = db
+        .config
+        .object(name)
+        .ok_or_else(|| FormError::Db(DbError::ObjectNotFound(name.to_string())))?;
+    if !matches!(obj.kind, ObjectKind::Catalog | ObjectKind::Document) {
+        return Err(FormError::BadField(name.to_string()));
+    }
+    Ok(default_forms::item_form(obj))
 }
 
 /// Default values for the object's own metadata attributes (excluding special
@@ -913,8 +925,8 @@ impl ListForm {
         if !matches!(obj.kind, ObjectKind::Catalog | ObjectKind::Document) {
             return Err(FormError::BadField(object_name.to_string()));
         }
-        let model = FormModel::build_list(&db.config, object_name)
-            .ok_or_else(|| FormError::BadField(object_name.to_string()))?;
+        // Configured list form first; a generated default form otherwise.
+        let model = default_forms::list_form(obj);
         let mut form = ListForm {
             object: model.object.clone(),
             object_kind: model.object_kind.clone(),
@@ -1747,5 +1759,172 @@ mod tests {
         assert_eq!(opened.fields.get("Цена"), Some(&Value::Number(60.0)));
         assert_eq!(opened.number, form.number);
         assert!(!opened.dirty);
+    }
+
+    fn plain_attr(name: &str, ty: crate::meta::TypeDef) -> crate::meta::Attribute {
+        crate::meta::Attribute {
+            name: name.into(),
+            synonym: name.into(),
+            ty,
+            required: false,
+            role: crate::meta::AttributeRole::Attribute,
+        }
+    }
+
+    /// Configuration with a catalog and a document that define no forms.
+    fn plain_config() -> crate::meta::Configuration {
+        use crate::meta::{Configuration, MetadataObject, ObjectKind, TabularSection, TypeDef};
+        Configuration {
+            name: "Тест".into(),
+            synonym: "Тест".into(),
+            version: "1.0".into(),
+            objects: vec![
+                MetadataObject {
+                    name: "Товары".into(),
+                    synonym: "Товары".into(),
+                    kind: ObjectKind::Catalog,
+                    attributes: vec![
+                        plain_attr("Артикул", TypeDef::String { length: 20 }),
+                        plain_attr(
+                            "Цена",
+                            TypeDef::Number {
+                                length: 10,
+                                precision: 2,
+                            },
+                        ),
+                    ],
+                    tabular_sections: vec![],
+                    forms: vec![],
+                    module: String::new(),
+                    posting: false,
+                    number_length: 9,
+                    number_auto: true,
+                    periodic: false,
+                },
+                MetadataObject {
+                    name: "Счета".into(),
+                    synonym: "Счета".into(),
+                    kind: ObjectKind::Document,
+                    attributes: vec![plain_attr(
+                        "Комментарий",
+                        TypeDef::String { length: 200 },
+                    )],
+                    tabular_sections: vec![TabularSection {
+                        name: "Строки".into(),
+                        synonym: "Строки".into(),
+                        attributes: vec![
+                            plain_attr(
+                                "Товар",
+                                TypeDef::Ref {
+                                    object: "Товары".into(),
+                                },
+                            ),
+                            plain_attr(
+                                "Сумма",
+                                TypeDef::Number {
+                                    length: 10,
+                                    precision: 2,
+                                },
+                            ),
+                        ],
+                    }],
+                    forms: vec![],
+                    module: String::new(),
+                    posting: true,
+                    number_length: 8,
+                    number_auto: true,
+                    periodic: false,
+                },
+            ],
+            subsystems: vec![],
+        }
+    }
+
+    #[test]
+    fn default_item_form_used_when_object_has_no_forms() {
+        let db = Db::new(plain_config());
+        let form = ItemForm::new_catalog(&db, "Товары").unwrap();
+        assert_eq!(form.model.title, "Товары");
+        assert!(form.model.attribute("Код").is_some());
+        assert!(form.model.attribute("Артикул").is_some());
+        assert!(crate::forms::default_forms::uses_default_item_form(
+            db.config.object("Товары").unwrap()
+        ));
+    }
+
+    #[test]
+    fn default_list_form_and_selection_open_item_form() {
+        let mut db = Db::new(plain_config());
+        let mut created = ItemForm::new_catalog(&db, "Товары").unwrap();
+        created
+            .set_field("Наименование", Value::String("Товар 1".into()))
+            .unwrap();
+        created.write(&mut db).unwrap();
+        let code = created.number.clone();
+
+        let mut list = ListForm::open(&db, "Товары").unwrap();
+        assert_eq!(list.model.title, "Товары");
+        assert_eq!(list.rows.len(), 1);
+        list.select(0);
+        let opened = list.open_selected(&db).unwrap();
+        assert_eq!(opened.number, code);
+        assert_eq!(opened.model.title, "Товары");
+        assert_eq!(
+            opened.fields.get("Наименование"),
+            Some(&Value::String("Товар 1".into()))
+        );
+    }
+
+    #[test]
+    fn editing_through_default_form_writes_values() {
+        let mut db = Db::new(plain_config());
+        let mut form = ItemForm::new_catalog(&db, "Товары").unwrap();
+        form.set_field("Наименование", Value::String("Товар А".into()))
+            .unwrap();
+        form.set_field("Артикул", Value::String("A-1".into()))
+            .unwrap();
+        form.set_field("Цена", Value::Number(10.0)).unwrap();
+        form.write(&mut db).unwrap();
+
+        let item = db.catalog_item("Товары", &form.number).unwrap();
+        assert_eq!(item.description, "Товар А");
+        assert_eq!(item.attrs.get("Артикул"), Some(&Value::String("A-1".into())));
+        assert_eq!(item.attrs.get("Цена"), Some(&Value::Number(10.0)));
+    }
+
+    #[test]
+    fn default_document_form_supports_tabular_sections() {
+        let mut db = Db::new(plain_config());
+        let mut form = ItemForm::new_document(&db, "Счета").unwrap();
+        assert!(form.model.attribute("Номер").is_some());
+        assert!(form.model.attribute("Дата").is_some());
+        assert!(form.model.attribute("Проведен").is_some());
+        assert_eq!(form.model.element("Строки").unwrap().children.len(), 3);
+
+        form.set_field("Дата", Value::String("17.12.2026 12:00:00".into()))
+            .unwrap();
+        let row = form.add_table_row("Строки").unwrap();
+        form.set_cell("Строки", row, "Сумма", Value::Number(42.0))
+            .unwrap();
+        form.write(&mut db).unwrap();
+
+        let reopened = ItemForm::open_document(&db, "Счета", &form.number).unwrap();
+        assert_eq!(reopened.table_rows("Строки").len(), 1);
+        assert_eq!(
+            reopened.table_rows("Строки")[0].get("Сумма"),
+            Some(&Value::Number(42.0))
+        );
+    }
+
+    #[test]
+    fn configured_form_preferred_in_runtime() {
+        let db = demo_db();
+        let item = ItemForm::new_catalog(&db, "Номенклатура").unwrap();
+        assert_eq!(item.model.title, "ФормаЭлемента");
+        let list = ListForm::open(&db, "Номенклатура").unwrap();
+        assert_eq!(list.model.title, "ФормаСписка");
+        assert!(!crate::forms::default_forms::uses_default_list_form(
+            db.config.object("Номенклатура").unwrap()
+        ));
     }
 }
