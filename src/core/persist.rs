@@ -11,16 +11,18 @@ use super::value::{Ref, Value};
 use crate::meta::config_edit::ConfigBundle;
 use crate::meta::loader::{
     derive_physical_mapping, load_config_object_guids, load_configuration, load_dbschema,
-    load_params, parse_db_names, parse_db_schema, parse_name_mapping, CatalogMapping,
-    ConfigObjectGuid, DbNameEntry, DbSchema, DocumentMapping, ParamPayload, PhysicalMapping,
-    SchemaField, SchemaTable, TabularSectionMapping,
+    load_params, parse_db_names, parse_db_schema, parse_name_mapping, AttributeColumnMapping,
+    CatalogMapping, ConfigObjectGuid, DbNameEntry, DbSchema, DocumentMapping, MetaObjectMapping,
+    ParamPayload, PhysicalMapping, SchemaField, SchemaTable, TabularSectionMapping,
 };
-use crate::meta::{AttributeRole, Configuration, MetadataObject, ObjectKind, TypeDef};
+use crate::meta::{
+    Attribute, AttributeRole, Configuration, MetadataObject, ObjectKind, TypeDef,
+};
 use crate::storage::cd1::{FieldSpec, FieldType};
 use crate::storage::{
     Cd1Error, Cd1File, Cd1Row, Cd1Table, Cd1Value, Cd1Writer, DateTime,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 fn storage_err(context: &str, e: Cd1Error) -> DbError {
     DbError::Storage(format!("{}: {}", context, e))
@@ -885,12 +887,32 @@ fn save_tabular(
 /// is not.
 pub fn save_to_cd1(db: &Db, source: &Cd1File, target: &std::path::Path) -> Result<(), DbError> {
     let mapping = derive_physical_mapping(source, &db.config).map_err(DbError::Storage)?;
-    let mut ref_ids = build_ref_ids(source, &mapping)?;
+    let register_maps = derive_register_mappings(source, &db.config);
     let mut writer = Cd1Writer::new(source);
+    save_with_mapping(db, source, &mut writer, &mapping, &register_maps)?;
+    writer
+        .save(target)
+        .map_err(|e| storage_err("saving 1CD", e))
+}
+
+/// Write the rows of `db` through an already prepared [`Cd1Writer`].
+///
+/// `file` describes the physical layout the writer currently has: the source
+/// infobase for [`save_to_cd1`], or the source plus the schema changes made by
+/// [`save_to_cd1_with_schema`] (re-read from the writer bytes before writing
+/// rows).
+fn save_with_mapping(
+    db: &Db,
+    file: &Cd1File,
+    writer: &mut Cd1Writer,
+    mapping: &PhysicalMapping,
+    register_maps: &[RegisterMapping],
+) -> Result<(), DbError> {
+    let mut ref_ids = build_ref_ids(file, mapping)?;
     for cat in &mapping.catalogs {
         save_catalog(
-            source,
-            &mut writer,
+            file,
+            writer,
             cat,
             db.catalog_items(&cat.object_name),
             &mut ref_ids,
@@ -898,17 +920,14 @@ pub fn save_to_cd1(db: &Db, source: &Cd1File, target: &std::path::Path) -> Resul
     }
     for doc_map in &mapping.documents {
         let docs = db.documents(&doc_map.object_name);
-        let doc_ids = save_document_headers(source, &mut writer, doc_map, docs, &mut ref_ids)?;
+        let doc_ids = save_document_headers(file, writer, doc_map, docs, &mut ref_ids)?;
         for ts in &doc_map.tabular_sections {
-            save_tabular(source, &mut writer, ts, docs, &doc_ids, &ref_ids)?;
+            save_tabular(file, writer, ts, docs, &doc_ids, &ref_ids)?;
         }
     }
-    let register_maps = derive_register_mappings(source, &db.config);
-    save_registers(source, &mut writer, db, &register_maps, &ref_ids)?;
-    writer
-        .save(target)
-        .map_err(|e| storage_err("saving 1CD", e))
+    save_registers(file, writer, db, register_maps, &ref_ids)
 }
+
 
 /// Open `source_path`, write `db` into a copy and save it as `target_path`.
 pub fn save_database_copy(
@@ -918,6 +937,677 @@ pub fn save_database_copy(
 ) -> Result<(), DbError> {
     let source = Cd1File::open(source_path).map_err(|e| storage_err("opening source 1CD", e))?;
     save_to_cd1(db, &source, target_path)
+}
+
+// ---------------------------------------------------------------------------
+// Schema-aware write-back: missing tables and columns
+// ---------------------------------------------------------------------------
+//
+// `save_to_cd1` can only write objects the infobase already describes: the
+// physical mapping comes from CONFIG/DBSCHEMA/PARAMS, so an object added to
+// `db.config` has no mapping and a new attribute has no column. This path
+// closes that gap: it plans the missing tables/columns from the metadata,
+// creates them with `Cd1Writer::create_table_with_schema`/`add_field`, and then
+// writes the rows through the normal save path (`save_with_mapping`).
+//
+// Modeled decisions:
+// * 1C derives physical ids from GUIDs, which we do not have for modeled
+//   edits. New tables/columns get the next free number of their namespace
+//   (`Reference<n>`, `Document<n>`, `VT<n>`, `Fld<n>`) taken from
+//   DBSCHEMA/.si/DBNames metadata only - never from the physical tables - so
+//   applying the same model to an already written copy picks the same names
+//   and reuses the tables/columns it created instead of duplicating them;
+// * an existing table under the planned name is reused and only missing
+//   fields are appended (`add_field` fills them with type defaults for the
+//   existing rows);
+// * `CONFIG`, `DBSCHEMA` and `PARAMS` are not rewritten, so `load_from_cd1`
+//   still describes the source configuration; the written data round trips
+//   through `load_demo` with the applied configuration;
+// * only catalog/document header and tabular-section tables and register main
+//   tables are planned. Indexes, totals/turnover tables and `CONFIG` entries
+//   stay as in the source (see the module docs of `save_to_cd1`).
+
+const CATALOG_CODE_LENGTH: u32 = 50;
+const CATALOG_DESCRIPTION_LENGTH: u32 = 150;
+const DOCUMENT_NUMBER_LENGTH: u32 = 20;
+
+/// Next free ids for physical tables created by the schema-aware writer.
+struct SchemaIds {
+    reference: u32,
+    document: u32,
+    vt: u32,
+}
+
+impl SchemaIds {
+    fn from_metadata(schema: Option<&DbSchema>, mappings: &[MetaObjectMapping]) -> SchemaIds {
+        let mut reference = BTreeSet::new();
+        let mut document = BTreeSet::new();
+        let mut vt = BTreeSet::new();
+        let mut note = |name: &str| {
+            note_table_id(name, "Reference", &mut reference);
+            note_table_id(name, "Document", &mut document);
+            note_table_id(name, "VT", &mut vt);
+        };
+        if let Some(schema) = schema {
+            for table in &schema.tables {
+                note(&table.name);
+                for sub in &table.sub_tables {
+                    note(&sub.name);
+                }
+            }
+        }
+        for mapping in mappings {
+            note(&mapping.table_name);
+        }
+        let next = |used: &BTreeSet<u32>| used.iter().next_back().copied().unwrap_or(0) + 1;
+        SchemaIds {
+            reference: next(&reference),
+            document: next(&document),
+            vt: next(&vt),
+        }
+    }
+
+    fn next_reference(&mut self) -> u32 {
+        let id = self.reference;
+        self.reference += 1;
+        id
+    }
+
+    fn next_document(&mut self) -> u32 {
+        let id = self.document;
+        self.document += 1;
+        id
+    }
+
+    fn next_vt(&mut self) -> u32 {
+        let id = self.vt;
+        self.vt += 1;
+        id
+    }
+}
+
+/// Record the numeric id encoded in a physical/schema table name.
+fn note_table_id(name: &str, prefix: &str, used: &mut BTreeSet<u32>) {
+    if let Some(rest) = name.strip_prefix(prefix) {
+        if let Some(id) = rest
+            .split('_')
+            .next()
+            .and_then(|n| n.parse::<u32>().ok())
+        {
+            used.insert(id);
+        }
+    }
+}
+
+/// Physical column and 1CD field spec of a metadata attribute named `Fld<id>`.
+fn attribute_field(id: u32, ty: &TypeDef) -> (String, FieldSpec) {
+    let is_ref = matches!(ty, TypeDef::Ref { .. });
+    let column = if is_ref {
+        format!("_FLD{}RREF", id)
+    } else {
+        format!("_FLD{}", id)
+    };
+    let (ftype, length, precision) = match ty {
+        TypeDef::String { length } => (FieldType::TextVar, (*length).max(1), 0),
+        TypeDef::Number { length, precision } => (FieldType::Numeric, *length, *precision),
+        TypeDef::Date => (FieldType::DateTime, 0, 0),
+        TypeDef::Boolean => (FieldType::Bool, 0, 0),
+        TypeDef::Ref { .. } => (FieldType::Binary, 16, 0),
+        TypeDef::Any => (FieldType::TextVar, 100, 0),
+    };
+    (
+        column.clone(),
+        FieldSpec::new(column, ftype, length, precision),
+    )
+}
+
+/// Next free `Fld<id>`: the largest id known to the metadata (`DBNames`) or
+/// already used by the mapping, plus one.
+///
+/// Physical table fields are deliberately not scanned: a column this writer
+/// added earlier is not in the metadata, and counting it would allocate a new
+/// id on every apply. `claimed` holds the ids the current mapping already uses;
+/// [`allocate_field_id`] reuses an existing unclaimed column at the next id.
+fn next_field_id(db_names: &[DbNameEntry], claimed: &BTreeSet<u32>) -> u32 {
+    let mut max = 0u32;
+    for entry in db_names {
+        if entry.name.eq_ignore_ascii_case("Fld") {
+            max = max.max(entry.id);
+        }
+    }
+    for id in claimed {
+        max = max.max(*id);
+    }
+    max + 1
+}
+
+/// Take the next `Fld<id>` not used by `claimed`.
+fn allocate_field_id(next: &mut u32, claimed: &mut BTreeSet<u32>) -> u32 {
+    while claimed.contains(next) {
+        *next += 1;
+    }
+    let id = *next;
+    claimed.insert(id);
+    *next += 1;
+    id
+}
+
+/// Column ids already used by a mapping.
+fn claimed_ids(columns: &[AttributeColumnMapping]) -> BTreeSet<u32> {
+    columns.iter().filter_map(|c| c.db_name_id).collect()
+}
+
+fn column_mapping(attr: &Attribute, id: u32, physical_column: String) -> AttributeColumnMapping {
+    AttributeColumnMapping {
+        attribute_name: attr.name.clone(),
+        attribute_guid: None,
+        db_name_id: Some(id),
+        schema_field: format!("Fld{}", id),
+        physical_column,
+        confirmed_by_guid: false,
+        ty: attr.ty.clone(),
+    }
+}
+
+/// Create `name` with `specs`, or reuse an existing table and append only the
+/// fields it is missing.
+fn ensure_table(
+    source: &Cd1File,
+    writer: &mut Cd1Writer,
+    name: &str,
+    specs: &[FieldSpec],
+) -> Result<Cd1Table, DbError> {
+    match source.table(name) {
+        Some(existing) => {
+            let mut table = existing.clone();
+            for spec in specs {
+                if table.field(&spec.name).is_none() {
+                    table = writer.add_field(name, spec.clone()).map_err(|e| {
+                        storage_err(&format!("adding field {} to {}", spec.name, name), e)
+                    })?;
+                }
+            }
+            Ok(table)
+        }
+        None => writer
+            .create_table_with_schema(name, specs)
+            .map_err(|e| storage_err(&format!("creating table {}", name), e)),
+    }
+}
+
+/// Derive the physical mapping of a single metadata object. A modeled object
+/// that the source infobase does not describe yet fails here (no `.si`
+/// mapping), which the caller turns into a planned table.
+fn derive_object_mapping(
+    source: &Cd1File,
+    object: &MetadataObject,
+) -> Result<PhysicalMapping, String> {
+    let config = Configuration {
+        name: String::new(),
+        synonym: String::new(),
+        version: String::new(),
+        objects: vec![object.clone()],
+        subsystems: Vec::new(),
+    };
+    derive_physical_mapping(source, &config)
+}
+
+/// The source configuration's version of `object` (same name and kind), which
+/// is the shape the physical mapping can describe. New attributes and tabular
+/// sections are added to the mapping afterwards.
+fn physical_object<'a>(
+    source_config: &'a Configuration,
+    object: &MetadataObject,
+) -> Option<&'a MetadataObject> {
+    source_config
+        .object(&object.name)
+        .filter(|old| old.kind == object.kind)
+}
+
+/// Plan the schema updates needed by `db.config` into `writer` and return the
+/// physical mapping to write the rows through.
+fn prepare_schema(
+    db: &Db,
+    source: &Cd1File,
+    writer: &mut Cd1Writer,
+) -> Result<(PhysicalMapping, Vec<RegisterMapping>), DbError> {
+    let source_config = load_configuration(source).map_err(DbError::Storage)?;
+    let schema = load_dbschema(source)
+        .ok()
+        .and_then(|text| parse_db_schema(&text).ok());
+    let params = load_params(source).unwrap_or_default();
+    let mut name_mappings = Vec::new();
+    for param in &params {
+        if !param.filename.to_ascii_lowercase().ends_with(".si") {
+            continue;
+        }
+        if let ParamPayload::V8(value) = &param.payload {
+            name_mappings.extend(parse_name_mapping(&param.filename, value));
+        }
+    }
+    let db_names: Vec<DbNameEntry> = params
+        .iter()
+        .find(|p| p.filename.eq_ignore_ascii_case("DBNames"))
+        .and_then(|p| match &p.payload {
+            ParamPayload::V8(value) => parse_db_names(value).ok(),
+            _ => None,
+        })
+        .unwrap_or_default();
+
+    let mut ids = SchemaIds::from_metadata(schema.as_ref(), &name_mappings);
+    let mut mapping = PhysicalMapping::default();
+    for object in &db.config.objects {
+        match object.kind {
+            ObjectKind::Catalog => prepare_catalog(
+                source,
+                writer,
+                &source_config,
+                object,
+                &db_names,
+                &mut ids,
+                &mut mapping,
+            )?,
+            ObjectKind::Document => prepare_document(
+                source,
+                writer,
+                &source_config,
+                object,
+                &db_names,
+                &mut ids,
+                &mut mapping,
+            )?,
+            _ => {}
+        }
+    }
+
+    let mut register_maps = derive_register_mappings(source, &db.config);
+    extend_register_tables(source, writer, &db.config, &mut register_maps, &db_names)?;
+    Ok((mapping, register_maps))
+}
+
+fn prepare_catalog(
+    source: &Cd1File,
+    writer: &mut Cd1Writer,
+    source_config: &Configuration,
+    object: &MetadataObject,
+    db_names: &[DbNameEntry],
+    ids: &mut SchemaIds,
+    out: &mut PhysicalMapping,
+) -> Result<(), DbError> {
+    match physical_object(source_config, object) {
+        Some(base_object) => {
+            let mut derived =
+                derive_object_mapping(source, base_object).map_err(DbError::Storage)?;
+            let mut cat = derived.catalogs.pop().ok_or_else(|| {
+                DbError::Storage(format!("no catalog mapping derived for {}", object.name))
+            })?;
+            extend_catalog_columns(source, writer, &mut cat, object, db_names)?;
+            out.catalogs.push(cat);
+        }
+        None => {
+            out.catalogs
+                .push(plan_catalog_table(source, writer, object, ids)?);
+        }
+    }
+    Ok(())
+}
+
+fn prepare_document(
+    source: &Cd1File,
+    writer: &mut Cd1Writer,
+    source_config: &Configuration,
+    object: &MetadataObject,
+    db_names: &[DbNameEntry],
+    ids: &mut SchemaIds,
+    out: &mut PhysicalMapping,
+) -> Result<(), DbError> {
+    match physical_object(source_config, object) {
+        Some(base_object) => {
+            let mut derived =
+                derive_object_mapping(source, base_object).map_err(DbError::Storage)?;
+            let mut doc = derived.documents.pop().ok_or_else(|| {
+                DbError::Storage(format!("no document mapping derived for {}", object.name))
+            })?;
+            extend_document_columns(source, writer, &mut doc, object, db_names)?;
+            for section in &object.tabular_sections {
+                match doc
+                    .tabular_sections
+                    .iter()
+                    .position(|ts| ts.name == section.name)
+                {
+                    Some(pos) => extend_tabular_columns(
+                        source,
+                        writer,
+                        &mut doc.tabular_sections[pos],
+                        section,
+                        db_names,
+                    )?,
+                    None => add_tabular_mapping(source, writer, &mut doc, section, ids)?,
+                }
+            }
+            out.documents.push(doc);
+        }
+        None => {
+            out.documents
+                .push(plan_document_table(source, writer, object, ids)?);
+        }
+    }
+    Ok(())
+}
+
+/// Append `Fld<id>` columns for catalog attributes the physical table lacks.
+fn extend_catalog_columns(
+    source: &Cd1File,
+    writer: &mut Cd1Writer,
+    cat: &mut CatalogMapping,
+    object: &MetadataObject,
+    db_names: &[DbNameEntry],
+) -> Result<(), DbError> {
+    let Some(mut table) = source.table(&cat.physical_table).cloned() else {
+        return Ok(());
+    };
+    let mut claimed = claimed_ids(&cat.columns);
+    let mut next = next_field_id(db_names, &claimed);
+    for attr in &object.attributes {
+        if cat.columns.iter().any(|c| c.attribute_name == attr.name) {
+            continue;
+        }
+        let id = allocate_field_id(&mut next, &mut claimed);
+        let (column, spec) = attribute_field(id, &attr.ty);
+        if table.field(&column).is_none() {
+            table = writer.add_field(&cat.physical_table, spec).map_err(|e| {
+                storage_err(
+                    &format!("adding field {} to {}", column, cat.physical_table),
+                    e,
+                )
+            })?;
+        }
+        cat.columns.push(column_mapping(attr, id, column));
+    }
+    Ok(())
+}
+
+/// Append `Fld<id>` columns for document header attributes the table lacks.
+fn extend_document_columns(
+    source: &Cd1File,
+    writer: &mut Cd1Writer,
+    doc: &mut DocumentMapping,
+    object: &MetadataObject,
+    db_names: &[DbNameEntry],
+) -> Result<(), DbError> {
+    let Some(mut table) = source.table(&doc.physical_table).cloned() else {
+        return Ok(());
+    };
+    let mut claimed = claimed_ids(&doc.columns);
+    let mut next = next_field_id(db_names, &claimed);
+    for attr in &object.attributes {
+        if doc.columns.iter().any(|c| c.attribute_name == attr.name) {
+            continue;
+        }
+        let id = allocate_field_id(&mut next, &mut claimed);
+        let (column, spec) = attribute_field(id, &attr.ty);
+        if table.field(&column).is_none() {
+            table = writer.add_field(&doc.physical_table, spec).map_err(|e| {
+                storage_err(
+                    &format!("adding field {} to {}", column, doc.physical_table),
+                    e,
+                )
+            })?;
+        }
+        doc.columns.push(column_mapping(attr, id, column));
+    }
+    Ok(())
+}
+
+/// Append columns for tabular-section columns the physical subtable lacks.
+fn extend_tabular_columns(
+    source: &Cd1File,
+    writer: &mut Cd1Writer,
+    ts: &mut TabularSectionMapping,
+    section: &crate::meta::TabularSection,
+    db_names: &[DbNameEntry],
+) -> Result<(), DbError> {
+    let Some(mut table) = source.table(&ts.physical_table).cloned() else {
+        return Ok(());
+    };
+    let mut claimed = claimed_ids(&ts.columns);
+    let mut next = next_field_id(db_names, &claimed);
+    for attr in &section.attributes {
+        if ts.columns.iter().any(|c| c.attribute_name == attr.name) {
+            continue;
+        }
+        let id = allocate_field_id(&mut next, &mut claimed);
+        let (column, spec) = attribute_field(id, &attr.ty);
+        if table.field(&column).is_none() {
+            table = writer.add_field(&ts.physical_table, spec).map_err(|e| {
+                storage_err(
+                    &format!("adding field {} to {}", column, ts.physical_table),
+                    e,
+                )
+            })?;
+        }
+        ts.columns.push(column_mapping(attr, id, column));
+    }
+    Ok(())
+}
+
+/// Create the main table of a catalog the source infobase does not describe.
+fn plan_catalog_table(
+    source: &Cd1File,
+    writer: &mut Cd1Writer,
+    object: &MetadataObject,
+    ids: &mut SchemaIds,
+) -> Result<CatalogMapping, DbError> {
+    let table_id = ids.next_reference();
+    let schema_table = format!("Reference{}", table_id);
+    let physical_table = format!("_{}", schema_table);
+    let mut specs = vec![
+        FieldSpec::new("_IDRREF", FieldType::Binary, 16, 0),
+        FieldSpec::new("_MARKED", FieldType::Bool, 0, 0),
+        FieldSpec::new("_CODE", FieldType::TextVar, CATALOG_CODE_LENGTH, 0),
+        FieldSpec::new(
+            "_DESCRIPTION",
+            FieldType::TextVar,
+            CATALOG_DESCRIPTION_LENGTH,
+            0,
+        ),
+    ];
+    let mut columns = Vec::new();
+    for (i, attr) in object.attributes.iter().enumerate() {
+        let id = (i + 1) as u32;
+        let (column, spec) = attribute_field(id, &attr.ty);
+        specs.push(spec);
+        columns.push(column_mapping(attr, id, column));
+    }
+    ensure_table(source, writer, &physical_table, &specs)?;
+    Ok(CatalogMapping {
+        object_name: object.name.clone(),
+        object_guid: String::new(),
+        schema_table,
+        physical_table,
+        id_column: "_IDRREF".into(),
+        code_column: "_CODE".into(),
+        description_column: "_DESCRIPTION".into(),
+        marked_column: "_MARKED".into(),
+        columns,
+    })
+}
+
+/// Create the header table (and tabular subtable) of a document the source
+/// infobase does not describe.
+fn plan_document_table(
+    source: &Cd1File,
+    writer: &mut Cd1Writer,
+    object: &MetadataObject,
+    ids: &mut SchemaIds,
+) -> Result<DocumentMapping, DbError> {
+    let table_id = ids.next_document();
+    let schema_table = format!("Document{}", table_id);
+    let physical_table = format!("_{}", schema_table);
+    let mut specs = vec![
+        FieldSpec::new("_IDRREF", FieldType::Binary, 16, 0),
+        FieldSpec::new("_MARKED", FieldType::Bool, 0, 0),
+        FieldSpec::new("_DATE_TIME", FieldType::DateTime, 0, 0),
+        FieldSpec::new("_NUMBER", FieldType::TextVar, DOCUMENT_NUMBER_LENGTH, 0),
+        FieldSpec::new("_POSTED", FieldType::Bool, 0, 0),
+    ];
+    let mut columns = Vec::new();
+    for (i, attr) in object.attributes.iter().enumerate() {
+        let id = (i + 1) as u32;
+        let (column, spec) = attribute_field(id, &attr.ty);
+        specs.push(spec);
+        columns.push(column_mapping(attr, id, column));
+    }
+    ensure_table(source, writer, &physical_table, &specs)?;
+    let mut doc = DocumentMapping {
+        object_name: object.name.clone(),
+        object_guid: String::new(),
+        schema_table,
+        physical_table,
+        id_column: "_IDRREF".into(),
+        number_column: "_NUMBER".into(),
+        date_column: "_DATE_TIME".into(),
+        posted_column: "_POSTED".into(),
+        marked_column: "_MARKED".into(),
+        columns,
+        tabular_sections: Vec::new(),
+    };
+    for section in &object.tabular_sections {
+        add_tabular_mapping(source, writer, &mut doc, section, ids)?;
+    }
+    Ok(doc)
+}
+
+/// Create the physical subtable of a tabular section the source infobase does
+/// not describe.
+fn add_tabular_mapping(
+    source: &Cd1File,
+    writer: &mut Cd1Writer,
+    doc: &mut DocumentMapping,
+    section: &crate::meta::TabularSection,
+    ids: &mut SchemaIds,
+) -> Result<(), DbError> {
+    let vt_id = ids.next_vt();
+    let owner = doc.schema_table.clone();
+    let physical_table = format!("_{}_VT{}", owner, vt_id);
+    let owner_column = format!("_{}_IDRREF", owner.to_ascii_uppercase());
+    let mut specs = vec![
+        FieldSpec::new(owner_column.clone(), FieldType::Binary, 16, 0),
+        FieldSpec::new("_LINENO", FieldType::Numeric, 9, 0),
+    ];
+    let mut columns = Vec::new();
+    for (i, attr) in section.attributes.iter().enumerate() {
+        let id = (i + 1) as u32;
+        let (column, spec) = attribute_field(id, &attr.ty);
+        specs.push(spec);
+        columns.push(column_mapping(attr, id, column));
+    }
+    ensure_table(source, writer, &physical_table, &specs)?;
+    doc.tabular_sections.push(TabularSectionMapping {
+        name: section.name.clone(),
+        guid: None,
+        schema_table: format!("VT{}", vt_id),
+        physical_table,
+        document_id_column: owner_column,
+        line_no_schema_field: "LineNo".into(),
+        line_no_column: "_LINENO".into(),
+        columns,
+        confirmed_by_guid: false,
+    });
+    Ok(())
+}
+
+/// Append `Fld<id>` columns for register attributes whose physical table
+/// exists but lacks the column.
+fn extend_register_tables(
+    source: &Cd1File,
+    writer: &mut Cd1Writer,
+    config: &Configuration,
+    mappings: &mut [RegisterMapping],
+    db_names: &[DbNameEntry],
+) -> Result<(), DbError> {
+    for map in mappings.iter_mut() {
+        if map.create_schema.is_some() {
+            // The table is created with its complete planned schema on save.
+            continue;
+        }
+        let Some(object) = config.object(&map.object_name) else {
+            continue;
+        };
+        let Some(mut table) = source.table(&map.physical_table).cloned() else {
+            continue;
+        };
+        let mut claimed: BTreeSet<u32> = map.columns.iter().map(|c| {
+            c.physical_column
+                .trim_start_matches("_FLD")
+                .chars()
+                .take_while(|ch| ch.is_ascii_digit())
+                .collect::<String>()
+                .parse::<u32>()
+                .unwrap_or(0)
+        }).collect();
+        claimed.remove(&0);
+        let mut next = next_field_id(db_names, &claimed);
+        for attr in &object.attributes {
+            if map.columns.iter().any(|c| c.attribute_name == attr.name) {
+                continue;
+            }
+            let id = allocate_field_id(&mut next, &mut claimed);
+            let (column, spec) = attribute_field(id, &attr.ty);
+            if table.field(&column).is_none() {
+                table = writer.add_field(&map.physical_table, spec).map_err(|e| {
+                    storage_err(
+                        &format!("adding field {} to {}", column, map.physical_table),
+                        e,
+                    )
+                })?;
+            }
+            map.columns.push(RegisterColumnMapping {
+                attribute_name: attr.name.clone(),
+                physical_column: column,
+                ty: attr.ty.clone(),
+                is_dimension: attribute_is_dimension(attr),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Write `db` into a copy of `source`, creating the physical tables and
+/// columns `db.config` needs but the source infobase does not have.
+///
+/// Existing tables keep their rows; new attributes are appended with
+/// [`Cd1Writer::add_field`] (existing rows get the type default), new objects
+/// get a table with the metadata-derived schema. The result is written to
+/// `target`; `source` is only read. See the section comment above for the
+/// modeled id allocation and the `CONFIG` limitation.
+pub fn save_to_cd1_with_schema(
+    db: &Db,
+    source: &Cd1File,
+    target: &std::path::Path,
+) -> Result<(), DbError> {
+    let mut writer = Cd1Writer::new(source);
+    let (mapping, register_maps) = prepare_schema(db, source, &mut writer)?;
+    // Re-read the writer bytes so the save path sees the prepared layout
+    // (created tables, appended fields and migrated rows) while continuing to
+    // write through the same writer.
+    let prepared = Cd1File::from_bytes(writer.bytes().to_vec())
+        .map_err(|e| storage_err("re-reading prepared 1CD", e))?;
+    save_with_mapping(db, &prepared, &mut writer, &mapping, &register_maps)?;
+    writer
+        .save(target)
+        .map_err(|e| storage_err("saving 1CD", e))
+}
+
+/// Open `source_path`, write `db` into a copy with the schema-aware writer and
+/// save it as `target_path`.
+pub fn save_database_copy_with_schema(
+    db: &Db,
+    source_path: &std::path::Path,
+    target_path: &std::path::Path,
+) -> Result<(), DbError> {
+    let source = Cd1File::open(source_path).map_err(|e| storage_err("opening source 1CD", e))?;
+    save_to_cd1_with_schema(db, &source, target_path)
 }
 
 // ---------------------------------------------------------------------------
@@ -1956,7 +2646,7 @@ pub(crate) fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
 
 /// Replace `target` with `tmp` (on Windows a rename cannot overwrite, so an
 /// existing target is removed and the rename retried).
-fn replace_file(tmp: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
+pub(crate) fn replace_file(tmp: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
     match std::fs::rename(tmp, target) {
         Ok(()) => Ok(()),
         Err(first) => {
@@ -3430,5 +4120,139 @@ mod tests {
         assert_eq!(columns.len(), 2);
         assert!(columns[0].is_dimension, "Номенклатура is a dimension");
         assert!(!columns[1].is_dimension, "Количество is a resource");
+    }
+
+    // ---- Schema-aware save ------------------------------------------------
+
+    #[test]
+    fn schema_save_creates_new_tables_and_columns_with_values() {
+        let Some((_dir, source_path)) = copy_real_infobase("schema-save") else {
+            return;
+        };
+        let target = source_path.with_file_name("target.1CD");
+        let file = Cd1File::open(&source_path).unwrap();
+        let (config, mut db) = load_from_cd1(&file).unwrap();
+
+        // A new attribute on an existing catalog, with a stored value.
+        let catalog = config
+            .objects
+            .iter()
+            .find(|o| o.kind == ObjectKind::Catalog)
+            .unwrap()
+            .name
+            .clone();
+        let code = db.catalog_items(&catalog)[0].code.clone();
+        db.config
+            .objects
+            .iter_mut()
+            .find(|o| o.name == catalog)
+            .unwrap()
+            .attributes
+            .push(Attribute {
+                name: "Артикул".into(),
+                synonym: "Артикул".into(),
+                ty: TypeDef::String { length: 20 },
+                required: false,
+                role: AttributeRole::Attribute,
+            });
+        db.catalog_item_mut(&catalog, &code)
+            .unwrap()
+            .attrs
+            .insert("Артикул".into(), Value::String("A-1".into()));
+
+        // A whole catalog the infobase does not describe, with one row.
+        db.config.objects.push(MetadataObject {
+            name: "Валюты".into(),
+            synonym: "Валюты".into(),
+            kind: ObjectKind::Catalog,
+            attributes: vec![Attribute {
+                name: "Курс".into(),
+                synonym: "Курс".into(),
+                ty: TypeDef::Number {
+                    length: 10,
+                    precision: 2,
+                },
+                required: false,
+                role: AttributeRole::Attribute,
+            }],
+            tabular_sections: Vec::new(),
+            forms: Vec::new(),
+            module: String::new(),
+            posting: false,
+            number_length: 0,
+            number_auto: false,
+            periodic: false,
+        });
+        db.catalogs.insert("Валюты".into(), Vec::new());
+        db.create_catalog_item("Валюты", "", "Доллар").unwrap();
+        db.catalog_item_mut("Валюты", "000000001")
+            .unwrap()
+            .attrs
+            .insert("Курс".into(), Value::Number(91.5));
+
+        save_to_cd1_with_schema(&db, &file, &target).unwrap();
+
+        let saved = Cd1File::open(&target).unwrap();
+        // The existing table got exactly one new column and kept the value.
+        let source_table = file.table("_Reference53").unwrap();
+        let saved_table = saved.table("_Reference53").unwrap();
+        assert_eq!(saved_table.fields.len(), source_table.fields.len() + 1);
+        let column = saved_table
+            .fields
+            .iter()
+            .find(|f| source_table.field(&f.name).is_none())
+            .unwrap()
+            .name
+            .clone();
+        let row = non_empty_rows_of(&saved, "_Reference53")
+            .into_iter()
+            .find(|r| {
+                saved.value(saved_table, r, "_CODE").unwrap() == Cd1Value::Text(code.clone())
+            })
+            .expect("existing catalog row");
+        assert_eq!(
+            saved.value(saved_table, &row, &column).unwrap(),
+            Cd1Value::Text("A-1".into())
+        );
+
+        // The new catalog table exists with its row.
+        let new_table = saved
+            .tables
+            .iter()
+            .find(|t| t.name.starts_with("_Reference") && t.name != "_Reference53")
+            .expect("new catalog table")
+            .clone();
+        let rows = non_empty_rows_of(&saved, &new_table.name);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            saved.value(&new_table, &rows[0], "_CODE").unwrap(),
+            Cd1Value::Text("000000001".into())
+        );
+        assert_eq!(
+            saved.value(&new_table, &rows[0], "_FLD1").unwrap(),
+            Cd1Value::Number(91.5)
+        );
+
+        // Reloading through the same planned mapping shows the new object and
+        // attribute with their values.
+        let mut writer = Cd1Writer::new(&saved);
+        let (mapping, _register_maps) = prepare_schema(&db, &saved, &mut writer).unwrap();
+        let reloaded = load_with_mapping(&saved, &db.config, &mapping).unwrap();
+        assert_eq!(
+            reloaded
+                .catalog_item(&catalog, &code)
+                .unwrap()
+                .attrs
+                .get("Артикул"),
+            Some(&Value::String("A-1".into()))
+        );
+        assert_eq!(
+            reloaded
+                .catalog_item("Валюты", "000000001")
+                .unwrap()
+                .attrs
+                .get("Курс"),
+            Some(&Value::Number(91.5))
+        );
     }
 }

@@ -49,6 +49,13 @@
 //! is written through a temporary file in its directory that is renamed only
 //! after a successful save, so a failed apply leaves no partial target.
 //!
+//! [`apply_model_to_base_schema`] does the same but also materializes the
+//! physical schema the applied configuration needs: objects without a table get
+//! one and new attributes get a column, so a model edit no longer leaves the
+//! data without a place to live. Its default mode is merge (a project on top of
+//! the base); [`apply_model_to_base_schema_with`] can run a full synchronization
+//! instead.
+//!
 //! The writer rewrites the target's *data* tables only. The `CONFIG` metadata
 //! table is not written back yet, so reopening the written target with
 //! [`crate::core::persist::load_from_cd1`] still describes the source
@@ -514,13 +521,110 @@ pub fn apply_model_to_base_copy(
     Ok(report)
 }
 
+/// How [`apply_model_to_base_schema`] treats base objects the model does not
+/// mention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ModelApplyMode {
+    /// Default: the model is a project on top of the base configuration
+    /// ([`apply_model_merged`]). Base objects the model does not mention are
+    /// kept, and attributes/sections are merged by name.
+    #[default]
+    Merge,
+    /// The model is the whole configuration ([`apply_to_db`]). Objects the
+    /// model does not describe are removed (refused when they hold data).
+    Full,
+}
+
+/// Applies `model` to the infobase stored in `source`, creates the physical
+/// tables and columns the applied configuration needs, and writes the result to
+/// `target`.
+///
+/// This is the schema-aware counterpart of [`apply_model_to_base_copy`], which
+/// only rewrites the data tables the source infobase already describes. Here
+/// the applied configuration is also materialized physically:
+///
+/// * every catalog/document/register of the applied configuration without a
+///   physical table gets one, with a schema derived from the metadata
+///   ([`crate::core::persist::save_to_cd1_with_schema`]);
+/// * attributes of existing objects that have no column yet are appended with
+///   `add_field` (existing rows get the type default);
+/// * the data rows are written afterwards through the normal save path.
+///
+/// The default mode is [`ModelApplyMode::Merge`] (a project on top of the
+/// base); use [`apply_model_to_base_schema_with`] for a full synchronization.
+///
+/// `source` is never modified: `target` resolving to the same file is refused
+/// with [`ApplyError::TargetIsSource`], and the target is written through a
+/// temporary file next to it that is renamed only on success.
+///
+/// # Limitations
+///
+/// `CONFIG`, `DBSCHEMA` and `PARAMS` are not rewritten (the current writer has
+/// no full `CONFIG` serialization), so reopening the target with
+/// [`crate::core::persist::load_from_cd1`] still shows the source
+/// configuration. The written data is read back with
+/// [`crate::core::persist::load_demo`] and the applied configuration. Physical
+/// ids of modeled objects are allocated deterministically (next free number),
+/// not the GUID-derived ids 1C itself would choose, and indexes, totals and
+/// turnover tables are not created.
+pub fn apply_model_to_base_schema(
+    model: &ConfigModel,
+    source: &Path,
+    target: &Path,
+) -> Result<ApplyReport, ApplyError> {
+    apply_model_to_base_schema_with(model, source, target, ModelApplyMode::Merge)
+}
+
+/// [`apply_model_to_base_schema`] with an explicit [`ModelApplyMode`].
+pub fn apply_model_to_base_schema_with(
+    model: &ConfigModel,
+    source: &Path,
+    target: &Path,
+    mode: ModelApplyMode,
+) -> Result<ApplyReport, ApplyError> {
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                ApplyError::Io(format!("creating {}: {}", parent.display(), e))
+            })?;
+        }
+    }
+    refuse_source_target(source, target)?;
+
+    let file = Cd1File::open(source).map_err(|e| {
+        ApplyError::Io(format!("opening source infobase {}: {}", source.display(), e))
+    })?;
+    let (_config, mut db) = persist::load_from_cd1(&file)?;
+    let before = db.config.clone();
+
+    let applied = match mode {
+        ModelApplyMode::Merge => apply_model_merged(model, &mut db)?,
+        ModelApplyMode::Full => apply_to_db(model, &mut db)?,
+    };
+    apply_model_metadata(model, &mut db.config);
+    let mut report = build_report(&before, &db.config, applied.migration);
+    report.kept_objects = applied.kept_objects;
+
+    let temp = temp_path_for(target);
+    let result = persist::save_to_cd1_with_schema(&db, &file, &temp)
+        .map_err(ApplyError::Database)
+        .and_then(|()| {
+            persist::replace_file(&temp, target).map_err(|e| {
+                ApplyError::Io(format!("replacing {}: {}", target.display(), e))
+            })
+        });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result.map(|()| report)
+}
+
 /// Refuses a target that resolves to the source file.
 ///
 /// A target that does not exist cannot be the (existing) source. Existing
 /// paths are canonicalized first; on Windows the comparison is
 /// case-insensitive.
-fn refuse_source_target(source: &Path, target: &Path) -> Result<(), ApplyError> {
-    if !target.exists() {
+fn refuse_source_target(source: &Path, target: &Path) -> Result<(), ApplyError> {    if !target.exists() {
         return Ok(());
     }
     let resolve = |path: &Path| {
@@ -724,6 +828,7 @@ mod tests {
     use crate::designer::{ObjectRef, TypeDef};
     use crate::meta::FormKind as MetaFormKind;
     use crate::meta::TypeDef as MetaType;
+    use crate::storage::Cd1Table;
 
     fn demo_db() -> Db {
         Db::new(demo_configuration())
@@ -1619,5 +1724,340 @@ mod tests {
 
         assert!(db.registers.contains_key("ОстаткиТоваров"));
         assert_eq!(db.config.object("ОстаткиТоваров"), Some(&before));
+    }
+
+    // ---- applying the schema to a physical base copy -----------------------
+
+    fn table_names(file: &Cd1File) -> Vec<String> {
+        file.tables.iter().map(|t| t.name.clone()).collect()
+    }
+
+    /// Table created by an apply for a modeled object: not part of the source.
+    fn new_table<'a>(source: &Cd1File, saved: &'a Cd1File, prefix: &str) -> &'a Cd1Table {
+        let existing: Vec<&str> = source
+            .tables
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        saved
+            .tables
+            .iter()
+            .find(|t| t.name.starts_with(prefix) && !existing.contains(&t.name.as_str()))
+            .unwrap_or_else(|| panic!("no new {} table in {:?}", prefix, table_names(saved)))
+    }
+
+    #[test]
+    fn schema_apply_creates_a_table_for_a_new_catalog() {
+        let Some(_real) = real_base() else {
+            return;
+        };
+        let dir = TempDir::new("schema-new-catalog");
+        let source = temp_source(&dir);
+        let file = Cd1File::open(&source).unwrap();
+        let (config, _db) = persist::load_from_cd1(&file).unwrap();
+
+        let mut model = ConfigModel::from_configuration(&config);
+        model.add_catalog("Валюты", "Валюты").unwrap();
+        model
+            .add_attribute(
+                &ObjectRef::catalog("Валюты"),
+                AttrDef::new(
+                    "Курс",
+                    "Курс",
+                    TypeDef::Number {
+                        precision: 10,
+                        scale: 2,
+                    },
+                ),
+            )
+            .unwrap();
+
+        let target = dir.0.join("target.1CD");
+        let report = apply_model_to_base_schema(&model, &source, &target).unwrap();
+        assert!(report
+            .migration
+            .added_objects
+            .contains(&"Валюты".to_string()));
+
+        let saved = Cd1File::open(&target).unwrap();
+        let table = new_table(&file, &saved, "_Reference");
+        for column in ["_IDRREF", "_MARKED", "_CODE", "_DESCRIPTION", "_FLD1"] {
+            assert!(table.field(column).is_some(), "missing column {}", column);
+        }
+    }
+
+    #[test]
+    fn schema_apply_adds_a_column_for_a_new_attribute() {
+        let Some(_real) = real_base() else {
+            return;
+        };
+        let dir = TempDir::new("schema-new-attribute");
+        let source = temp_source(&dir);
+        let file = Cd1File::open(&source).unwrap();
+        let (config, _db) = persist::load_from_cd1(&file).unwrap();
+        let catalog = config
+            .objects
+            .iter()
+            .find(|o| o.kind == ObjectKind::Catalog)
+            .unwrap()
+            .name
+            .clone();
+
+        let mut model = ConfigModel::from_configuration(&config);
+        model
+            .add_attribute(
+                &ObjectRef::catalog(&catalog),
+                AttrDef::new("Артикул", "Артикул", TypeDef::String),
+            )
+            .unwrap();
+
+        let target = dir.0.join("target.1CD");
+        apply_model_to_base_schema(&model, &source, &target).unwrap();
+
+        let saved = Cd1File::open(&target).unwrap();
+        let source_table = file.table("_Reference53").unwrap();
+        let saved_table = saved.table("_Reference53").unwrap();
+        assert_eq!(saved_table.fields.len(), source_table.fields.len() + 1);
+        let added: Vec<&str> = saved_table
+            .fields
+            .iter()
+            .filter(|f| source_table.field(&f.name).is_none())
+            .map(|f| f.name.as_str())
+            .collect();
+        assert_eq!(added.len(), 1, "exactly one column: {:?}", added);
+        assert!(added[0].starts_with("_FLD"));
+    }
+
+    #[test]
+    fn schema_apply_keeps_existing_data() {
+        let Some(_real) = real_base() else {
+            return;
+        };
+        let dir = TempDir::new("schema-data");
+        let source = temp_source(&dir);
+        let file = Cd1File::open(&source).unwrap();
+        let (config, loaded) = persist::load_from_cd1(&file).unwrap();
+        let catalog = config
+            .objects
+            .iter()
+            .find(|o| o.kind == ObjectKind::Catalog)
+            .unwrap()
+            .name
+            .clone();
+
+        let mut model = ConfigModel::from_configuration(&config);
+        model
+            .add_attribute(
+                &ObjectRef::catalog(&catalog),
+                AttrDef::new("Артикул", "Артикул", TypeDef::String),
+            )
+            .unwrap();
+        let target = dir.0.join("target.1CD");
+        apply_model_to_base_schema(&model, &source, &target).unwrap();
+
+        let saved = Cd1File::open(&target).unwrap();
+        let reloaded = persist::load_demo(&saved, &config).unwrap();
+        assert_eq!(
+            reloaded.catalog_items(&catalog).len(),
+            loaded.catalog_items(&catalog).len()
+        );
+        for (a, b) in reloaded
+            .catalog_items(&catalog)
+            .iter()
+            .zip(loaded.catalog_items(&catalog))
+        {
+            assert_eq!(a.code, b.code);
+            assert_eq!(a.description, b.description);
+        }
+        assert_eq!(reloaded.documents("Заказы").len(), loaded.documents("Заказы").len());
+        for (a, b) in reloaded
+            .documents("Заказы")
+            .iter()
+            .zip(loaded.documents("Заказы"))
+        {
+            assert_eq!(a.number, b.number);
+            assert_eq!(a.date, b.date);
+            assert_eq!(a.tabular_rows("Товары").len(), b.tabular_rows("Товары").len());
+        }
+    }
+
+    #[test]
+    fn schema_apply_is_idempotent() {
+        let Some(_real) = real_base() else {
+            return;
+        };
+        let dir = TempDir::new("schema-idempotent");
+        let source = temp_source(&dir);
+        let file = Cd1File::open(&source).unwrap();
+        let (config, _db) = persist::load_from_cd1(&file).unwrap();
+        let mut model = ConfigModel::from_configuration(&config);
+        model.add_catalog("Валюты", "Валюты").unwrap();
+        model
+            .add_attribute(
+                &ObjectRef::catalog("Валюты"),
+                AttrDef::new("Курс", "Курс", TypeDef::String),
+            )
+            .unwrap();
+
+        let first = dir.0.join("first.1CD");
+        let second = dir.0.join("second.1CD");
+        apply_model_to_base_schema(&model, &source, &first).unwrap();
+        apply_model_to_base_schema(&model, &first, &second).unwrap();
+
+        let first_file = Cd1File::open(&first).unwrap();
+        let second_file = Cd1File::open(&second).unwrap();
+        assert_eq!(
+            first_file.tables.len(),
+            second_file.tables.len(),
+            "a second apply must not add tables"
+        );
+        let created = new_table(&file, &first_file, "_Reference");
+        let again = second_file.table(&created.name).expect("same table name");
+        let fields = |t: &Cd1Table| -> Vec<String> {
+            t.fields.iter().map(|f| f.name.clone()).collect()
+        };
+        assert_eq!(fields(created), fields(again), "no duplicate fields");
+    }
+
+    #[test]
+    fn schema_apply_never_touches_the_source() {
+        let Some(_real) = real_base() else {
+            return;
+        };
+        let dir = TempDir::new("schema-source");
+        let source = temp_source(&dir);
+        let hash = file_hash(&source);
+        let file = Cd1File::open(&source).unwrap();
+        let (config, _db) = persist::load_from_cd1(&file).unwrap();
+        let mut model = ConfigModel::from_configuration(&config);
+        model.add_catalog("Валюты", "Валюты").unwrap();
+        model
+            .add_attribute(
+                &ObjectRef::catalog("Валюты"),
+                AttrDef::new("Курс", "Курс", TypeDef::Number {
+                    precision: 10,
+                    scale: 2,
+                }),
+            )
+            .unwrap();
+
+        apply_model_to_base_schema(&model, &source, &dir.0.join("target.1CD")).unwrap();
+        assert_eq!(file_hash(&source), hash, "source must not change");
+    }
+
+    #[test]
+    fn schema_apply_failure_leaves_no_partial_target() {
+        let Some(_real) = real_base() else {
+            return;
+        };
+        let dir = TempDir::new("schema-partial");
+        let source = temp_source(&dir);
+        let target = dir.0.join("target.1CD");
+
+        let mut model = ConfigModel::new("Тестовая", "Тестовая");
+        model.add_catalog("Дубль", "Дубль").unwrap();
+        model.add_document("Дубль", "Дубль").unwrap();
+        let err = apply_model_to_base_schema(&model, &source, &target).unwrap_err();
+        assert!(matches!(err, ApplyError::InvalidModel(_)), "{:?}", err);
+        assert!(!target.exists());
+        assert!(dir.entries().iter().all(|e| !e.contains(".tmp-")));
+
+        std::fs::write(&target, b"keep me").unwrap();
+        let err = apply_model_to_base_schema(&model, &source, &target).unwrap_err();
+        assert!(matches!(err, ApplyError::InvalidModel(_)), "{:?}", err);
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep me");
+        assert!(dir.entries().iter().all(|e| !e.contains(".tmp-")));
+    }
+
+    #[test]
+    fn schema_apply_creates_a_register_table() {
+        let Some(_real) = real_base() else {
+            return;
+        };
+        let dir = TempDir::new("schema-register");
+        let source = temp_source(&dir);
+        let file = Cd1File::open(&source).unwrap();
+        let (config, _db) = persist::load_from_cd1(&file).unwrap();
+        let catalog = config
+            .objects
+            .iter()
+            .find(|o| o.kind == ObjectKind::Catalog)
+            .unwrap()
+            .name
+            .clone();
+
+        let mut model = ConfigModel::from_configuration(&config);
+        model
+            .add_accumulation_register(
+                "ОстаткиСклад",
+                "Остатки на складе",
+                crate::designer::model::AccKind::Balances,
+            )
+            .unwrap();
+        let register = &mut model.accumulation_registers[0];
+        register.dimensions.push(AttrDef::new(
+            "Товар",
+            "Товар",
+            TypeDef::Ref {
+                to: catalog.clone(),
+            },
+        ));
+        register.resources.push(AttrDef::new(
+            "Количество",
+            "Количество",
+            TypeDef::Number {
+                precision: 15,
+                scale: 3,
+            },
+        ));
+
+        let target = dir.0.join("target.1CD");
+        apply_model_to_base_schema(&model, &source, &target).unwrap();
+
+        let saved = Cd1File::open(&target).unwrap();
+        let table = saved.table("_AccumRg1").expect("register table created");
+        for column in ["_ACTIVE", "_FLD1RREF", "_FLD2"] {
+            assert!(table.field(column).is_some(), "missing column {}", column);
+        }
+    }
+
+    #[test]
+    fn schema_apply_creates_a_tabular_section_table() {
+        let Some(_real) = real_base() else {
+            return;
+        };
+        let dir = TempDir::new("schema-tabular");
+        let source = temp_source(&dir);
+        let file = Cd1File::open(&source).unwrap();
+        let (config, _db) = persist::load_from_cd1(&file).unwrap();
+        let document = config
+            .objects
+            .iter()
+            .find(|o| o.kind == ObjectKind::Document)
+            .unwrap()
+            .name
+            .clone();
+
+        let mut model = ConfigModel::from_configuration(&config);
+        let object = ObjectRef::document(&document);
+        model
+            .add_tabular_section(&object, TabularDef::new("Доп", "Доп"))
+            .unwrap();
+        model
+            .add_tabular_attribute(
+                &object,
+                "Доп",
+                AttrDef::new("Значение", "Значение", TypeDef::String),
+            )
+            .unwrap();
+
+        let target = dir.0.join("target.1CD");
+        apply_model_to_base_schema(&model, &source, &target).unwrap();
+
+        let saved = Cd1File::open(&target).unwrap();
+        let table = new_table(&file, &saved, "_Document56_VT");
+        assert!(table.field("_DOCUMENT56_IDRREF").is_some());
+        assert!(table.field("_LINENO").is_some());
+        assert!(table.field("_FLD1").is_some());
     }
 }
