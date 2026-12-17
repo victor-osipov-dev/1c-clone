@@ -13,6 +13,7 @@ use clone1c_rust::designer::model::{
     AttrDef, ConfigModel, FormKind as DFormKind, ObjectRef, TabularDef, TypeDef as DType,
 };
 use clone1c_rust::designer::project::{default_recent_path, Project, RecentProjects};
+use clone1c_rust::meta::config_edit::rewrite_configuration_in_file;
 use clone1c_rust::meta::{Attribute, AttributeRole, Configuration, FormKind, MetadataObject, ObjectKind, TypeDef};
 use clone1c_rust::ui::designer_skin::{self, TreeIcon};
 use clone1c_rust::ui::kit::*;
@@ -203,6 +204,9 @@ enum FileAction {
     /// Apply the project model to the running database («Применить
     /// конфигурацию базы данных», modeled on the designer's F7 update).
     ApplyConfig,
+    /// Save the session data and the project configuration into an infobase
+    /// copy («Сохранить конфигурацию в базу...»).
+    SaveConfigToBase,
     /// Start «1С:Предприятие» in this process with the project model.
     LaunchEnterprise,
 }
@@ -218,6 +222,8 @@ enum FileRow {
 enum DialogAction {
     Open,
     SaveAs,
+    /// «Сохранить конфигурацию в базу...»: prompt for the target copy.
+    SaveConfigToBase,
 }
 
 /// Inline path prompt (the GUI has no native file dialog).
@@ -236,7 +242,7 @@ fn file_action_hint(action: &FileAction) -> &'static str {
         FileAction::Save => "Ctrl+S",
         FileAction::SaveAs | FileAction::OpenRecent(_) => "",
         // No key handling yet: the hints would promise shortcuts that do not work.
-        FileAction::ApplyConfig | FileAction::LaunchEnterprise => "",
+        FileAction::ApplyConfig | FileAction::SaveConfigToBase | FileAction::LaunchEnterprise => "",
     }
 }
 
@@ -3543,6 +3549,18 @@ impl App {
                 .or(current)
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default(),
+            DialogAction::SaveConfigToBase => self
+                .session
+                .source_base()
+                .map(|p| {
+                    let stem = p
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("base");
+                    p.with_file_name(format!("{}-copy.1CD", stem))
+                })
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
         };
         self.path_dialog = Some(PathDialog {
             action,
@@ -3605,6 +3623,49 @@ impl App {
                     }
                 }
             }
+            DialogAction::SaveConfigToBase => {
+                let Some(model) = self.project.as_ref().map(|p| p.model.clone()) else {
+                    self.notify("Нет открытого проекта", now);
+                    return;
+                };
+                let Some(source) = self.session.source_base().map(Path::to_path_buf) else {
+                    self.notify(
+                        "Нет исходной базы: откройте сеанс из реальной базы (CLONE1C_BASE)",
+                        now,
+                    );
+                    return;
+                };
+                // First the data, then the configuration of the same copy.
+                if let Err(e) = self.session.save_to(&path) {
+                    self.path_dialog = Some(PathDialog {
+                        action: dialog.action,
+                        text: dialog.text,
+                        error: Some(e),
+                    });
+                    return;
+                }
+                match rewrite_configuration_in_file(&path, &model, &source) {
+                    Ok(report) => {
+                        let detail = if report.changed_files.is_empty() {
+                            "изменений нет".to_string()
+                        } else {
+                            format!(
+                                "изменено файлов конфигурации: {}",
+                                report.changed_files.len()
+                            )
+                        };
+                        self.toast_lines =
+                            Some(("Конфигурация сохранена в базу".to_string(), detail, now));
+                    }
+                    Err(e) => {
+                        self.toast_lines = Some((
+                            "Не удалось сохранить конфигурацию".to_string(),
+                            e.to_string(),
+                            now,
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -3633,6 +3694,18 @@ impl App {
                     self.apply_confirm = true;
                 } else {
                     self.notify("Нет открытого проекта", now);
+                }
+            }
+            FileAction::SaveConfigToBase => {
+                if self.project.is_none() {
+                    self.notify("Нет открытого проекта", now);
+                } else if self.session.source_base().is_none() {
+                    self.notify(
+                        "Нет исходной базы: откройте сеанс из реальной базы (CLONE1C_BASE)",
+                        now,
+                    );
+                } else {
+                    self.open_path_dialog(DialogAction::SaveConfigToBase);
                 }
             }
             // Modeled after the designer's «1С:Предприятие» command: run the
@@ -3750,6 +3823,10 @@ impl App {
         rows.push(FileRow::Action(
             FileAction::ApplyConfig,
             "Применить конфигурацию базы данных".into(),
+        ));
+        rows.push(FileRow::Action(
+            FileAction::SaveConfigToBase,
+            "Сохранить конфигурацию в базу...".into(),
         ));
         rows.push(FileRow::Action(
             FileAction::LaunchEnterprise,
@@ -3891,13 +3968,18 @@ impl App {
         let title = match dialog.action {
             DialogAction::Open => "Открыть проект",
             DialogAction::SaveAs => "Сохранить проект как",
+            DialogAction::SaveConfigToBase => "Сохранить конфигурацию в базу",
+        };
+        let label = match dialog.action {
+            DialogAction::SaveConfigToBase => "Путь к файлу копии базы:",
+            DialogAction::Open | DialogAction::SaveAs => "Путь к файлу проекта:",
         };
         text(p, header.left() + 6.0, header.top() + 4.0, title, 13.0, egui::Color32::BLACK);
         text(
             p,
             rect.left() + 12.0,
             rect.top() + 30.0,
-            "Путь к файлу проекта:",
+            label,
             13.0,
             egui::Color32::BLACK,
         );

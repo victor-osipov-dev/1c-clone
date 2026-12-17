@@ -687,6 +687,73 @@ pub fn save_model_to_copy(
     Ok(report)
 }
 
+/// Replace `target` with `tmp` (on Windows a rename cannot overwrite, so an
+/// existing target is removed and the rename retried, like the writer in
+/// [`crate::core::persist`]).
+fn replace_target_file(tmp: &Path, target: &Path) -> std::io::Result<()> {
+    match std::fs::rename(tmp, target) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            if target.exists() {
+                std::fs::remove_file(target)?;
+                std::fs::rename(tmp, target)
+            } else {
+                Err(first)
+            }
+        }
+    }
+}
+
+/// Rewrite the CONFIG bundle of the infobase `target` in place with the fields
+/// of `model`.
+///
+/// `original_source` is the user's real infobase: `target` must not resolve to
+/// it, because the source is never modified. The target's bundle is read with
+/// [`crate::core::persist::configuration_text_from_cd1`], edited with
+/// [`edit_configuration_text`] and written back through
+/// [`crate::core::persist::save_configuration_to_copy`] into a temporary file
+/// next to `target`, which is renamed into place on success. A failure
+/// therefore leaves `target` unchanged.
+pub fn rewrite_configuration_in_file(
+    target: &Path,
+    model: &ConfigModel,
+    original_source: &Path,
+) -> Result<EditReport, ConfigEditError> {
+    if crate::core::persist::same_path(target, original_source) {
+        return Err(ConfigEditError::Persist(DbError::Storage(format!(
+            "refusing to overwrite the source infobase {}; choose a copy",
+            original_source.display()
+        ))));
+    }
+    let bundle = crate::core::persist::configuration_text_from_cd1(target)
+        .map_err(ConfigEditError::Persist)?;
+    let (edited, report) = edit_configuration_text(&bundle, model)?;
+
+    let target_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("target.1CD");
+    let tmp = target.with_file_name(format!(
+        ".{}.{}.rewrite.tmp",
+        target_name,
+        std::process::id()
+    ));
+    let result = crate::core::persist::save_configuration_to_copy(target, &tmp, &edited)
+        .map_err(ConfigEditError::Persist)
+        .and_then(|()| {
+            replace_target_file(&tmp, target).map_err(|e| {
+                ConfigEditError::Persist(DbError::Storage(format!(
+                    "renaming the edited infobase: {}",
+                    e
+                )))
+            })
+        });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result.map(|()| report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1089,5 +1156,152 @@ mod tests {
         let alias = dir.0.join(".").join("source.1CD");
         assert!(save_model_to_copy(&source, &alias, &model).is_err());
         assert_eq!(fnv_hash(&std::fs::read(&source).unwrap()), before);
+    }
+
+    // -------------------------------------------------------------------
+    // Rewriting the CONFIG of an existing infobase copy in place
+    // -------------------------------------------------------------------
+
+    fn load_parts(path: &Path) -> (crate::meta::Configuration, crate::core::Db) {
+        crate::core::persist::load_from_cd1(&Cd1File::open(path).unwrap()).unwrap()
+    }
+
+    fn assert_same_data(before: &crate::core::Db, after: &crate::core::Db) {
+        // The row types do not implement PartialEq; their Debug form is
+        // deterministic (ordered maps and vectors).
+        assert_eq!(format!("{:?}", before.catalogs), format!("{:?}", after.catalogs));
+        assert_eq!(format!("{:?}", before.documents), format!("{:?}", after.documents));
+        assert_eq!(format!("{:?}", before.registers), format!("{:?}", after.registers));
+        assert_eq!(
+            format!("{:?}", before.information_registers),
+            format!("{:?}", after.information_registers)
+        );
+        assert_eq!(
+            format!("{:?}", before.posting_rules),
+            format!("{:?}", after.posting_rules)
+        );
+    }
+
+    fn copy_target(dir: &TempDir, source: &Path) -> std::path::PathBuf {
+        let target = dir.0.join("target.1CD");
+        std::fs::copy(source, &target).unwrap();
+        target
+    }
+
+    #[test]
+    fn real_rewrite_in_place_updates_config_and_keeps_data() {
+        let Some((dir, source)) = temp_copy("rewrite-in-place") else {
+            return;
+        };
+        let target = copy_target(&dir, &source);
+        let (_, before) = load_parts(&target);
+
+        let mut model = model_from(&target);
+        model.synonym = "Синхронный обмен".to_string();
+        let report = rewrite_configuration_in_file(&target, &model, &source).unwrap();
+        assert!(!report.changed_files.is_empty());
+        assert!(report.changed_fields >= 1);
+
+        let (config, after) = load_parts(&target);
+        assert_eq!(config.synonym, "Синхронный обмен");
+        assert_same_data(&before, &after);
+    }
+
+    #[test]
+    fn real_rewrite_refuses_the_original_source() {
+        let Some((dir, source)) = temp_copy("rewrite-refuse") else {
+            return;
+        };
+        let model = model_from(&source);
+        let before = fnv_hash(&std::fs::read(&source).unwrap());
+        let error = rewrite_configuration_in_file(&source, &model, &source).unwrap_err();
+        assert!(error.to_string().contains("refusing"), "{}", error);
+
+        let alias = dir.0.join(".").join("source.1CD");
+        assert!(rewrite_configuration_in_file(&alias, &model, &source).is_err());
+        assert_eq!(fnv_hash(&std::fs::read(&source).unwrap()), before);
+    }
+
+    #[test]
+    fn real_rewrite_of_an_unchanged_model_changes_nothing() {
+        let Some((dir, source)) = temp_copy("rewrite-same") else {
+            return;
+        };
+        let target = copy_target(&dir, &source);
+        let (config_before, data_before) = load_parts(&target);
+        let model = model_from(&target);
+        let report = rewrite_configuration_in_file(&target, &model, &source).unwrap();
+        assert!(report.changed_files.is_empty());
+        assert_eq!(report.changed_fields, 0);
+
+        let (config_after, data_after) = load_parts(&target);
+        assert_eq!(config_before, config_after);
+        assert_same_data(&data_before, &data_after);
+    }
+
+    #[test]
+    fn real_rewrite_of_a_catalog_synonym_reloads() {
+        let Some((dir, source)) = temp_copy("rewrite-cat-syn") else {
+            return;
+        };
+        let target = copy_target(&dir, &source);
+        let mut model = model_from(&target);
+        let catalog = model.catalogs.first_mut().expect("real catalog");
+        let catalog_name = catalog.name.clone();
+        catalog.synonym = "Номенклатура и услуги".to_string();
+        let report = rewrite_configuration_in_file(&target, &model, &source).unwrap();
+        assert!(!report.changed_files.is_empty());
+
+        let (config, _) = load_parts(&target);
+        assert_eq!(
+            config.object(&catalog_name).unwrap().synonym,
+            "Номенклатура и услуги"
+        );
+    }
+
+    #[test]
+    fn real_rewrite_of_a_missing_target_is_an_error() {
+        let Some((dir, source)) = temp_copy("rewrite-missing") else {
+            return;
+        };
+        let model = model_from(&source);
+        let missing = dir.0.join("missing.1CD");
+        let error = rewrite_configuration_in_file(&missing, &model, &source).unwrap_err();
+        assert!(matches!(error, ConfigEditError::Persist(_)), "{:?}", error);
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn real_rewrite_is_atomic_on_an_edit_failure() {
+        let Some((dir, source)) = temp_copy("rewrite-atomic") else {
+            return;
+        };
+        let target = copy_target(&dir, &source);
+        // Corrupt the CONFIG text (still a valid bundle, invalid V8 file).
+        let bundle = crate::core::persist::configuration_text_from_cd1(&target).unwrap();
+        let broken: Vec<(String, String)> = ConfigBundle::parse(&bundle)
+            .unwrap()
+            .into_files()
+            .into_iter()
+            .map(|(name, text)| {
+                if name == "root" {
+                    (name, "{1,2".to_string())
+                } else {
+                    (name, text)
+                }
+            })
+            .collect();
+        crate::core::persist::save_configuration_to_copy(
+            &source,
+            &target,
+            &ConfigBundle::from_files(broken).serialize(),
+        )
+        .unwrap();
+
+        let before = fnv_hash(&std::fs::read(&target).unwrap());
+        let model = model_from(&source);
+        let error = rewrite_configuration_in_file(&target, &model, &source).unwrap_err();
+        assert!(matches!(error, ConfigEditError::V8 { .. }), "{:?}", error);
+        assert_eq!(fnv_hash(&std::fs::read(&target).unwrap()), before);
     }
 }
