@@ -1,4 +1,8 @@
-﻿# clone1c-rust — переносимый клон 1С:Предприятие 8.3 на Rust
+﻿# clone1c-rust — журнал переноса (исторический)
+
+> Актуальная документация: [`README.md`](README.md), [`ARCHITECTURE-RUST.md`](ARCHITECTURE-RUST.md),
+> [`CHECKLIST.md`](CHECKLIST.md), [`CONFIGURATOR.md`](CONFIGURATOR.md).
+> Этот файл — хронологический журнал промежуточных шагов (append-only), а не текущая карта проекта.
 
 Архитектура и статус слоёв: [`ARCHITECTURE-RUST.md`](ARCHITECTURE-RUST.md).
 
