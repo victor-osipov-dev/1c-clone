@@ -75,6 +75,13 @@ enum PLine {
         label: String,
         value: String,
     },
+    /// Read-only value with a dropdown (form kind selector).
+    Choice {
+        label: String,
+        value: String,
+    },
+    /// Inline warning of the last edit (e.g. an unresolved data path).
+    Warning(String),
     Check {
         label: String,
         checked: bool,
@@ -98,6 +105,10 @@ enum PropField {
     TabSynonym,
     FormName,
     FormSynonym,
+    FormElementName,
+    FormElementKind,
+    FormElementDataPath,
+    FormElementTitle,
     ObjectModule,
     FormModule,
 }
@@ -139,6 +150,11 @@ enum NodeTarget {
         object: ObjectRef,
         form: String,
     },
+    FormElement {
+        object: ObjectRef,
+        form: String,
+        element: String,
+    },
 }
 
 /// Hit rectangles collected while drawing the properties panel; the click
@@ -152,6 +168,8 @@ struct PropsHit {
     nodes: Vec<(egui::Rect, String)>,
     type_row: Option<egui::Rect>,
     type_entries: Vec<(egui::Rect, DType)>,
+    kind_row: Option<egui::Rect>,
+    kind_entries: Vec<(egui::Rect, DFormKind)>,
 }
 
 impl Default for PropsHit {
@@ -165,6 +183,8 @@ impl Default for PropsHit {
             nodes: Vec::new(),
             type_row: None,
             type_entries: Vec::new(),
+            kind_row: None,
+            kind_entries: Vec::new(),
         }
     }
 }
@@ -466,6 +486,33 @@ fn dform<'a>(
     }
 }
 
+/// Tree icon of a form element: a matching kind icon when the atlas has one,
+/// the generic element icon (`Common`) otherwise.
+fn element_tree_icon(kind: &str) -> TreeIcon {
+    match kind {
+        "field" | "input" | "label" | "check" | "radio" => TreeIcon::Attr,
+        "table" | "tablefield" => TreeIcon::Tabs,
+        "group" | "page" => TreeIcon::Forms,
+        "button" | "command" => TreeIcon::Commands,
+        _ => TreeIcon::Common,
+    }
+}
+
+/// Tree key of a form element (`<form key>:elem:<name>`).
+fn form_element_tree_key(form_key: &str, element: &str) -> String {
+    format!("{}:elem:{}", form_key, element)
+}
+
+/// Kind choices of the form kind selector. A kind the model does not know
+/// (`Other`) is kept as the last entry so it can be restored.
+fn form_kind_choices(current: &DFormKind) -> Vec<DFormKind> {
+    let mut out = vec![DFormKind::Item, DFormKind::List, DFormKind::Choice];
+    if let DFormKind::Other(name) = current {
+        out.push(DFormKind::Other(name.clone()));
+    }
+    out
+}
+
 /// First free `<base><n>` name.
 fn unique_name(base: &str, taken: &[String]) -> String {
     for n in 1..=9999 {
@@ -553,7 +600,13 @@ fn draw_prop_module(p: &egui::Painter, r: egui::Rect, source: &str, focused: boo
 }
 
 // One metadata object and its children (attributes, tabular sections, forms).
-fn push_object_rows(rows: &mut Vec<DRow>, obj: &MetadataObject, level: u8, ex: &HashSet<String>) {
+fn push_object_rows(
+    rows: &mut Vec<DRow>,
+    obj: &MetadataObject,
+    level: u8,
+    ex: &HashSet<String>,
+    model: Option<&ConfigModel>,
+) {
     let key = format!("obj:{}", obj.name);
     let expandable = !(obj.attributes.is_empty() && obj.tabular_sections.is_empty() && obj.forms.is_empty());
     let expanded = ex.contains(&key);
@@ -640,14 +693,41 @@ fn push_object_rows(rows: &mut Vec<DRow>, obj: &MetadataObject, level: u8, ex: &
         });
         if ex.contains(&gkey) {
             for f in &obj.forms {
+                let fkey = format!("{}:form:{}", key, f.name);
+                // Elements live in the editable project model, not in the
+                // session configuration (meta::FormMeta keeps only name/kind).
+                let elements = model
+                    .and_then(|m| {
+                        let object = match obj.kind {
+                            ObjectKind::Catalog => Some(ObjectRef::catalog(&obj.name)),
+                            ObjectKind::Document => Some(ObjectRef::document(&obj.name)),
+                            _ => None,
+                        };
+                        object.and_then(|o| dform(m, &o, &f.name))
+                    })
+                    .map(|f| f.elements.as_slice())
+                    .unwrap_or(&[]);
+                let fexpanded = ex.contains(&fkey);
                 rows.push(DRow {
-                    key: format!("{}:form:{}", key, f.name),
+                    key: fkey.clone(),
                     label: f.name.clone(),
                     level: child + 1,
                     icon: TreeIcon::Forms,
-                    expandable: false,
-                    expanded: false,
+                    expandable: !elements.is_empty(),
+                    expanded: fexpanded,
                 });
+                if fexpanded {
+                    for element in elements {
+                        rows.push(DRow {
+                            key: form_element_tree_key(&fkey, &element.name),
+                            label: element.name.clone(),
+                            level: child + 2,
+                            icon: element_tree_icon(&element.kind),
+                            expandable: false,
+                            expanded: false,
+                        });
+                    }
+                }
             }
         }
     }
@@ -1118,6 +1198,10 @@ struct App {
     designer_edit: String,
     /// Tree node whose attribute type dropdown is open.
     designer_type_menu: Option<String>,
+    /// Properties node whose form-kind dropdown is open.
+    designer_kind_menu: Option<String>,
+    /// Inline warning of the last edit: (tree node key, message).
+    designer_warning: Option<(String, String)>,
     // Configurator project (lazily built from the session configuration)
     project: Option<Project>,
     recent: RecentProjects,
@@ -1245,6 +1329,8 @@ impl Default for App {
             designer_focus: None,
             designer_edit: String::new(),
             designer_type_menu: None,
+            designer_kind_menu: None,
+            designer_warning: None,
             project: None,
             recent: RecentProjects::new(),
             recent_loaded: false,
@@ -1901,6 +1987,7 @@ impl App {
     fn designer_rows(&self) -> Vec<DRow> {
         let cfg = &self.session.db.config;
         let ex = &self.designer_expanded;
+        let model = self.project.as_ref().map(|p| &p.model);
         let mut rows = Vec::new();
         let root_label = if cfg.synonym.is_empty() {
             cfg.name.clone()
@@ -1949,7 +2036,7 @@ impl App {
                 continue;
             }
             for obj in objs {
-                push_object_rows(&mut rows, obj, 2, ex);
+                push_object_rows(&mut rows, obj, 2, ex, model);
             }
         }
         rows
@@ -2137,10 +2224,18 @@ impl App {
                     Some(NodeTarget::Tabular { object, section })
                 }
             }
-            Some("form") if parts.len() >= 4 => Some(NodeTarget::Form {
-                object,
-                form: parts[3].to_string(),
-            }),
+            Some("form") if parts.len() >= 4 => {
+                let form = parts[3].to_string();
+                if parts.get(4) == Some(&"elem") && parts.len() >= 6 {
+                    Some(NodeTarget::FormElement {
+                        object,
+                        form,
+                        element: parts[5].to_string(),
+                    })
+                } else {
+                    Some(NodeTarget::Form { object, form })
+                }
+            }
             _ => None,
         }
     }
@@ -2323,6 +2418,10 @@ impl App {
                     label: "Синоним".into(),
                     value: f.synonym.clone(),
                 });
+                out.push(PLine::Choice {
+                    label: "Вид".into(),
+                    value: dform_kind_label(&f.kind),
+                });
                 out.push(PLine::Section("Модуль формы".into()));
                 out.push(PLine::Module {
                     field: PropField::FormModule,
@@ -2336,6 +2435,44 @@ impl App {
                     PropAction::ApplyModule,
                     "Применить".into(),
                 )]));
+            }
+            NodeTarget::FormElement {
+                object,
+                form,
+                element,
+            } => {
+                let Some(e) = dform(model, object, form)
+                    .and_then(|f| f.elements.iter().find(|e| &e.name == element))
+                else {
+                    return Vec::new();
+                };
+                out.push(PLine::Section("Элемент формы".into()));
+                out.push(PLine::Edit {
+                    field: PropField::FormElementName,
+                    label: "Имя".into(),
+                    value: e.name.clone(),
+                });
+                out.push(PLine::Edit {
+                    field: PropField::FormElementKind,
+                    label: "Вид".into(),
+                    value: e.kind.clone(),
+                });
+                out.push(PLine::Edit {
+                    field: PropField::FormElementDataPath,
+                    label: "Данные".into(),
+                    value: e.data_path.clone().unwrap_or_default(),
+                });
+                out.push(PLine::Edit {
+                    field: PropField::FormElementTitle,
+                    label: "Заголовок".into(),
+                    value: e.title.clone().unwrap_or_default(),
+                });
+                out.push(PLine::Pair("Форма".into(), form.clone()));
+                if let Some((node, message)) = &self.designer_warning {
+                    if node == key {
+                        out.push(PLine::Warning(message.clone()));
+                    }
+                }
             }
         }
         out
@@ -2407,6 +2544,9 @@ impl App {
             ),
             NodeTarget::Tabular { object, section } => (object, Some(format!("tab:{}", section))),
             NodeTarget::Form { object, .. } => (object, Some("forms".to_string())),
+            NodeTarget::FormElement { object, form, .. } => {
+                (object, Some(format!("form:{}", form)))
+            }
         };
         let base = format!("obj:{}", object_ref_name(object));
         self.designer_expanded.insert(base.clone());
@@ -2417,6 +2557,10 @@ impl App {
             }
             Some("forms") => {
                 self.designer_expanded.insert(format!("{}:forms", base));
+            }
+            Some(extra) if extra.starts_with("form:") => {
+                self.designer_expanded.insert(format!("{}:forms", base));
+                self.designer_expanded.insert(format!("{}:{}", base, extra));
             }
             Some(extra) => {
                 self.designer_expanded.insert(format!("{}:tabs", base));
@@ -2430,9 +2574,18 @@ impl App {
             self.expand_for(&target);
         }
         self.designer_sel = key.clone();
-        self.designer_props = Some(key);
+        self.designer_props = Some(key.clone());
         self.props_scroll = 0.0;
         self.designer_type_menu = None;
+        self.designer_kind_menu = None;
+        if self
+            .designer_warning
+            .as_ref()
+            .map(|(k, _)| k != &key)
+            .unwrap_or(false)
+        {
+            self.designer_warning = None;
+        }
     }
 
     /// Commit the focused text field. Returns false when the edit failed (the
@@ -2446,6 +2599,8 @@ impl App {
             return true;
         };
         let text = self.designer_edit.clone();
+        let is_data_path = field == PropField::FormElementDataPath;
+        let mut warning: Option<String> = None;
         let result = {
             let Some(project) = self.project.as_mut() else {
                 return false;
@@ -2497,6 +2652,56 @@ impl App {
                 (PropField::FormModule, NodeTarget::Form { object, form }) => {
                     editor::set_form_module(project, object, form, &text)
                 }
+                (
+                    PropField::FormElementName,
+                    NodeTarget::FormElement {
+                        object,
+                        form,
+                        element,
+                    },
+                ) => editor::rename_form_element(project, object, form, element, &text),
+                (
+                    PropField::FormElementKind,
+                    NodeTarget::FormElement {
+                        object,
+                        form,
+                        element,
+                    },
+                ) => editor::set_form_element_kind(project, object, form, element, &text),
+                (
+                    PropField::FormElementDataPath,
+                    NodeTarget::FormElement {
+                        object,
+                        form,
+                        element,
+                    },
+                ) => {
+                    let data_path = if text.trim().is_empty() {
+                        None
+                    } else {
+                        Some(text.clone())
+                    };
+                    match editor::set_form_element_data_path(
+                        project, object, form, element, data_path,
+                    ) {
+                        Ok(outcome) => {
+                            warning = outcome.warnings.into_iter().next();
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                (
+                    PropField::FormElementTitle,
+                    NodeTarget::FormElement {
+                        object,
+                        form,
+                        element,
+                    },
+                ) => {
+                    let title = if text.is_empty() { None } else { Some(text.clone()) };
+                    editor::set_form_element_title(project, object, form, element, title)
+                }
                 _ => Ok(()),
             }
         };
@@ -2528,8 +2733,24 @@ impl App {
                     (NodeTarget::Form { object, form: _ }, PropField::FormName) => {
                         Some(format!("obj:{}:form:{}", object_ref_name(object), text))
                     }
+                    (
+                        NodeTarget::FormElement {
+                            object,
+                            form,
+                            element: _,
+                        },
+                        PropField::FormElementName,
+                    ) => Some(format!(
+                        "obj:{}:form:{}:elem:{}",
+                        object_ref_name(object),
+                        form,
+                        text
+                    )),
                     _ => None,
                 };
+                if is_data_path {
+                    self.designer_warning = warning.map(|message| (node.clone(), message));
+                }
                 if let Some(key) = renamed {
                     self.select_node(key);
                 }
@@ -2597,6 +2818,24 @@ impl App {
         match result {
             Ok(()) => self.refresh_project_view(),
             Err(e) => self.notify(format!("Не удалось изменить тип: {}", e), now),
+        }
+    }
+
+    /// Change the kind of the selected form (selector of the properties panel).
+    fn apply_form_kind_change(&mut self, kind: DFormKind, now: f64) {
+        let Some(node) = self.designer_props.clone() else {
+            return;
+        };
+        let Some(NodeTarget::Form { object, form }) = self.parse_node_target(&node) else {
+            return;
+        };
+        let result = match self.project.as_mut() {
+            Some(project) => editor::set_form_kind(project, &object, &form, kind),
+            None => return,
+        };
+        match result {
+            Ok(()) => self.refresh_project_view(),
+            Err(e) => self.notify(format!("Не удалось изменить вид формы: {}", e), now),
         }
     }
 
@@ -2734,11 +2973,34 @@ impl App {
             self.designer_focus = None;
             self.designer_edit.clear();
             self.designer_type_menu = None;
+            self.designer_kind_menu = None;
             self.designer_props = None;
             return;
         }
         if hit.editor_btn.contains(pos) {
             self.open_designer_editor();
+            return;
+        }
+        if self.designer_kind_menu.is_some() {
+            if let Some((_, kind)) = hit
+                .kind_entries
+                .iter()
+                .find(|(r, _)| r.contains(pos))
+                .map(|(r, k)| (*r, k.clone()))
+            {
+                self.designer_kind_menu = None;
+                self.apply_form_kind_change(kind, now);
+                return;
+            }
+            if !hit.kind_row.map(|r| r.contains(pos)).unwrap_or(false) {
+                self.designer_kind_menu = None;
+            } else {
+                return;
+            }
+        }
+        if hit.kind_row.map(|r| r.contains(pos)).unwrap_or(false) {
+            self.designer_kind_menu = self.designer_props.clone();
+            self.designer_type_menu = None;
             return;
         }
         if self.designer_type_menu.is_some() {
@@ -2760,6 +3022,7 @@ impl App {
         }
         if hit.type_row.map(|r| r.contains(pos)).unwrap_or(false) {
             self.designer_type_menu = self.designer_props.clone();
+            self.designer_kind_menu = None;
             return;
         }
         if let Some((_, action)) = hit
@@ -2904,6 +3167,11 @@ impl App {
                     PLine::Note(s) => {
                         text(&bp, body.left() + label_w, ly + 3.0, s, 11.0, egui::Color32::GRAY);
                     }
+                    PLine::Warning(message) => {
+                        let warn = egui::Color32::from_rgb(0xA6, 0x2A, 0x00);
+                        text(&bp, body.left() + 6.0, ly + 3.0, "⚠", 12.0, warn);
+                        text(&bp, body.left() + 20.0, ly + 3.0, message, 11.0, warn);
+                    }
                     PLine::Edit {
                         field,
                         label,
@@ -2969,6 +3237,23 @@ impl App {
                         text(&bp, r.left() + 4.0, r.top() + 2.0, value, 13.0, egui::Color32::BLACK);
                         text(&bp, r.right() - 14.0, r.top() + 2.0, "▾", 12.0, egui::Color32::BLACK);
                         hit.type_row = Some(r);
+                    }
+                    PLine::Choice { label, value } => {
+                        text(&bp, body.left() + 6.0, ly + 3.0, label, 13.0, pair_label);
+                        let r = egui::Rect::from_min_size(
+                            egui::pos2(body.left() + label_w, ly + 1.0),
+                            egui::vec2(260.0, 17.0),
+                        );
+                        bp.rect_filled(r, 0.0, egui::Color32::WHITE);
+                        bp.rect_stroke(
+                            r,
+                            0.0,
+                            egui::Stroke::new(1.0, BTN_BORDER_A0),
+                            egui::StrokeKind::Inside,
+                        );
+                        text(&bp, r.left() + 4.0, r.top() + 2.0, value, 13.0, egui::Color32::BLACK);
+                        text(&bp, r.right() - 14.0, r.top() + 2.0, "▾", 12.0, egui::Color32::BLACK);
+                        hit.kind_row = Some(r);
                     }
                     PLine::Check { label, checked } => {
                         text(&bp, body.left() + 6.0, ly + 3.0, label, 13.0, pair_label);
@@ -3059,6 +3344,50 @@ impl App {
                     );
                     text(p, r.left() + 4.0, r.top() + 3.0, &label, 13.0, egui::Color32::BLACK);
                     hit.type_entries.push((r, ty));
+                }
+            }
+        }
+        if self.designer_kind_menu.is_some() {
+            if let Some(anchor) = hit.kind_row {
+                let current = match self.parse_node_target(&pkey) {
+                    Some(NodeTarget::Form { object, form }) => self
+                        .project
+                        .as_ref()
+                        .and_then(|project| dform(&project.model, &object, &form))
+                        .map(|f| f.kind.clone())
+                        .unwrap_or(DFormKind::Item),
+                    _ => DFormKind::Item,
+                };
+                let options = form_kind_choices(&current);
+                let menu_h = options.len() as f32 * TREE_ROW_H + 4.0;
+                let menu = egui::Rect::from_min_size(
+                    egui::pos2(
+                        anchor.left(),
+                        anchor.bottom().min((body.bottom() - menu_h).max(body.top())),
+                    ),
+                    egui::vec2(260.0, menu_h),
+                );
+                p.rect_filled(menu, 0.0, egui::Color32::WHITE);
+                p.rect_stroke(
+                    menu,
+                    0.0,
+                    egui::Stroke::new(1.0, BTN_BORDER_A0),
+                    egui::StrokeKind::Inside,
+                );
+                for (i, kind) in options.into_iter().enumerate() {
+                    let r = egui::Rect::from_min_size(
+                        egui::pos2(menu.left() + 2.0, menu.top() + 2.0 + i as f32 * TREE_ROW_H),
+                        egui::vec2(menu.width() - 4.0, TREE_ROW_H),
+                    );
+                    text(
+                        p,
+                        r.left() + 4.0,
+                        r.top() + 3.0,
+                        &dform_kind_label(&kind),
+                        13.0,
+                        egui::Color32::BLACK,
+                    );
+                    hit.kind_entries.push((r, kind));
                 }
             }
         }
@@ -3155,6 +3484,8 @@ impl App {
         self.designer_focus = None;
         self.designer_edit.clear();
         self.designer_type_menu = None;
+        self.designer_kind_menu = None;
+        self.designer_warning = None;
         self.project = Some(project);
     }
 
@@ -3220,6 +3551,7 @@ impl App {
         });
         self.designer_focus = None;
         self.designer_type_menu = None;
+        self.designer_kind_menu = None;
         self.file_menu_open = false;
     }
 
@@ -3377,6 +3709,7 @@ impl App {
         self.designer_focus = None;
         self.designer_edit.clear();
         self.designer_type_menu = None;
+        self.designer_kind_menu = None;
         self.editing = false;
         self.picker_open = false;
         self.close_confirm = false;
@@ -4192,10 +4525,15 @@ impl App {
                             }
                         } else {
                             let dbl = row.key == self.designer_last_key && (now - self.last_click) < 1.0;
+                            let opens_props = self.designer_props.is_some()
+                                || matches!(
+                                    self.parse_node_target(&row.key),
+                                    Some(NodeTarget::FormElement { .. })
+                                );
                             self.last_click = now;
                             self.designer_last_key = row.key.clone();
                             self.designer_sel = row.key.clone();
-                            if self.designer_props.is_some() {
+                            if opens_props {
                                 self.designer_props = Some(row.key.clone());
                                 self.props_scroll = 0.0;
                             }
@@ -6052,6 +6390,34 @@ mod tests {
         assert!(!save_project_after_apply(&project));
         project.path = Some(PathBuf::from("configuration.txt"));
         assert!(save_project_after_apply(&project));
+    }
+
+    #[test]
+    fn element_tree_icon_maps_known_kinds_and_falls_back() {
+        assert_eq!(element_tree_icon("field"), TreeIcon::Attr);
+        assert_eq!(element_tree_icon("table"), TreeIcon::Tabs);
+        assert_eq!(element_tree_icon("group"), TreeIcon::Forms);
+        assert_eq!(element_tree_icon("some-new-kind"), TreeIcon::Common);
+    }
+
+    #[test]
+    fn form_element_keys_nest_under_their_form() {
+        let form = "obj:Номенклатура:form:ФормаЭлемента";
+        assert_eq!(
+            form_element_tree_key(form, "Код"),
+            "obj:Номенклатура:form:ФормаЭлемента:elem:Код"
+        );
+    }
+
+    #[test]
+    fn form_kind_choices_keep_an_unknown_kind_last() {
+        assert_eq!(
+            form_kind_choices(&DFormKind::List),
+            vec![DFormKind::Item, DFormKind::List, DFormKind::Choice]
+        );
+        let other = form_kind_choices(&DFormKind::Other("wizard".into()));
+        assert_eq!(other.len(), 4);
+        assert_eq!(other.last(), Some(&DFormKind::Other("wizard".into())));
     }
 }
 

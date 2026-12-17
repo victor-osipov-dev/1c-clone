@@ -8,6 +8,7 @@
 
 use super::db::{CatalogItem, Db, DbError, DocumentObject, TabularRow};
 use super::value::{Ref, Value};
+use crate::meta::config_edit::ConfigBundle;
 use crate::meta::loader::{
     derive_physical_mapping, load_configuration, CatalogMapping, DocumentMapping, PhysicalMapping,
     TabularSectionMapping,
@@ -920,112 +921,22 @@ pub fn save_database_copy(
 // BOM that prefixes the stored payload is stripped when reading and restored
 // when writing.
 
-const CONFIG_BUNDLE_BANNER: &str = "#CONFIG-BUNDLE 1";
-const CONFIG_FILE_PREFIX: &str = "#FILE ";
-const CONFIG_DATA_PREFIX: &str = "#DATA ";
 const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 
-fn escape_config_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-fn unescape_config_text(text: &str) -> Result<String, DbError> {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(ch) = chars.next() {
-        if ch != '\\' {
-            out.push(ch);
-            continue;
-        }
-        match chars.next() {
-            Some('\\') => out.push('\\'),
-            Some('n') => out.push('\n'),
-            Some('r') => out.push('\r'),
-            Some(other) => {
-                return Err(DbError::Storage(format!(
-                    "CONFIG bundle: unknown escape \\{}",
-                    other
-                )))
-            }
-            None => {
-                return Err(DbError::Storage(
-                    "CONFIG bundle: trailing backslash".to_string(),
-                ))
-            }
-        }
-    }
-    Ok(out)
-}
-
+/// Encode files as a CONFIG bundle (one implementation lives in
+/// [`crate::meta::config_edit::ConfigBundle`]).
 fn encode_config_bundle(files: &[(String, String)]) -> String {
-    let mut out = String::new();
-    out.push_str(CONFIG_BUNDLE_BANNER);
-    out.push('\n');
-    for (name, text) in files {
-        out.push_str(CONFIG_FILE_PREFIX);
-        out.push_str(name);
-        out.push('\n');
-        out.push_str(CONFIG_DATA_PREFIX);
-        out.push_str(&escape_config_text(text));
-        out.push('\n');
-    }
-    out
+    ConfigBundle::from_files(files.to_vec()).serialize()
 }
 
+/// Decode a CONFIG bundle into its ordered file pairs.
 fn decode_config_bundle(bundle: &str) -> Result<Vec<(String, String)>, DbError> {
-    let mut lines = bundle.lines();
-    match lines.next() {
-        Some(line) if line.trim_end_matches('\r') == CONFIG_BUNDLE_BANNER => {}
-        _ => {
-            return Err(DbError::Storage(format!(
-                "CONFIG bundle: expected first line {:?}",
-                CONFIG_BUNDLE_BANNER
-            )))
-        }
-    }
-    let mut out: Vec<(String, String)> = Vec::new();
-    let mut pending: Option<String> = None;
-    for line in lines {
-        let line = line.trim_end_matches('\r');
-        if let Some(name) = line.strip_prefix(CONFIG_FILE_PREFIX) {
-            if pending.is_some() {
-                return Err(DbError::Storage(
-                    "CONFIG bundle: #FILE without a following #DATA".to_string(),
-                ));
-            }
-            pending = Some(name.to_string());
-        } else if let Some(data) = line.strip_prefix(CONFIG_DATA_PREFIX) {
-            let name = pending.take().ok_or_else(|| {
-                DbError::Storage("CONFIG bundle: #DATA without #FILE".to_string())
-            })?;
-            out.push((name, unescape_config_text(data)?));
-        } else if line.is_empty() {
-            continue;
-        } else {
-            return Err(DbError::Storage(format!(
-                "CONFIG bundle: unexpected line {:?}",
-                line
-            )));
-        }
-    }
-    if pending.is_some() {
-        return Err(DbError::Storage(
-            "CONFIG bundle: #FILE without a following #DATA".to_string(),
-        ));
-    }
-    Ok(out)
+    ConfigBundle::parse(bundle)
+        .map(ConfigBundle::into_files)
+        .map_err(DbError::Storage)
 }
 
-fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+pub(crate) fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
     if a == b {
         return true;
     }
@@ -1194,6 +1105,7 @@ pub fn save_configuration_to_copy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::meta::config_edit::CONFIG_BUNDLE_BANNER;
     use crate::meta::loader::AttributeColumnMapping;
     use crate::storage::DateTime;
 
