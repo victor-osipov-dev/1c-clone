@@ -11,11 +11,13 @@
 //! * configuration synonym;
 //! * catalog and document name and synonym;
 //! * attributes of matched catalogs and documents (added, removed, renamed,
-//!   retyped, made required).
+//!   retyped, made required);
+//! * tabular sections of matched catalogs and documents and their attributes
+//!   (same operations, plus added/removed sections).
 //!
 //! Objects are never added or removed: objects that exist only in the model
 //! or only in the bundle are reported in [`EditReport::skipped`], as are
-//! register objects (not supported yet), forms, modules and tabular sections.
+//! register objects (not supported yet), forms and modules.
 //!
 //! # Matching (mirrors [`crate::meta::loader`])
 //!
@@ -49,8 +51,33 @@
 //! * Edited files are rewritten canonically (no whitespace between tokens).
 //! * Attribute edits touch the CONFIG metadata text only: `DBSCHEMA`,
 //!   `DBNames`/`PARAMS` and the physical tables are not changed, so a new
-//!   attribute has no data column until a later schema slice. Tabular-section
-//!   attributes are not edited.
+//!   attribute has no data column until a later schema slice. The same holds
+//!   for tabular sections and their attributes.
+//!
+//! # Tabular sections
+//!
+//! A tabular section is a `{11,<4 guids>,{0,<name desc>},0,{0},{0}}` record found
+//! by [`crate::meta::loader`]'s `find_ts_desc` anywhere inside an item of a
+//! collection. On the real infobase the sections collection is
+//! `{21c53e09-8950-4b5e-a6a0-1054f1bbc274,<count>,<item>...}` and each item is
+//! `{{2,<section>,9},1,{888744e1-b616-11d4-9436-004095e12fc7,<count>,<attr>...}}`;
+//! a tabular attribute is an ordinary `{2,<name desc>,{"Pattern",<type>}}`
+//! descriptor nested in that attribute collection, exactly what the loader
+//! collects. This editor matches sections by name first and then by a unique
+//! synonym, edits the section name/synonym in place, edits its attributes like
+//! the plain ones, removes CONFIG-only sections and appends model-only ones.
+//! Modeled for a new section:
+//!
+//! * the four section GUIDs and the name descriptor GUID are fresh
+//!   deterministic GUIDs; the `{2,<section>,9}` marker and the `1` item slot are
+//!   copied from the observed real layout (the `9` is constant there);
+//! * a new attribute uses the short `{<descriptor>,0}` item shape; the real
+//!   infobase wraps attributes in a longer `{8,{27,...}}` record that the loader
+//!   also reads, so a reload works but the platform-specific wrapper is not
+//!   reproduced;
+//! * when the file has no section collection one is appended and the
+//!   collection count at top index 2 is incremented; the collection GUID is
+//!   used for both catalogs and documents (observed on a document).
 //!
 //! # Attributes
 //!
@@ -60,8 +87,8 @@
 //! `{{2,<name desc>,{"Pattern",<type>}},...}`; the loader walks `coll[2..]` and
 //! collects the nested `{2,...}` records, which is exactly where this editor
 //! reads, adds and removes them. The collection count is kept in sync.
-//! Tabular-section attributes live in a different collection and are not
-//! edited here.
+//! Tabular-section attributes live in a different collection and are edited by
+//! the same code (see above).
 //!
 //! Attribute matching works like object matching: exact names first, then an
 //! unambiguous synonym match (so a rename keeps the descriptor GUID).
@@ -77,7 +104,7 @@ use std::fmt;
 use std::path::Path;
 
 use crate::core::DbError;
-use crate::designer::model::{AttrDef, ConfigModel, TypeDef as ModelTypeDef};
+use crate::designer::model::{AttrDef, ConfigModel, TabularDef, TypeDef as ModelTypeDef};
 use crate::meta::v8text::{self, V8TextError, V8Value};
 
 /// Banner of the editable CONFIG text bundle.
@@ -243,6 +270,19 @@ pub struct EditReport {
     pub removed_attributes: usize,
     /// Matched attributes with at least one edited field.
     pub changed_attributes: usize,
+    /// Tabular sections added to a matched object.
+    pub added_tabular_sections: usize,
+    /// Tabular sections removed from a matched object.
+    pub removed_tabular_sections: usize,
+    /// Tabular sections with at least one edited descriptor field or attribute
+    /// change.
+    pub changed_tabular_sections: usize,
+    /// Attributes added to a matched tabular section.
+    pub added_tabular_attributes: usize,
+    /// Attributes removed from a matched tabular section.
+    pub removed_tabular_attributes: usize,
+    /// Matched tabular attributes with at least one edited field.
+    pub changed_tabular_attributes: usize,
     /// Model or bundle entries that were not edited, with the reason.
     pub skipped: Vec<String>,
 }
@@ -510,6 +550,7 @@ struct ObjectEdit {
     model_name: String,
     synonym: String,
     attributes: Vec<AttrDef>,
+    tabular_sections: Vec<TabularDef>,
 }
 
 /// Resolve bundle object descriptors to model objects.
@@ -534,6 +575,7 @@ fn plan_object_edits(
                 model_name: catalog.name.clone(),
                 synonym: catalog.synonym.clone(),
                 attributes: catalog.attributes.clone(),
+                tabular_sections: catalog.tabular_sections.clone(),
             });
             claimed_catalogs.insert(catalog.name.clone());
         } else if let Some(document) = model.document(name) {
@@ -542,6 +584,7 @@ fn plan_object_edits(
                 model_name: document.name.clone(),
                 synonym: document.synonym.clone(),
                 attributes: document.attributes.clone(),
+                tabular_sections: document.tabular_sections.clone(),
             });
             claimed_documents.insert(document.name.clone());
         }
@@ -563,6 +606,7 @@ fn plan_object_edits(
                     model_name: catalog.name.clone(),
                     synonym: catalog.synonym.clone(),
                     attributes: catalog.attributes.clone(),
+                    tabular_sections: catalog.tabular_sections.clone(),
                 });
             }
         }
@@ -573,6 +617,7 @@ fn plan_object_edits(
                     model_name: document.name.clone(),
                     synonym: document.synonym.clone(),
                     attributes: document.attributes.clone(),
+                    tabular_sections: document.tabular_sections.clone(),
                 });
             }
         }
@@ -956,14 +1001,56 @@ fn edit_object_attributes(
         }
         return 0;
     };
+    let stats = edit_attribute_collection(
+        collection,
+        &edit.attributes,
+        "attribute",
+        guid_to_name,
+        name_to_guid,
+        used_guids,
+        report,
+    );
+    report.added_attributes += stats.added;
+    report.removed_attributes += stats.removed;
+    report.changed_attributes += stats.changed;
+    report.changed_fields += stats.fields;
+    stats.fields + stats.added + stats.removed
+}
+
+/// Counters of one [`edit_attribute_collection`] call.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct AttrEditStats {
+    /// Descriptor fields changed on matched attributes.
+    fields: usize,
+    /// Attributes appended from the model.
+    added: usize,
+    /// Attributes removed from CONFIG.
+    removed: usize,
+    /// Matched attributes with at least one edited field.
+    changed: usize,
+}
+
+/// Edit one attribute collection `{<guid>,<count>,<item>...}` in place.
+///
+/// `label` prefixes the report messages (`attribute` for a plain collection,
+/// `tabular section <name> attribute` for a tabular one).
+fn edit_attribute_collection(
+    collection: &mut V8Value,
+    attributes: &[AttrDef],
+    label: &str,
+    guid_to_name: &HashMap<String, String>,
+    name_to_guid: &HashMap<String, String>,
+    used_guids: &mut HashSet<String>,
+    report: &mut EditReport,
+) -> AttrEditStats {
     let V8Value::List(items) = collection else {
-        return 0;
+        return AttrEditStats::default();
     };
 
     // Match CONFIG attributes to model attributes: exact name, then a unique
     // synonym match (keeps the descriptor GUID across a rename).
     let mut matched: Vec<Option<usize>> = vec![None; items.len().saturating_sub(2)];
-    let mut claimed = vec![false; edit.attributes.len()];
+    let mut claimed = vec![false; attributes.len()];
     for (slot, item) in items.iter().skip(2).enumerate() {
         let Some(desc) = find_attr_desc(item) else {
             continue;
@@ -971,7 +1058,7 @@ fn edit_object_attributes(
         let Some(name) = attr_desc_name(desc) else {
             continue;
         };
-        if let Some(index) = edit.attributes.iter().position(|a| a.name == name) {
+        if let Some(index) = attributes.iter().position(|a| a.name == name) {
             if !claimed[index] {
                 matched[slot] = Some(index);
                 claimed[index] = true;
@@ -989,8 +1076,7 @@ fn edit_object_attributes(
             continue;
         };
         let synonym = effective_synonym(named);
-        let candidates: Vec<usize> = edit
-            .attributes
+        let candidates: Vec<usize> = attributes
             .iter()
             .enumerate()
             .filter(|(index, attr)| !claimed[*index] && attr.synonym == synonym)
@@ -1003,7 +1089,7 @@ fn edit_object_attributes(
         }
     }
 
-    let mut changed = 0;
+    let mut stats = AttrEditStats::default();
     for (slot, model_index) in matched.iter().enumerate() {
         let Some(model_index) = model_index else {
             continue;
@@ -1014,62 +1100,60 @@ fn edit_object_attributes(
         };
         let fields = edit_attr_desc(
             desc,
-            &edit.attributes[*model_index],
+            &attributes[*model_index],
             guid_to_name,
             name_to_guid,
             report,
         );
         if fields > 0 {
-            changed += fields;
-            report.changed_fields += fields;
-            report.changed_attributes += 1;
+            stats.fields += fields;
+            stats.changed += 1;
         }
     }
 
     // Remove CONFIG-only attributes (descending, so lower indices stay valid).
-    let mut removed = 0;
     for slot in (0..matched.len()).rev() {
         if matched[slot].is_none() && find_attr_desc(&items[slot + 2]).is_some() {
             items.remove(slot + 2);
-            removed += 1;
+            stats.removed += 1;
         }
     }
 
     // Add model-only attributes.
-    let mut added = 0;
-    for (index, attr) in edit.attributes.iter().enumerate() {
+    for (index, attr) in attributes.iter().enumerate() {
         if claimed[index] {
             continue;
         }
         let Some(desc) = build_attr_desc(attr, name_to_guid, used_guids) else {
             report.skipped.push(format!(
-                "attribute {}: type {:?} cannot be written (unsupported or unknown reference target)",
-                attr.name, attr.ty
+                "{} {}: type {:?} cannot be written (unsupported or unknown reference target)",
+                label, attr.name, attr.ty
             ));
             continue;
         };
         items.push(V8Value::List(vec![desc, V8Value::Atom("0".to_string())]));
-        added += 1;
+        stats.added += 1;
     }
 
-    if added > 0 || removed > 0 {
-        let current = items
-            .get(1)
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or((items.len() as i64 - 2).max(0));
-        let next = (current + added as i64 - removed as i64).max(0);
-        if items.len() < 2 {
-            while items.len() < 2 {
-                items.push(V8Value::Atom(String::new()));
-            }
-        }
-        items[1] = V8Value::Atom(next.to_string());
-        report.added_attributes += added;
-        report.removed_attributes += removed;
-        changed += added + removed;
+    if stats.added > 0 || stats.removed > 0 {
+        set_collection_count(items, stats.added as i64 - stats.removed as i64);
     }
-    changed
+    stats
+}
+
+/// Adjust the item count at index 1 of a collection by `delta`, keeping the
+/// stored count when it is not a number.
+fn set_collection_count(items: &mut Vec<V8Value>, delta: i64) {
+    let current = items
+        .get(1)
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or((items.len() as i64 - 2).max(0));
+    let next = (current + delta).max(0);
+    while items.len() < 2 {
+        items.push(V8Value::Atom(String::new()));
+    }
+    items[1] = V8Value::Atom(next.to_string());
 }
 
 fn build_attr_desc(
@@ -1107,6 +1191,367 @@ fn build_attr_desc(
         ]),
         V8Value::Atom(if attr.required { "1" } else { "0" }.to_string()),
     ]))
+}
+
+// ---------------------------------------------------------------------------
+// Tabular sections of matched objects
+// ---------------------------------------------------------------------------
+
+/// Collection GUID of the tabular sections of a catalog/document CONFIG file
+/// (observed on the real infobase; modeled the same for catalogs).
+const TS_COLLECTION_GUID: &str = "21c53e09-8950-4b5e-a6a0-1054f1bbc274";
+/// Collection GUID of the attributes of one tabular section (observed on the
+/// real infobase and in the loader sample).
+const TS_ATTR_COLLECTION_GUID: &str = "888744e1-b616-11d4-9436-004095e12fc7";
+
+/// `{0,<named desc>}` name container (the loader's `name_container_desc`).
+fn name_container(value: &V8Value) -> Option<&V8Value> {
+    let list = value.as_list()?;
+    if list.len() >= 2 && list[0].as_str().and_then(|s| s.parse::<f64>().ok()) == Some(0.0) {
+        Some(&list[1])
+    } else {
+        None
+    }
+}
+
+/// `true` when `value` is `{11,<guids>,{0,<name desc>},...}` (the loader's
+/// `find_ts_desc` recognizes exactly this shape).
+fn is_ts_node(value: &V8Value) -> bool {
+    let Some(list) = value.as_list() else {
+        return false;
+    };
+    list.len() > 5
+        && list[0].as_str().and_then(|s| s.parse::<f64>().ok()) == Some(11.0)
+        && name_container(&list[5]).and_then(named_desc_name).is_some()
+}
+
+fn ts_desc(node: &V8Value) -> Option<&V8Value> {
+    name_container(node.as_list()?.get(5)?)
+}
+
+fn ts_desc_mut(node: &mut V8Value) -> Option<&mut V8Value> {
+    let V8Value::List(items) = node else {
+        return None;
+    };
+    let container = items.get_mut(5)?;
+    let V8Value::List(parts) = container else {
+        return None;
+    };
+    if parts.len() >= 2 && parts[0].as_str().and_then(|s| s.parse::<f64>().ok()) == Some(0.0) {
+        Some(&mut parts[1])
+    } else {
+        None
+    }
+}
+
+fn find_ts(value: &V8Value) -> Option<&V8Value> {
+    if is_ts_node(value) {
+        return Some(value);
+    }
+    if let V8Value::List(items) = value {
+        for item in items {
+            if let Some(found) = find_ts(item) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn find_ts_mut(value: &mut V8Value) -> Option<&mut V8Value> {
+    if is_ts_node(value) {
+        return Some(value);
+    }
+    if let V8Value::List(items) = value {
+        for item in items {
+            if let Some(found) = find_ts_mut(item) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn find_collection_mut<'a>(value: &'a mut V8Value, guid: &str) -> Option<&'a mut V8Value> {
+    let is_match = value
+        .as_list()
+        .and_then(|items| items.first())
+        .and_then(V8Value::as_atom)
+        == Some(guid);
+    if is_match {
+        return Some(value);
+    }
+    if let V8Value::List(items) = value {
+        for item in items {
+            if let Some(found) = find_collection_mut(item, guid) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// Build one tabular-section item `{{2,<section>,9},1,{<attrs>}}` for a model
+/// section (the shape observed in the real CONFIG text).
+fn build_ts_wrapper(
+    section: &TabularDef,
+    name_to_guid: &HashMap<String, String>,
+    used_guids: &mut HashSet<String>,
+    report: &mut EditReport,
+) -> V8Value {
+    let named = V8Value::List(vec![
+        V8Value::Atom("3".to_string()),
+        V8Value::List(vec![
+            V8Value::Atom("1".to_string()),
+            V8Value::Atom("0".to_string()),
+            V8Value::Atom(fresh_guid(
+                &format!("tabular:{}:desc", section.name),
+                used_guids,
+            )),
+        ]),
+        V8Value::String(section.name.clone()),
+        V8Value::List(vec![
+            V8Value::Atom("1".to_string()),
+            V8Value::String("ru".to_string()),
+            V8Value::String(section.synonym.clone()),
+        ]),
+        V8Value::String(String::new()),
+        V8Value::Atom("0".to_string()),
+        V8Value::Atom("0".to_string()),
+        V8Value::Atom("00000000-0000-0000-0000-000000000000".to_string()),
+        V8Value::Atom("0".to_string()),
+    ]);
+    let node = V8Value::List(vec![
+        V8Value::Atom("11".to_string()),
+        V8Value::Atom(fresh_guid(&format!("tabular:{}:a", section.name), used_guids)),
+        V8Value::Atom(fresh_guid(&format!("tabular:{}:b", section.name), used_guids)),
+        V8Value::Atom(fresh_guid(&format!("tabular:{}:c", section.name), used_guids)),
+        V8Value::Atom(fresh_guid(&format!("tabular:{}:d", section.name), used_guids)),
+        V8Value::List(vec![V8Value::Atom("0".to_string()), named]),
+        V8Value::Atom("0".to_string()),
+        V8Value::List(vec![V8Value::Atom("0".to_string())]),
+        V8Value::List(vec![V8Value::Atom("0".to_string())]),
+    ]);
+
+    let mut attr_items = Vec::new();
+    for attr in &section.attributes {
+        let Some(desc) = build_attr_desc(attr, name_to_guid, used_guids) else {
+            report.skipped.push(format!(
+                "tabular section {} attribute {}: type {:?} cannot be written \
+                 (unsupported or unknown reference target)",
+                section.name, attr.name, attr.ty
+            ));
+            continue;
+        };
+        attr_items.push(V8Value::List(vec![desc, V8Value::Atom("0".to_string())]));
+    }
+    let mut attr_collection = vec![
+        V8Value::Atom(TS_ATTR_COLLECTION_GUID.to_string()),
+        V8Value::Atom(attr_items.len().to_string()),
+    ];
+    attr_collection.extend(attr_items);
+
+    V8Value::List(vec![
+        V8Value::List(vec![
+            V8Value::Atom("2".to_string()),
+            node,
+            V8Value::Atom("9".to_string()),
+        ]),
+        V8Value::Atom("1".to_string()),
+        V8Value::List(attr_collection),
+    ])
+}
+
+/// Add, remove and update the tabular sections (and their attributes) of one
+/// matched object.
+fn edit_object_tabular_sections(
+    file: &mut V8Value,
+    edit: &ObjectEdit,
+    guid_to_name: &HashMap<String, String>,
+    name_to_guid: &HashMap<String, String>,
+    used_guids: &mut HashSet<String>,
+    report: &mut EditReport,
+) -> usize {
+    let is_object_file = file
+        .as_list()
+        .and_then(|top| top.first())
+        .and_then(V8Value::as_atom)
+        == Some("1");
+    if !is_object_file {
+        return 0;
+    }
+    let mut collections: Vec<usize> = file
+        .as_list()
+        .map(|top| {
+            (3..top.len())
+                .filter(|&i| {
+                    let Some(items) = top[i].as_list() else {
+                        return false;
+                    };
+                    items.first().and_then(V8Value::as_atom) == Some(TS_COLLECTION_GUID)
+                        || items.iter().skip(2).any(|item| find_ts(item).is_some())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if collections.is_empty() {
+        if edit.tabular_sections.is_empty() {
+            return 0;
+        }
+        // No section collection yet: append one and bump the collection count
+        // at top index 2 when it is a number.
+        let V8Value::List(top) = file else {
+            return 0;
+        };
+        let index = top.len();
+        top.push(V8Value::List(vec![
+            V8Value::Atom(TS_COLLECTION_GUID.to_string()),
+            V8Value::Atom("0".to_string()),
+        ]));
+        let next_count = top
+            .get(2)
+            .and_then(V8Value::as_atom)
+            .and_then(|s| s.parse::<i64>().ok())
+            .map(|count| count + 1);
+        if let Some(count) = next_count {
+            top[2] = V8Value::Atom(count.to_string());
+        }
+        collections.push(index);
+    }
+
+    let V8Value::List(top) = file else {
+        return 0;
+    };
+    let mut claimed = vec![false; edit.tabular_sections.len()];
+    let mut changed = 0usize;
+    let mut add_remaining = true;
+
+    for &collection_index in &collections {
+        let V8Value::List(items) = &mut top[collection_index] else {
+            continue;
+        };
+        // Section items of this collection: slot index, name, effective synonym.
+        let slots: Vec<(usize, String, String)> = items
+            .iter()
+            .enumerate()
+            .skip(2)
+            .filter_map(|(slot, item)| {
+                let desc = ts_desc(find_ts(item)?)?;
+                Some((
+                    slot,
+                    named_desc_name(desc)?.to_string(),
+                    effective_synonym(desc),
+                ))
+            })
+            .collect();
+
+        let mut matched: Vec<Option<usize>> = vec![None; slots.len()];
+        for (index, (_, name, _)) in slots.iter().enumerate() {
+            if let Some(section) = (0..edit.tabular_sections.len())
+                .find(|&s| !claimed[s] && edit.tabular_sections[s].name == *name)
+            {
+                matched[index] = Some(section);
+                claimed[section] = true;
+            }
+        }
+        for (index, (_, _, synonym)) in slots.iter().enumerate() {
+            if matched[index].is_some() {
+                continue;
+            }
+            let candidates: Vec<usize> = (0..edit.tabular_sections.len())
+                .filter(|&s| !claimed[s] && edit.tabular_sections[s].synonym == *synonym)
+                .collect();
+            if candidates.len() == 1 {
+                matched[index] = Some(candidates[0]);
+                claimed[candidates[0]] = true;
+            }
+        }
+
+        for (index, section_index) in matched.iter().enumerate() {
+            let Some(section_index) = section_index else {
+                continue;
+            };
+            let section = &edit.tabular_sections[*section_index];
+            let item = &mut items[slots[index].0];
+            let mut section_changed = false;
+            if let Some(desc) = find_ts_mut(item).and_then(ts_desc_mut) {
+                let fields = edit_desc_fields(desc, Some(&section.name), &section.synonym);
+                if fields > 0 {
+                    changed += fields;
+                    report.changed_fields += fields;
+                    section_changed = true;
+                }
+            }
+            if let Some(collection) = find_collection_mut(item, TS_ATTR_COLLECTION_GUID) {
+                let label = format!("tabular section {} attribute", section.name);
+                let stats = edit_attribute_collection(
+                    collection,
+                    &section.attributes,
+                    &label,
+                    guid_to_name,
+                    name_to_guid,
+                    used_guids,
+                    report,
+                );
+                if stats.fields > 0 || stats.added > 0 || stats.removed > 0 {
+                    section_changed = true;
+                }
+                report.changed_fields += stats.fields;
+                report.changed_tabular_attributes += stats.changed;
+                report.added_tabular_attributes += stats.added;
+                report.removed_tabular_attributes += stats.removed;
+                changed += stats.fields + stats.added + stats.removed;
+            } else if !section.attributes.is_empty() {
+                report.skipped.push(format!(
+                    "tabular section {}: attribute collection not found",
+                    section.name
+                ));
+            }
+            if section_changed {
+                report.changed_tabular_sections += 1;
+            }
+        }
+
+        // Remove CONFIG-only sections (descending, so lower indices stay valid).
+        let mut removed = 0;
+        for index in (0..slots.len()).rev() {
+            if matched[index].is_none() {
+                items.remove(slots[index].0);
+                removed += 1;
+            }
+        }
+
+        // Add model-only sections to the first section collection.
+        let mut added = 0;
+        if add_remaining {
+            for (section_index, section) in edit.tabular_sections.iter().enumerate() {
+                if claimed[section_index] {
+                    continue;
+                }
+                items.push(build_ts_wrapper(section, name_to_guid, used_guids, report));
+                claimed[section_index] = true;
+                added += 1;
+            }
+            add_remaining = false;
+        }
+
+        if added > 0 || removed > 0 {
+            set_collection_count(items, added as i64 - removed as i64);
+            report.added_tabular_sections += added;
+            report.removed_tabular_sections += removed;
+            changed += added + removed;
+        }
+    }
+
+    for (section_index, section) in edit.tabular_sections.iter().enumerate() {
+        if !claimed[section_index] {
+            report
+                .skipped
+                .push(format!("tabular section {}: not in bundle", section.name));
+        }
+    }
+    changed
 }
 
 /// Edit the CONFIG metadata text `bundle` with the fields of `model`.
@@ -1186,6 +1631,14 @@ pub fn edit_configuration_text(
                     changed += edit_desc_fields(desc, rename, &edit.synonym);
                 }
                 changed += edit_object_attributes(
+                    ast,
+                    edit,
+                    &guid_to_name,
+                    &name_to_guid,
+                    &mut used_guids,
+                    &mut report,
+                );
+                changed += edit_object_tabular_sections(
                     ast,
                     edit,
                     &guid_to_name,
@@ -1853,6 +2306,384 @@ mod tests {
     }
 
     // -------------------------------------------------------------------
+    // Tabular sections of matched objects
+    // -------------------------------------------------------------------
+
+    fn ts_model(sections: Vec<TabularDef>) -> ConfigModel {
+        let mut model = sample_model();
+        model.documents[0].tabular_sections = sections;
+        model
+    }
+
+    fn bundle_with_tabular_sections(sections: &[TabularDef]) -> String {
+        edit_configuration_text(&sample_bundle(), &ts_model(sections.to_vec()))
+            .unwrap()
+            .0
+    }
+
+    fn find_collection_ref<'a>(value: &'a V8Value, guid: &str) -> Option<&'a V8Value> {
+        if let V8Value::List(items) = value {
+            if items.first().and_then(V8Value::as_atom) == Some(guid) {
+                return Some(value);
+            }
+            for item in items {
+                if let Some(found) = find_collection_ref(item, guid) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    /// Items of the tabular-section collection: each holds one section.
+    fn ts_wrappers(bundle: &str, file: &str) -> Vec<V8Value> {
+        fn walk(value: &V8Value, out: &mut Vec<V8Value>) {
+            let V8Value::List(items) = value else {
+                return;
+            };
+            if items.first().and_then(V8Value::as_atom) == Some(TS_COLLECTION_GUID) {
+                for item in items.iter().skip(2) {
+                    if find_ts(item).is_some() {
+                        out.push(item.clone());
+                    }
+                }
+                return;
+            }
+            for item in items {
+                walk(item, out);
+            }
+        }
+        let ast = v8text::parse(&bundle_file(bundle, file)).unwrap();
+        let mut out = Vec::new();
+        walk(&ast, &mut out);
+        out
+    }
+
+    fn ts_desc_of(wrapper: &V8Value) -> V8Value {
+        ts_desc(find_ts(wrapper).expect("tabular section")).unwrap().clone()
+    }
+
+    fn ts_names(bundle: &str, file: &str) -> Vec<String> {
+        ts_wrappers(bundle, file)
+            .iter()
+            .filter_map(|wrapper| named_desc_name(&ts_desc_of(wrapper)).map(str::to_string))
+            .collect()
+    }
+
+    fn ts_synonyms(bundle: &str, file: &str) -> Vec<String> {
+        ts_wrappers(bundle, file)
+            .iter()
+            .map(|wrapper| effective_synonym(&ts_desc_of(wrapper)))
+            .collect()
+    }
+
+    fn ts_attr_descs(bundle: &str, file: &str) -> Vec<Vec<V8Value>> {
+        ts_wrappers(bundle, file)
+            .iter()
+            .map(|wrapper| {
+                let mut out = Vec::new();
+                if let Some(collection) =
+                    find_collection_ref(wrapper, TS_ATTR_COLLECTION_GUID)
+                {
+                    collect_attr_descs(collection, &mut out);
+                }
+                out
+            })
+            .collect()
+    }
+
+    fn ts_attr_names(bundle: &str, file: &str) -> Vec<Vec<String>> {
+        ts_attr_descs(bundle, file)
+            .iter()
+            .map(|descs| {
+                descs
+                    .iter()
+                    .filter_map(|desc| attr_desc_name(desc).map(str::to_string))
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn ts_attr_collection_count(bundle: &str, file: &str) -> Option<String> {
+        let wrapper = ts_wrappers(bundle, file).into_iter().next()?;
+        find_collection_ref(&wrapper, TS_ATTR_COLLECTION_GUID)
+            .and_then(|collection| collection.get(1))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    }
+
+    fn ts_collection_count(bundle: &str, file: &str) -> Option<String> {
+        let ast = v8text::parse(&bundle_file(bundle, file)).unwrap();
+        find_collection_ref(&ast, TS_COLLECTION_GUID)
+            .and_then(|collection| collection.get(1))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    }
+
+    #[test]
+    fn tabular_section_is_added() {
+        let mut model = sample_model();
+        model.documents[0]
+            .tabular_sections
+            .push(TabularDef::new("Строки", "Строки"));
+        let (edited, report) = edit_configuration_text(&sample_bundle(), &model).unwrap();
+        assert_eq!(report.added_tabular_sections, 1);
+        assert_eq!(report.removed_tabular_sections, 0);
+        assert_eq!(report.changed_tabular_sections, 0);
+        assert_eq!(report.changed_files, vec!["doc".to_string()]);
+        assert_eq!(ts_names(&edited, "doc"), vec!["Строки".to_string()]);
+        assert_eq!(ts_collection_count(&edited, "doc").as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn tabular_section_added_to_a_catalog_creates_the_collection() {
+        let mut model = sample_model();
+        model.catalogs[0]
+            .tabular_sections
+            .push(TabularDef::new("Состав", "Состав"));
+        let (edited, report) = edit_configuration_text(&sample_bundle(), &model).unwrap();
+        assert_eq!(report.added_tabular_sections, 1);
+        assert_eq!(ts_names(&edited, "cat"), vec!["Состав".to_string()]);
+        assert_eq!(ts_collection_count(&edited, "cat").as_deref(), Some("1"));
+        // The appended collection bumps the collection count of the file
+        // (the sample catalog has 5 collections).
+        let ast = v8text::parse(&bundle_file(&edited, "cat")).unwrap();
+        assert_eq!(
+            ast.get(2).and_then(|v| v.as_atom()),
+            Some("6"),
+            "collection count"
+        );
+    }
+
+    #[test]
+    fn tabular_section_is_removed() {
+        let bundle = bundle_with_tabular_sections(&[TabularDef::new("Строки", "Строки")]);
+        assert_eq!(ts_names(&bundle, "doc"), vec!["Строки".to_string()]);
+        let (edited, report) = edit_configuration_text(&bundle, &sample_model()).unwrap();
+        assert_eq!(report.removed_tabular_sections, 1);
+        assert_eq!(report.added_tabular_sections, 0);
+        assert!(ts_wrappers(&edited, "doc").is_empty());
+        assert_eq!(ts_collection_count(&edited, "doc").as_deref(), Some("0"));
+    }
+
+    #[test]
+    fn tabular_section_rename_keeps_the_descriptor_guid() {
+        let bundle =
+            bundle_with_tabular_sections(&[TabularDef::new("Старое", "Общий синоним")]);
+        let before = ts_desc_of(&ts_wrappers(&bundle, "doc")[0]);
+        let before_guid = before.get(1).and_then(|ids| ids.get(2)).unwrap().clone();
+
+        let model = ts_model(vec![TabularDef::new("Новое", "Общий синоним")]);
+        let (edited, report) = edit_configuration_text(&bundle, &model).unwrap();
+        assert_eq!(report.changed_tabular_sections, 1);
+        assert_eq!(report.added_tabular_sections, 0);
+        assert_eq!(report.removed_tabular_sections, 0);
+        assert_eq!(ts_names(&edited, "doc"), vec!["Новое".to_string()]);
+        assert_eq!(ts_synonyms(&edited, "doc"), vec!["Общий синоним".to_string()]);
+        let after = ts_desc_of(&ts_wrappers(&edited, "doc")[0]);
+        assert_eq!(after.get(1).and_then(|ids| ids.get(2)).unwrap(), &before_guid);
+    }
+
+    #[test]
+    fn tabular_attribute_is_added() {
+        let bundle = bundle_with_tabular_sections(&[TabularDef::new("Строки", "Строки")]);
+        let mut section = TabularDef::new("Строки", "Строки");
+        section
+            .attributes
+            .push(AttrDef::new("Сумма", "Сумма", ModelTypeDef::Number {
+                precision: 10,
+                scale: 2,
+            }));
+        let model = ts_model(vec![section]);
+        let (edited, report) = edit_configuration_text(&bundle, &model).unwrap();
+        assert_eq!(report.added_tabular_attributes, 1);
+        assert_eq!(report.changed_tabular_attributes, 0);
+        assert_eq!(report.changed_tabular_sections, 1);
+        assert_eq!(
+            ts_attr_names(&edited, "doc"),
+            vec![vec!["Сумма".to_string()]]
+        );
+        assert_eq!(ts_attr_collection_count(&edited, "doc").as_deref(), Some("1"));
+        let descs = ts_attr_descs(&edited, "doc");
+        assert_eq!(attr_spec(&descs[0][0]), &V8Value::List(vec![
+            V8Value::String("N".into()),
+            V8Value::Atom("10".into()),
+            V8Value::Atom("2".into()),
+            V8Value::Atom("0".into()),
+        ]));
+    }
+
+    #[test]
+    fn tabular_attribute_is_removed() {
+        let mut section = TabularDef::new("Строки", "Строки");
+        section
+            .attributes
+            .push(AttrDef::new("Первый", "Первый", ModelTypeDef::String));
+        section
+            .attributes
+            .push(AttrDef::new("Второй", "Второй", ModelTypeDef::Bool));
+        let bundle = bundle_with_tabular_sections(&[section]);
+        assert_eq!(ts_attr_collection_count(&bundle, "doc").as_deref(), Some("2"));
+
+        let mut kept = TabularDef::new("Строки", "Строки");
+        kept.attributes
+            .push(AttrDef::new("Второй", "Второй", ModelTypeDef::Bool));
+        let (edited, report) =
+            edit_configuration_text(&bundle, &ts_model(vec![kept])).unwrap();
+        assert_eq!(report.removed_tabular_attributes, 1);
+        assert_eq!(report.added_tabular_attributes, 0);
+        assert_eq!(
+            ts_attr_names(&edited, "doc"),
+            vec![vec!["Второй".to_string()]]
+        );
+        assert_eq!(ts_attr_collection_count(&edited, "doc").as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn tabular_attribute_rename_keeps_the_guid() {
+        let mut section = TabularDef::new("Строки", "Строки");
+        section.attributes.push(AttrDef::new(
+            "Старое",
+            "Общий синоним",
+            ModelTypeDef::String,
+        ));
+        let bundle = bundle_with_tabular_sections(&[section]);
+        let before = ts_attr_descs(&bundle, "doc").pop().unwrap().pop().unwrap();
+        let before_guid = before
+            .get(1)
+            .and_then(|named| named.get(1))
+            .and_then(|ids| ids.get(2))
+            .unwrap()
+            .clone();
+
+        let mut renamed = TabularDef::new("Строки", "Строки");
+        renamed.attributes.push(AttrDef::new(
+            "Новое",
+            "Общий синоним",
+            ModelTypeDef::String,
+        ));
+        let (edited, report) =
+            edit_configuration_text(&bundle, &ts_model(vec![renamed])).unwrap();
+        assert_eq!(report.changed_tabular_attributes, 1);
+        assert_eq!(report.added_tabular_attributes, 0);
+        assert_eq!(report.removed_tabular_attributes, 0);
+        assert_eq!(
+            ts_attr_names(&edited, "doc"),
+            vec![vec!["Новое".to_string()]]
+        );
+        let after = ts_attr_descs(&edited, "doc").pop().unwrap().pop().unwrap();
+        assert_eq!(
+            after
+                .get(1)
+                .and_then(|named| named.get(1))
+                .and_then(|ids| ids.get(2))
+                .unwrap(),
+            &before_guid
+        );
+    }
+
+    #[test]
+    fn tabular_attribute_type_changes() {
+        let mut section = TabularDef::new("Строки", "Строки");
+        section
+            .attributes
+            .push(AttrDef::new("Цена", "Цена", ModelTypeDef::String));
+        let bundle = bundle_with_tabular_sections(&[section]);
+
+        let mut retyped = TabularDef::new("Строки", "Строки");
+        retyped.attributes.push(AttrDef::new(
+            "Цена",
+            "Цена",
+            ModelTypeDef::Number {
+                precision: 12,
+                scale: 4,
+            },
+        ));
+        let (edited, report) =
+            edit_configuration_text(&bundle, &ts_model(vec![retyped])).unwrap();
+        assert_eq!(report.changed_tabular_attributes, 1);
+        let desc = ts_attr_descs(&edited, "doc").pop().unwrap().pop().unwrap();
+        assert_eq!(attr_spec(&desc), &V8Value::List(vec![
+            V8Value::String("N".into()),
+            V8Value::Atom("12".into()),
+            V8Value::Atom("4".into()),
+            V8Value::Atom("0".into()),
+        ]));
+    }
+
+    #[test]
+    fn unchanged_tabular_sections_keep_the_bundle_identical() {
+        let mut section = TabularDef::new("Строки", "Строки");
+        section
+            .attributes
+            .push(AttrDef::new("Сумма", "Сумма", ModelTypeDef::Number {
+                precision: 10,
+                scale: 2,
+            }));
+        section.attributes.push(AttrDef::new(
+            "Товар",
+            "Товар",
+            ModelTypeDef::Ref {
+                to: "Товары".to_string(),
+            },
+        ));
+        let bundle = bundle_with_tabular_sections(&[section.clone()]);
+        let (edited, report) =
+            edit_configuration_text(&bundle, &ts_model(vec![section])).unwrap();
+        assert_eq!(edited, bundle);
+        assert_eq!(report.changed_tabular_sections, 0);
+        assert_eq!(report.added_tabular_attributes, 0);
+        assert_eq!(report.removed_tabular_attributes, 0);
+        assert_eq!(report.changed_fields, 0);
+    }
+
+    #[test]
+    fn object_with_multiple_tabular_sections() {
+        let mut lines = TabularDef::new("Строки", "Строки");
+        lines
+            .attributes
+            .push(AttrDef::new("Товар", "Товар", ModelTypeDef::String));
+        let totals = TabularDef::new("Итоги", "Итоги");
+        let bundle = bundle_with_tabular_sections(&[lines.clone(), totals.clone()]);
+        assert_eq!(
+            ts_names(&bundle, "doc"),
+            vec!["Строки".to_string(), "Итоги".to_string()]
+        );
+        assert_eq!(ts_collection_count(&bundle, "doc").as_deref(), Some("2"));
+
+        // Keep the first section unchanged and drop the second one.
+        let (edited, report) =
+            edit_configuration_text(&bundle, &ts_model(vec![lines])).unwrap();
+        assert_eq!(report.removed_tabular_sections, 1);
+        assert_eq!(ts_names(&edited, "doc"), vec!["Строки".to_string()]);
+        assert_eq!(ts_attr_names(&edited, "doc"), vec![vec!["Товар".to_string()]]);
+    }
+
+    #[test]
+    fn tabular_attribute_ref_to_a_missing_object_is_reported() {
+        let mut section = TabularDef::new("Строки", "Строки");
+        section.attributes.push(AttrDef::new(
+            "Ссылка",
+            "Ссылка",
+            ModelTypeDef::Ref {
+                to: "НетВБандле".to_string(),
+            },
+        ));
+        let (edited, report) = edit_configuration_text(
+            &sample_bundle(),
+            &ts_model(vec![section]),
+        )
+        .unwrap();
+        assert!(report.skipped.iter().any(|s| {
+            s.starts_with("tabular section Строки attribute Ссылка")
+                && s.contains("cannot be written")
+        }), "skipped: {:?}", report.skipped);
+        // The section itself is still added, only the attribute is skipped.
+        assert_eq!(report.added_tabular_sections, 1);
+        assert!(ts_attr_descs(&edited, "doc").pop().unwrap().is_empty());
+    }
+
+    // -------------------------------------------------------------------
     // Real infobase (skipped when InfoBaseClone is absent)
     // -------------------------------------------------------------------
 
@@ -2159,6 +2990,108 @@ mod tests {
                 object: document_name
             }
         );
+    }
+
+    #[test]
+    fn real_added_tabular_attribute_reloads() {
+        let Some((dir, source)) = temp_copy("ts-attr-add") else {
+            return;
+        };
+        let mut model = model_from(&source);
+        let (document_name, section_name) = {
+            let document = model
+                .documents
+                .iter_mut()
+                .find(|d| !d.tabular_sections.is_empty())
+                .expect("real tabular section");
+            let section = &mut document.tabular_sections[0];
+            section.attributes.push(AttrDef::new(
+                "НовыйРеквизитТЧ",
+                "Новый реквизит ТЧ",
+                ModelTypeDef::String,
+            ));
+            (document.name.clone(), section.name.clone())
+        };
+        let target = dir.0.join("target.1CD");
+        let report = save_model_to_copy(&source, &target, &model).unwrap();
+        assert!(report.added_tabular_attributes >= 1, "{:?}", report);
+
+        let config = load_configuration(&Cd1File::open(&target).unwrap()).unwrap();
+        let attr = config
+            .object(&document_name)
+            .unwrap()
+            .tabular_section(&section_name)
+            .expect("section reloads")
+            .attribute("НовыйРеквизитТЧ")
+            .expect("tabular attribute reloads");
+        assert_eq!(attr.synonym, "Новый реквизит ТЧ");
+        assert!(matches!(attr.ty, crate::meta::TypeDef::String { .. }));
+    }
+
+    #[test]
+    fn real_removed_tabular_section_is_gone() {
+        let Some((dir, source)) = temp_copy("ts-remove") else {
+            return;
+        };
+        let mut model = model_from(&source);
+        let document_index = model
+            .documents
+            .iter()
+            .position(|d| !d.tabular_sections.is_empty())
+            .expect("real tabular section");
+        let document_name = model.documents[document_index].name.clone();
+        let section_name = model.documents[document_index].tabular_sections[0]
+            .name
+            .clone();
+        model.documents[document_index].tabular_sections.clear();
+
+        let target = dir.0.join("target.1CD");
+        let report = save_model_to_copy(&source, &target, &model).unwrap();
+        assert!(report.removed_tabular_sections >= 1, "{:?}", report);
+
+        let config = load_configuration(&Cd1File::open(&target).unwrap()).unwrap();
+        assert!(config
+            .object(&document_name)
+            .unwrap()
+            .tabular_section(&section_name)
+            .is_none());
+    }
+
+    #[test]
+    fn real_added_tabular_section_reloads() {
+        let Some((dir, source)) = temp_copy("ts-add") else {
+            return;
+        };
+        let mut model = model_from(&source);
+        let catalog_name = model.catalogs.first().expect("real catalog").name.clone();
+        model.catalogs[0]
+            .tabular_sections
+            .push(TabularDef::new("НоваяТЧ", "Новая ТЧ"));
+        let target = dir.0.join("target.1CD");
+        let report = save_model_to_copy(&source, &target, &model).unwrap();
+        assert!(report.added_tabular_sections >= 1, "{:?}", report);
+
+        let config = load_configuration(&Cd1File::open(&target).unwrap()).unwrap();
+        let section = config
+            .object(&catalog_name)
+            .unwrap()
+            .tabular_section("НоваяТЧ")
+            .expect("added tabular section reloads");
+        assert_eq!(section.synonym, "Новая ТЧ");
+    }
+
+    #[test]
+    fn real_tabular_edit_keeps_the_source_and_refuses_it_as_target() {
+        let Some((_dir, source)) = temp_copy("ts-source") else {
+            return;
+        };
+        let before = fnv_hash(&std::fs::read(&source).unwrap());
+        let mut model = model_from(&source);
+        model.catalogs[0]
+            .tabular_sections
+            .push(TabularDef::new("ВременнаяТЧ", "Временная"));
+        assert!(save_model_to_copy(&source, &source, &model).is_err());
+        assert_eq!(fnv_hash(&std::fs::read(&source).unwrap()), before);
     }
 
     // -------------------------------------------------------------------
