@@ -1,9 +1,11 @@
-//! Pure-std raw DEFLATE decoder (RFC 1951, no zlib/gzip wrapper).
+//! Pure-std raw DEFLATE codec (RFC 1951, no zlib/gzip wrapper).
 //!
 //! 1C stores `CONFIG` and compressed `PARAMS` blobs as raw DEFLATE streams:
 //! `zlib.decompress(data, -15)` in Python inflates them; there is no zlib
-//! header or Adler-32 trailer. This module supports all three RFC 1951 block
-//! types: stored (BTYPE=00), fixed Huffman (01) and dynamic Huffman (10).
+//! header or Adler-32 trailer. The decoder supports all three RFC 1951 block
+//! types: stored (BTYPE=00), fixed Huffman (01) and dynamic Huffman (10). The
+//! encoder emits stored blocks and LZ77-compressed fixed-Huffman blocks, and
+//! [`encode`] keeps whichever is smaller.
 
 const MAX_OUTPUT: usize = 64 * 1024 * 1024;
 const MAX_BITS: usize = 15;
@@ -12,11 +14,24 @@ const STORED_BLOCK_MAX: usize = 0xFFFF;
 
 /// Encode `bytes` as a raw DEFLATE stream (RFC 1951, no zlib/gzip wrapper).
 ///
-/// Currently this always emits stored (uncompressed) blocks; the result is
-/// larger than the input by 5 bytes per 64 KiB block, but every conforming
-/// DEFLATE decoder accepts it, including [`inflate_raw`].
+/// This is [`encode_best`]: it emits whichever of the stored and fixed-Huffman
+/// encodings is smaller, so the result is never larger than the stored form and
+/// every conforming DEFLATE decoder accepts it, including [`inflate_raw`].
 pub fn encode(bytes: &[u8]) -> Vec<u8> {
-    encode_stored(bytes)
+    encode_best(bytes)
+}
+
+/// Encode `bytes` with the smaller of [`encode_stored`] and [`encode_fixed`].
+///
+/// Ties prefer the stored block: it decodes without Huffman table lookups.
+pub fn encode_best(bytes: &[u8]) -> Vec<u8> {
+    let stored = encode_stored(bytes);
+    let fixed = encode_fixed(bytes);
+    if fixed.len() < stored.len() {
+        fixed
+    } else {
+        stored
+    }
 }
 
 /// Encode `bytes` as stored DEFLATE blocks (`BFINAL`/`BTYPE=00` + `LEN`/`NLEN`).
@@ -41,6 +56,238 @@ pub fn encode_stored(bytes: &[u8]) -> Vec<u8> {
         out.extend_from_slice(chunk);
     }
     out
+}
+
+/// Shortest LZ77 match the encoder will emit.
+const MIN_MATCH: usize = 3;
+/// Longest LZ77 match DEFLATE can express.
+const MAX_MATCH: usize = 258;
+/// Back-reference window of DEFLATE.
+const WINDOW_SIZE: usize = 32_768;
+/// Hash table size (2^HASH_BITS entries) for 3-byte sequences.
+const HASH_BITS: u32 = 15;
+const HASH_SIZE: usize = 1 << HASH_BITS;
+/// How many hash-chain candidates to inspect before settling for the best match.
+const MAX_CHAIN: usize = 64;
+/// Sentinel for "no position" in the LZ77 hash chains.
+const NONE: u32 = u32::MAX;
+
+/// Encode `bytes` as one final fixed-Huffman block (BTYPE=01) with LZ77
+/// back-references.
+///
+/// The whole input goes into a single block, so the output is a complete
+/// stream. Match finding is greedy: the longest match in a 32 KiB window wins,
+/// capped at 258 bytes.
+pub fn encode_fixed(bytes: &[u8]) -> Vec<u8> {
+    let tokens = lz77_tokens(bytes);
+    let mut writer = BitWriter::new();
+    writer.write_bits(1, 1); // BFINAL
+    writer.write_bits(1, 2); // BTYPE=01, fixed Huffman
+    for token in tokens {
+        match token {
+            Token::Literal(byte) => {
+                let (code, len) = fixed_lit_code(u16::from(byte));
+                writer.write_code(code, len);
+            }
+            Token::Match { length, distance } => {
+                let (symbol, extra_bits, extra) = length_code(length);
+                let (code, len) = fixed_lit_code(symbol);
+                writer.write_code(code, len);
+                writer.write_bits(u32::from(extra), extra_bits);
+                let (symbol, extra_bits, extra) = distance_code(distance);
+                writer.write_code(symbol, 5);
+                writer.write_bits(u32::from(extra), extra_bits);
+            }
+        }
+    }
+    let (code, len) = fixed_lit_code(256); // end of block
+    writer.write_code(code, len);
+    writer.finish()
+}
+
+/// One LZ77 token of the encoded stream.
+enum Token {
+    Literal(u8),
+    Match { length: usize, distance: usize },
+}
+
+/// Greedy LZ77 parse of `bytes` using a hash chain of 3-byte sequences.
+fn lz77_tokens(data: &[u8]) -> Vec<Token> {
+    if data.len() > u32::MAX as usize {
+        // Positions are u32; for absurd inputs fall back to literals only.
+        return data.iter().map(|&b| Token::Literal(b)).collect();
+    }
+    let mut tokens = Vec::with_capacity(data.len());
+    let mut head = vec![NONE; HASH_SIZE];
+    let mut prev = vec![NONE; data.len()];
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let (length, distance) = longest_match(&head, &prev, data, pos);
+        if length >= MIN_MATCH {
+            tokens.push(Token::Match { length, distance });
+            let end = pos + length;
+            while pos < end {
+                insert_position(&mut head, &mut prev, data, pos);
+                pos += 1;
+            }
+        } else {
+            tokens.push(Token::Literal(data[pos]));
+            insert_position(&mut head, &mut prev, data, pos);
+            pos += 1;
+        }
+    }
+    tokens
+}
+
+/// Hash the 3 bytes at `pos`; the caller guarantees `pos + 3 <= data.len()`.
+fn hash3(data: &[u8], pos: usize) -> usize {
+    let word = u32::from(data[pos])
+        | (u32::from(data[pos + 1]) << 8)
+        | (u32::from(data[pos + 2]) << 16);
+    (word.wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS)) as usize
+}
+
+/// Push `pos` onto the hash chain of its 3-byte prefix.
+fn insert_position(head: &mut [u32], prev: &mut [u32], data: &[u8], pos: usize) {
+    if pos + MIN_MATCH <= data.len() {
+        let hash = hash3(data, pos);
+        prev[pos] = head[hash];
+        head[hash] = pos as u32;
+    }
+}
+
+/// Longest match for `pos` among earlier positions in the window.
+///
+/// Returns `(length, distance)`, or `(0, 0)` when no match of at least
+/// [`MIN_MATCH`] bytes exists.
+fn longest_match(head: &[u32], prev: &[u32], data: &[u8], pos: usize) -> (usize, usize) {
+    let max_len = MAX_MATCH.min(data.len() - pos);
+    if max_len < MIN_MATCH {
+        return (0, 0);
+    }
+    let mut candidate = head[hash3(data, pos)];
+    let mut best_len = 0usize;
+    let mut best_dist = 0usize;
+    let mut chain = MAX_CHAIN;
+    while candidate != NONE && chain > 0 {
+        let cand = candidate as usize;
+        let distance = pos - cand;
+        if distance > WINDOW_SIZE {
+            // Chains are ordered by decreasing position, so every older
+            // candidate is further away too.
+            break;
+        }
+        if best_len < max_len && data[cand + best_len] == data[pos + best_len] {
+            let mut len = 0usize;
+            while len < max_len && data[cand + len] == data[pos + len] {
+                len += 1;
+            }
+            if len > best_len {
+                best_len = len;
+                best_dist = distance;
+                if len >= max_len {
+                    break;
+                }
+            }
+        }
+        candidate = prev[cand];
+        chain -= 1;
+    }
+    if best_len >= MIN_MATCH {
+        (best_len, best_dist)
+    } else {
+        (0, 0)
+    }
+}
+
+/// Fixed-Huffman literal/length code for `symbol` (RFC 1951 3.2.6).
+fn fixed_lit_code(symbol: u16) -> (u16, u8) {
+    match symbol {
+        0..=143 => (0x30 + symbol, 8),
+        144..=255 => (0x190 + symbol - 144, 9),
+        256..=279 => (symbol - 256, 7),
+        _ => (0xC0 + symbol - 280, 8),
+    }
+}
+
+/// Length symbol, extra-bit count and extra-bit value for a match `length`.
+fn length_code(length: usize) -> (u16, u8, u16) {
+    for i in (0..LEN_BASE.len()).rev() {
+        if length >= LEN_BASE[i] as usize {
+            return (
+                257 + i as u16,
+                LEN_EXTRA[i],
+                (length - LEN_BASE[i] as usize) as u16,
+            );
+        }
+    }
+    // The matcher never produces lengths below MIN_MATCH.
+    (257, 0, 0)
+}
+
+/// Distance symbol, extra-bit count and extra-bit value for `distance`.
+fn distance_code(distance: usize) -> (u16, u8, u16) {
+    for i in (0..DIST_BASE.len()).rev() {
+        if distance >= DIST_BASE[i] as usize {
+            return (
+                i as u16,
+                DIST_EXTRA[i],
+                (distance - DIST_BASE[i] as usize) as u16,
+            );
+        }
+    }
+    (0, 0, 0)
+}
+
+/// Bit sink that packs values least significant bit first, as DEFLATE expects.
+struct BitWriter {
+    out: Vec<u8>,
+    bits: u32,
+    count: u8,
+}
+
+impl BitWriter {
+    fn new() -> BitWriter {
+        BitWriter {
+            out: Vec::new(),
+            bits: 0,
+            count: 0,
+        }
+    }
+
+    /// Append the low `count` bits of `value`, least significant bit first.
+    ///
+    /// Used for block headers, extra bits and stored lengths. `count` is at
+    /// most 13 here, so the accumulator cannot overflow.
+    fn write_bits(&mut self, value: u32, count: u8) {
+        let mask = if count == 0 { 0 } else { (1u32 << count) - 1 };
+        self.bits |= (value & mask) << self.count;
+        self.count += count;
+        while self.count >= 8 {
+            self.out.push((self.bits & 0xFF) as u8);
+            self.bits >>= 8;
+            self.count -= 8;
+        }
+    }
+
+    /// Append a Huffman code, most significant bit of the code first.
+    fn write_code(&mut self, code: u16, len: u8) {
+        let mut reversed = 0u16;
+        let mut remaining = code;
+        for _ in 0..len {
+            reversed = (reversed << 1) | (remaining & 1);
+            remaining >>= 1;
+        }
+        self.write_bits(u32::from(reversed), len);
+    }
+
+    /// Pad the final byte with zero bits and return the stream.
+    fn finish(mut self) -> Vec<u8> {
+        if self.count > 0 {
+            self.out.push((self.bits & 0xFF) as u8);
+        }
+        self.out
+    }
 }
 
 /// Inflate a raw DEFLATE stream (RFC 1951).
@@ -417,7 +664,11 @@ mod tests {
                 "round-trip failed for {} bytes",
                 len
             );
-            assert_eq!(encode(&data), encoded);
+            // `encode` now picks the best block type, so it is never larger
+            // than the stored encoding.
+            let best = encode(&data);
+            assert!(best.len() <= encoded.len());
+            assert_eq!(inflate_raw(&best).unwrap(), data);
         }
     }
 
@@ -447,5 +698,126 @@ mod tests {
         assert_eq!(encoded[65535 + 5], 0x00);
         assert_eq!(encoded[(65535 + 5) * 2], 0x01);
         assert_eq!(inflate_raw(&encoded).unwrap(), data);
+    }
+
+    /// Round-trip `data` through the fixed-Huffman encoder and check the
+    /// stream starts with a final fixed-Huffman block header (BFINAL=1,
+    /// BTYPE=01).
+    fn round_trip_fixed(data: &[u8]) {
+        let encoded = encode_fixed(data);
+        assert_eq!(encoded[0] & 0b111, 0b011, "expected final fixed block");
+        assert_eq!(inflate_raw(&encoded).unwrap(), data);
+    }
+
+    #[test]
+    fn fixed_encoder_round_trips_empty_input() {
+        round_trip_fixed(&[]);
+    }
+
+    #[test]
+    fn fixed_encoder_round_trips_single_byte() {
+        for byte in [0u8, b'A', 0xFF] {
+            round_trip_fixed(&[byte]);
+        }
+    }
+
+    #[test]
+    fn fixed_encoder_round_trips_repetitive_text() {
+        let data = b"the quick brown fox jumps over the lazy dog. ".repeat(400);
+        round_trip_fixed(&data);
+    }
+
+    #[test]
+    fn fixed_encoder_round_trips_1c_v8_text() {
+        let module = concat!(
+            "\u{feff}{2,5f302bc2-6ac6-4948-b17c-d66a39b94667,}\n",
+            "Процедура Тест() Экспорт\n",
+            "    Сообщить(\"Привет, мир\");\n",
+            "    Для Каждого Стр Из Массив Цикл\n",
+            "        Стр = Стр + \"!\";\n",
+            "    КонецЦикла;\n",
+            "КонецПроцедуры\n",
+        );
+        round_trip_fixed(module.repeat(120).as_bytes());
+    }
+
+    #[test]
+    fn fixed_encoder_round_trips_binary_data() {
+        let mut data: Vec<u8> = (0..=255u8).collect();
+        let mut state = 0x00C0_FFEEu64;
+        for _ in 0..5000 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            data.push(state as u8);
+        }
+        round_trip_fixed(&data);
+    }
+
+    #[test]
+    fn fixed_encoder_round_trips_large_input() {
+        let unit = b"0123456789abcdef 1C:Enterprise configuration data {";
+        let data: Vec<u8> = unit.iter().copied().cycle().take(200_000).collect();
+        assert!(data.len() > 64 * 1024);
+        round_trip_fixed(&data);
+    }
+
+    #[test]
+    fn fixed_encoder_round_trips_long_distance_matches() {
+        // A match whose distance is close to the 32 KiB window limit.
+        let mut data = vec![0x5Au8; 40_000];
+        data.extend_from_slice(b"marker");
+        data.extend_from_slice(&vec![0x5Au8; 40_000]);
+        round_trip_fixed(&data);
+    }
+
+    #[test]
+    fn fixed_encoder_beats_stored_on_repetitive_text() {
+        let data = b"agent-c deflate fixed huffman ".repeat(300);
+        let fixed = encode_fixed(&data);
+        let stored = encode_stored(&data);
+        assert!(fixed.len() < stored.len());
+        assert!(fixed.len() < data.len() / 4);
+        assert_eq!(inflate_raw(&fixed).unwrap(), data);
+    }
+
+    #[test]
+    fn fixed_encoder_round_trips_window_edge_distance() {
+        // A non-repeating 32 KiB prefix followed by its copy forces matches at
+        // the maximum legal distance (32768).
+        let mut state = 0x9E37_79B9u64;
+        let prefix: Vec<u8> = (0..WINDOW_SIZE)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        let mut data = prefix.clone();
+        data.extend_from_slice(&prefix);
+        round_trip_fixed(&data);
+    }
+
+    #[test]
+    fn encode_best_returns_smallest_candidate() {
+        let samples: [&[u8]; 5] = [
+            b"",
+            b"x",
+            b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            b"1C:Enterprise configuration {repeat me}",
+            &[0x00, 0xFF, 0x13, 0x37, 0x42],
+        ];
+        for data in samples {
+            let best = encode_best(data);
+            let stored = encode_stored(data);
+            let fixed = encode_fixed(data);
+            assert!(
+                best == stored || best == fixed,
+                "encode_best is not one of the candidates"
+            );
+            assert_eq!(best.len(), stored.len().min(fixed.len()));
+            assert_eq!(inflate_raw(&best).unwrap(), data);
+        }
     }
 }
