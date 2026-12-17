@@ -9,11 +9,13 @@
 //! V8 form. Only these fields are edited in this slice:
 //!
 //! * configuration synonym;
-//! * catalog and document name and synonym.
+//! * catalog and document name and synonym;
+//! * attributes of matched catalogs and documents (added, removed, renamed,
+//!   retyped, made required).
 //!
-//! Nothing is added or removed: objects that exist only in the model or only
-//! in the bundle are reported in [`EditReport::skipped`], as are register
-//! objects (not supported yet), forms, modules and attributes (not edited).
+//! Objects are never added or removed: objects that exist only in the model
+//! or only in the bundle are reported in [`EditReport::skipped`], as are
+//! register objects (not supported yet), forms, modules and tabular sections.
 //!
 //! # Matching (mirrors [`crate::meta::loader`])
 //!
@@ -45,8 +47,32 @@
 //!   stay valid.
 //! * Only the first language slot is updated; a new synonym uses `"ru"`.
 //! * Edited files are rewritten canonically (no whitespace between tokens).
+//! * Attribute edits touch the CONFIG metadata text only: `DBSCHEMA`,
+//!   `DBNames`/`PARAMS` and the physical tables are not changed, so a new
+//!   attribute has no data column until a later schema slice. Tabular-section
+//!   attributes are not edited.
+//!
+//! # Attributes
+//!
+//! The plain attribute collection of a catalog/document file is the top-level
+//! collection `{3daea016-69b7-4ed4-9453-127911372fe6,<count>,<item>...}`
+//! (observed for both catalogs and documents). Each item is
+//! `{{2,<name desc>,{"Pattern",<type>}},...}`; the loader walks `coll[2..]` and
+//! collects the nested `{2,...}` records, which is exactly where this editor
+//! reads, adds and removes them. The collection count is kept in sync.
+//! Tabular-section attributes live in a different collection and are not
+//! edited here.
+//!
+//! Attribute matching works like object matching: exact names first, then an
+//! unambiguous synonym match (so a rename keeps the descriptor GUID).
+//! `required` is a modeled field: the loader does not decode it yet, so it is
+//! written as a scalar at descriptor index 3 (`0`/`1`, absent means `0`). When
+//! that slot already holds a list (an undecoded 1C property), the required
+//! change is reported instead of overwriting it. A new attribute gets a fresh
+//! deterministic GUID and an empty `""`-style descriptor tail copied from the
+//! shape the loader accepts.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 
@@ -208,8 +234,15 @@ fn unescape_config_text(text: &str) -> Result<String, String> {
 pub struct EditReport {
     /// Bundle file names whose text changed, in bundle order.
     pub changed_files: Vec<String>,
-    /// Number of descriptor fields (name/synonym) that changed.
+    /// Number of descriptor fields that changed (object name/synonym and
+    /// matched attribute name/synonym/type/required).
     pub changed_fields: usize,
+    /// Attributes added to a matched object.
+    pub added_attributes: usize,
+    /// Attributes removed from a matched object.
+    pub removed_attributes: usize,
+    /// Matched attributes with at least one edited field.
+    pub changed_attributes: usize,
     /// Model or bundle entries that were not edited, with the reason.
     pub skipped: Vec<String>,
 }
@@ -476,6 +509,7 @@ struct ObjectEdit {
     kind: &'static str,
     model_name: String,
     synonym: String,
+    attributes: Vec<AttrDef>,
 }
 
 /// Resolve bundle object descriptors to model objects.
@@ -499,6 +533,7 @@ fn plan_object_edits(
                 kind: "catalog",
                 model_name: catalog.name.clone(),
                 synonym: catalog.synonym.clone(),
+                attributes: catalog.attributes.clone(),
             });
             claimed_catalogs.insert(catalog.name.clone());
         } else if let Some(document) = model.document(name) {
@@ -506,6 +541,7 @@ fn plan_object_edits(
                 kind: "document",
                 model_name: document.name.clone(),
                 synonym: document.synonym.clone(),
+                attributes: document.attributes.clone(),
             });
             claimed_documents.insert(document.name.clone());
         }
@@ -526,6 +562,7 @@ fn plan_object_edits(
                     kind: "catalog",
                     model_name: catalog.name.clone(),
                     synonym: catalog.synonym.clone(),
+                    attributes: catalog.attributes.clone(),
                 });
             }
         }
@@ -535,6 +572,7 @@ fn plan_object_edits(
                     kind: "document",
                     model_name: document.name.clone(),
                     synonym: document.synonym.clone(),
+                    attributes: document.attributes.clone(),
                 });
             }
         }
@@ -549,6 +587,526 @@ fn plan_object_edits(
         }
     }
     edits
+}
+
+// ---------------------------------------------------------------------------
+// Attributes of matched objects
+// ---------------------------------------------------------------------------
+
+/// Collection GUID of the plain attributes of a catalog/document CONFIG file
+/// (same GUID for both kinds, observed on the real infobase).
+const ATTR_COLLECTION_GUID: &str = "3daea016-69b7-4ed4-9453-127911372fe6";
+
+fn named_desc_field(desc: &V8Value, index: usize) -> Option<&str> {
+    desc.get(index).and_then(|v| v.as_str())
+}
+
+fn named_desc_field_mut(desc: &mut V8Value, index: usize, value: &str) -> bool {
+    if named_desc_field(desc, index) == Some(value) {
+        return false;
+    }
+    desc.set(index, V8Value::String(value.to_string()));
+    true
+}
+
+/// `true` when `value` is `{2,<named desc>,{"Pattern",<type>}}`.
+fn is_attr_desc(value: &V8Value) -> bool {
+    let Some(list) = value.as_list() else {
+        return false;
+    };
+    if list.len() < 3 || list[0].as_atom() != Some("2") || !is_named_desc(&list[1]) {
+        return false;
+    }
+    matches!(
+        list[2].as_list(),
+        Some(pattern) if pattern.first().and_then(|v| v.as_str()) == Some("Pattern")
+    )
+}
+
+fn find_attr_desc(value: &V8Value) -> Option<&V8Value> {
+    if is_attr_desc(value) {
+        return Some(value);
+    }
+    if let V8Value::List(items) = value {
+        for item in items {
+            if let Some(found) = find_attr_desc(item) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn find_attr_desc_mut(value: &mut V8Value) -> Option<&mut V8Value> {
+    if is_attr_desc(value) {
+        return Some(value);
+    }
+    if let V8Value::List(items) = value {
+        for item in items {
+            if let Some(found) = find_attr_desc_mut(item) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn attr_desc_name(desc: &V8Value) -> Option<&str> {
+    desc.get(1).and_then(|named| named.get(2)).and_then(|v| v.as_str())
+}
+
+/// The plain attributes collection of an object file.
+fn attr_collection_mut(file: &mut V8Value) -> Option<&mut V8Value> {
+    let V8Value::List(top) = file else {
+        return None;
+    };
+    top.iter_mut().skip(3).find(|collection| {
+        collection
+            .as_list()
+            .and_then(|list| list.first())
+            .and_then(V8Value::as_atom)
+            == Some(ATTR_COLLECTION_GUID)
+    })
+}
+
+/// Type GUID of an object file: `top[1][3]` of the header, the GUID the loader
+/// resolves `{"#",<guid>}` attribute types with.
+fn object_type_guid(file: &V8Value) -> Option<&str> {
+    let top = file.as_list()?;
+    if top.first().and_then(V8Value::as_atom) != Some("1") {
+        return None;
+    }
+    top.get(1)?
+        .as_list()?
+        .get(3)
+        .and_then(V8Value::as_str)
+}
+
+/// Attribute type GUID -> object name and object name -> type GUID maps from
+/// the parsed CONFIG files.
+fn object_guid_maps(
+    parsed: &[(String, V8Value)],
+) -> (HashMap<String, String>, HashMap<String, String>) {
+    let mut guid_to_name = HashMap::new();
+    let mut name_to_guid = HashMap::new();
+    for (_, ast) in parsed {
+        let Some(desc) = object_desc(ast) else {
+            continue;
+        };
+        let Some(name) = named_desc_field(desc, 2) else {
+            continue;
+        };
+        if let Some(guid) = object_type_guid(ast) {
+            guid_to_name.insert(guid.to_ascii_lowercase(), name.to_string());
+            name_to_guid.insert(name.to_string(), guid.to_string());
+        }
+        // The descriptor GUID is not a type GUID, but mapping it as an alias
+        // helps older text that used it.
+        if let Some(guid) = desc.get(1).and_then(|ids| ids.get(2)).and_then(|v| v.as_str()) {
+            guid_to_name
+                .entry(guid.to_ascii_lowercase())
+                .or_insert_with(|| name.to_string());
+        }
+    }
+    (guid_to_name, name_to_guid)
+}
+
+/// Every atom of the bundle, lowercased, to avoid handing out a used GUID.
+fn collect_used_guids(parsed: &[(String, V8Value)]) -> HashSet<String> {
+    fn walk(value: &V8Value, out: &mut HashSet<String>) {
+        match value {
+            V8Value::Atom(text) | V8Value::String(text) => {
+                out.insert(text.to_ascii_lowercase());
+            }
+            V8Value::List(items) => {
+                for item in items {
+                    walk(item, out);
+                }
+            }
+        }
+    }
+    let mut out = HashSet::new();
+    for (_, ast) in parsed {
+        walk(ast, &mut out);
+    }
+    out
+}
+
+fn fnv1a64(bytes: &[u8], seed: u64) -> u64 {
+    let mut hash = seed;
+    for byte in bytes {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Deterministic fresh GUID for a newly added descriptor (a UUID-shaped atom,
+/// derived from `seed` and retried until it is not in `used`).
+fn fresh_guid(seed: &str, used: &mut HashSet<String>) -> String {
+    let mut counter = 0u32;
+    loop {
+        let key = format!("{}:{}", seed, counter);
+        let a = fnv1a64(key.as_bytes(), 0xcbf29ce484222325);
+        let b = fnv1a64(key.as_bytes(), 0x84222325cbf29ce4);
+        let hex = format!("{:016x}{:016x}", a, b);
+        let guid = format!(
+            "{}-{}-{}-{}-{}",
+            &hex[0..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..32]
+        );
+        if !used.contains(&guid) {
+            used.insert(guid.clone());
+            return guid;
+        }
+        counter += 1;
+    }
+}
+
+/// Attribute type normalized for comparison: the model has no string length
+/// and no `Any` target, so those differences must not cause a rewrite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NormType {
+    String,
+    Number(u32, u32),
+    Date,
+    Bool,
+    Ref(Option<String>),
+    Other,
+}
+
+fn config_norm_type(spec: &V8Value, guid_to_name: &HashMap<String, String>) -> NormType {
+    let Some(list) = spec.as_list() else {
+        return NormType::Other;
+    };
+    let Some(code) = list.first().and_then(|v| v.as_str()) else {
+        return NormType::Other;
+    };
+    let num = |index: usize| {
+        list.get(index)
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0)
+    };
+    match code {
+        "S" => NormType::String,
+        "N" => NormType::Number(num(1), num(2)),
+        "D" | "T" => NormType::Date,
+        "B" | "L" => NormType::Bool,
+        "#" => NormType::Ref(
+            list.get(1)
+                .and_then(|v| v.as_str())
+                .map(|guid| guid.to_ascii_lowercase())
+                .and_then(|guid| guid_to_name.get(&guid).cloned()),
+        ),
+        _ => NormType::Other,
+    }
+}
+
+fn model_norm_type(ty: &ModelTypeDef) -> NormType {
+    match ty {
+        ModelTypeDef::String => NormType::String,
+        ModelTypeDef::Number { precision, scale } => NormType::Number(*precision, *scale),
+        ModelTypeDef::Date => NormType::Date,
+        ModelTypeDef::Bool => NormType::Bool,
+        ModelTypeDef::Ref { to } => NormType::Ref(Some(to.clone())),
+        ModelTypeDef::Any => NormType::Other,
+    }
+}
+
+fn attr_type_matches(
+    model: &ModelTypeDef,
+    desc: &V8Value,
+    guid_to_name: &HashMap<String, String>,
+) -> bool {
+    if matches!(model, ModelTypeDef::Any) {
+        return true;
+    }
+    let Some(spec) = desc.get(2).and_then(|pattern| pattern.get(1)) else {
+        return false;
+    };
+    let wanted = model_norm_type(model);
+    let current = config_norm_type(spec, guid_to_name);
+    // An unresolved reference target is not evidence of a different type.
+    if matches!(wanted, NormType::Ref(Some(_))) && current == NormType::Ref(None) {
+        return true;
+    }
+    wanted == current
+}
+
+/// V8 type spec for a model type, `None` when it cannot be expressed (a `Ref`
+/// whose target object is not in the bundle, or `Any`).
+fn build_type_spec(
+    ty: &ModelTypeDef,
+    name_to_guid: &HashMap<String, String>,
+) -> Option<V8Value> {
+    let atom = |s: &str| V8Value::Atom(s.to_string());
+    // The loader reads the type code with `as_str()`, which only accepts a
+    // quoted V8 string, so the code is always a `String`.
+    let code = |s: &str| V8Value::String(s.to_string());
+    let spec = match ty {
+        ModelTypeDef::String => vec![code("S"), atom("0")],
+        ModelTypeDef::Number { precision, scale } => {
+            vec![code("N"), atom(&precision.to_string()), atom(&scale.to_string()), atom("0")]
+        }
+        ModelTypeDef::Date => vec![code("D")],
+        ModelTypeDef::Bool => vec![code("B")],
+        ModelTypeDef::Ref { to } => vec![code("#"), atom(name_to_guid.get(to)?)],
+        ModelTypeDef::Any => return None,
+    };
+    Some(V8Value::List(spec))
+}
+
+fn set_attr_type(
+    desc: &mut V8Value,
+    ty: &ModelTypeDef,
+    name_to_guid: &HashMap<String, String>,
+) -> Option<bool> {
+    let spec = build_type_spec(ty, name_to_guid)?;
+    if let Some(V8Value::List(mut pattern)) = desc.get(2).cloned() {
+        if pattern.len() >= 2 && pattern[0].as_str() == Some("Pattern") {
+            pattern[1] = spec;
+            desc.set(2, V8Value::List(pattern));
+            return Some(true);
+        }
+    }
+    desc.set(
+        2,
+        V8Value::List(vec![V8Value::String("Pattern".to_string()), spec]),
+    );
+    Some(true)
+}
+
+/// Required flag at descriptor index 3: `Some(false)` when absent or `0`,
+/// `Some(true)` for `1`, `None` when the slot holds something undecoded.
+fn attr_required(desc: &V8Value) -> Option<bool> {
+    match desc.get(3) {
+        None => Some(false),
+        Some(V8Value::Atom(text)) if text == "1" => Some(true),
+        Some(V8Value::Atom(text)) if text.is_empty() || text == "0" => Some(false),
+        Some(_) => None,
+    }
+}
+
+fn edit_attr_desc(
+    desc: &mut V8Value,
+    attr: &AttrDef,
+    guid_to_name: &HashMap<String, String>,
+    name_to_guid: &HashMap<String, String>,
+    report: &mut EditReport,
+) -> usize {
+    let mut changed = 0;
+    if let V8Value::List(parts) = desc {
+        if let Some(named) = parts.get_mut(1) {
+            if named_desc_field_mut(named, 2, &attr.name) {
+                changed += 1;
+            }
+            if effective_synonym(named) != attr.synonym {
+                set_synonym(named, &attr.synonym);
+                changed += 1;
+            }
+        }
+    }
+    if !attr_type_matches(&attr.ty, desc, guid_to_name) {
+        match set_attr_type(desc, &attr.ty, name_to_guid) {
+            Some(true) => changed += 1,
+            Some(false) => {}
+            None => report.skipped.push(format!(
+                "attribute {}: type {:?} cannot be written (unsupported or unknown reference target)",
+                attr.name, attr.ty
+            )),
+        }
+    }
+    match attr_required(desc) {
+        Some(current) if current != attr.required => {
+            desc.set(3, V8Value::Atom(if attr.required { "1" } else { "0" }.to_string()));
+            changed += 1;
+        }
+        Some(_) => {}
+        None => {
+            if attr.required {
+                report.skipped.push(format!(
+                    "attribute {}: required not written, descriptor slot 3 holds an undecoded value",
+                    attr.name
+                ));
+            }
+        }
+    }
+    changed
+}
+
+/// Add, remove and update the plain attributes of one matched object.
+fn edit_object_attributes(
+    file: &mut V8Value,
+    edit: &ObjectEdit,
+    guid_to_name: &HashMap<String, String>,
+    name_to_guid: &HashMap<String, String>,
+    used_guids: &mut HashSet<String>,
+    report: &mut EditReport,
+) -> usize {
+    let Some(collection) = attr_collection_mut(file) else {
+        if !edit.attributes.is_empty() {
+            report.skipped.push(format!(
+                "{} {}: attribute collection not found",
+                edit.kind, edit.model_name
+            ));
+        }
+        return 0;
+    };
+    let V8Value::List(items) = collection else {
+        return 0;
+    };
+
+    // Match CONFIG attributes to model attributes: exact name, then a unique
+    // synonym match (keeps the descriptor GUID across a rename).
+    let mut matched: Vec<Option<usize>> = vec![None; items.len().saturating_sub(2)];
+    let mut claimed = vec![false; edit.attributes.len()];
+    for (slot, item) in items.iter().skip(2).enumerate() {
+        let Some(desc) = find_attr_desc(item) else {
+            continue;
+        };
+        let Some(name) = attr_desc_name(desc) else {
+            continue;
+        };
+        if let Some(index) = edit.attributes.iter().position(|a| a.name == name) {
+            if !claimed[index] {
+                matched[slot] = Some(index);
+                claimed[index] = true;
+            }
+        }
+    }
+    for (slot, item) in items.iter().skip(2).enumerate() {
+        if matched[slot].is_some() {
+            continue;
+        }
+        let Some(desc) = find_attr_desc(item) else {
+            continue;
+        };
+        let Some(named) = desc.get(1) else {
+            continue;
+        };
+        let synonym = effective_synonym(named);
+        let candidates: Vec<usize> = edit
+            .attributes
+            .iter()
+            .enumerate()
+            .filter(|(index, attr)| !claimed[*index] && attr.synonym == synonym)
+            .map(|(index, _)| index)
+            .collect();
+        if candidates.len() == 1 {
+            let index = candidates[0];
+            matched[slot] = Some(index);
+            claimed[index] = true;
+        }
+    }
+
+    let mut changed = 0;
+    for (slot, model_index) in matched.iter().enumerate() {
+        let Some(model_index) = model_index else {
+            continue;
+        };
+        let item = &mut items[slot + 2];
+        let Some(desc) = find_attr_desc_mut(item) else {
+            continue;
+        };
+        let fields = edit_attr_desc(
+            desc,
+            &edit.attributes[*model_index],
+            guid_to_name,
+            name_to_guid,
+            report,
+        );
+        if fields > 0 {
+            changed += fields;
+            report.changed_fields += fields;
+            report.changed_attributes += 1;
+        }
+    }
+
+    // Remove CONFIG-only attributes (descending, so lower indices stay valid).
+    let mut removed = 0;
+    for slot in (0..matched.len()).rev() {
+        if matched[slot].is_none() && find_attr_desc(&items[slot + 2]).is_some() {
+            items.remove(slot + 2);
+            removed += 1;
+        }
+    }
+
+    // Add model-only attributes.
+    let mut added = 0;
+    for (index, attr) in edit.attributes.iter().enumerate() {
+        if claimed[index] {
+            continue;
+        }
+        let Some(desc) = build_attr_desc(attr, name_to_guid, used_guids) else {
+            report.skipped.push(format!(
+                "attribute {}: type {:?} cannot be written (unsupported or unknown reference target)",
+                attr.name, attr.ty
+            ));
+            continue;
+        };
+        items.push(V8Value::List(vec![desc, V8Value::Atom("0".to_string())]));
+        added += 1;
+    }
+
+    if added > 0 || removed > 0 {
+        let current = items
+            .get(1)
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or((items.len() as i64 - 2).max(0));
+        let next = (current + added as i64 - removed as i64).max(0);
+        if items.len() < 2 {
+            while items.len() < 2 {
+                items.push(V8Value::Atom(String::new()));
+            }
+        }
+        items[1] = V8Value::Atom(next.to_string());
+        report.added_attributes += added;
+        report.removed_attributes += removed;
+        changed += added + removed;
+    }
+    changed
+}
+
+fn build_attr_desc(
+    attr: &AttrDef,
+    name_to_guid: &HashMap<String, String>,
+    used_guids: &mut HashSet<String>,
+) -> Option<V8Value> {
+    let spec = build_type_spec(&attr.ty, name_to_guid)?;
+    let guid = fresh_guid(&format!("attribute:{}:{}", attr.name, attr.synonym), used_guids);
+    let named = V8Value::List(vec![
+        V8Value::Atom("3".to_string()),
+        V8Value::List(vec![
+            V8Value::Atom("1".to_string()),
+            V8Value::Atom("0".to_string()),
+            V8Value::Atom(guid),
+        ]),
+        V8Value::String(attr.name.clone()),
+        V8Value::List(vec![
+            V8Value::Atom("1".to_string()),
+            V8Value::String("ru".to_string()),
+            V8Value::String(attr.synonym.clone()),
+        ]),
+        V8Value::String(String::new()),
+        V8Value::Atom("0".to_string()),
+        V8Value::Atom("0".to_string()),
+        V8Value::Atom("00000000-0000-0000-0000-000000000000".to_string()),
+        V8Value::Atom("0".to_string()),
+    ]);
+    Some(V8Value::List(vec![
+        V8Value::Atom("2".to_string()),
+        named,
+        V8Value::List(vec![
+            V8Value::String("Pattern".to_string()),
+            spec,
+        ]),
+        V8Value::Atom(if attr.required { "1" } else { "0" }.to_string()),
+    ]))
 }
 
 /// Edit the CONFIG metadata text `bundle` with the fields of `model`.
@@ -582,6 +1140,19 @@ pub fn edit_configuration_text(
     }
     let edits = plan_object_edits(model, &objects, &parsed);
 
+    let (mut guid_to_name, mut name_to_guid) = object_guid_maps(&parsed);
+    // A renamed object keeps its descriptor GUID; make the new model name
+    // resolvable for attribute `Ref` types too.
+    for (index, (file_index, _)) in objects.iter().enumerate() {
+        if let Some(edit) = &edits[index] {
+            if let Some(guid) = object_type_guid(&parsed[*file_index].1) {
+                name_to_guid.insert(edit.model_name.clone(), guid.to_string());
+                guid_to_name.insert(guid.to_ascii_lowercase(), edit.model_name.clone());
+            }
+        }
+    }
+    let mut used_guids = collect_used_guids(&parsed);
+
     let mut report = EditReport::default();
     let mut config_seen = false;
 
@@ -614,6 +1185,14 @@ pub fn edit_configuration_text(
                     };
                     changed += edit_desc_fields(desc, rename, &edit.synonym);
                 }
+                changed += edit_object_attributes(
+                    ast,
+                    edit,
+                    &guid_to_name,
+                    &name_to_guid,
+                    &mut used_guids,
+                    &mut report,
+                );
             } else {
                 report.skipped.push(format!(
                     "object {}: not in model (removal unsupported)",
@@ -773,11 +1352,21 @@ mod tests {
         let catalog = "{1,\r\n{57,c0000001,c0000002,c0000003,\r\n{0,\r\n\
             {3,\r\n{1,0,c0000004},\"Товары\",\r\n{1,\"ru\",\"Товары синоним\"},\"\",\
             0,0,00000000-0000-0000-0000-000000000000,0}\r\n},\
-            2,1,\r\n{0,0},1,1,1,0,9,1,25,1}}";
+            2,1,\r\n{0,0},1,1,1,0,9,1,25,1},5,\
+            {3daea016-69b7-4ed4-9453-127911372fe6,0},\
+            {4fe87c89-9ad4-43f6-9fdb-9dc83b3879c6,0},\
+            {932159f9-95b2-4e76-a8dd-8849fe5c5ded,0},\
+            {cf4abea7-37b2-11d4-940f-008048da11f9,0},\
+            {fdf816d2-1ead-11d5-b975-0050bae0a95d,0}}";
         let document = "{1,\r\n{40,d0000001,d0000002,d0000003,\r\n{0,\r\n\
             {3,\r\n{1,0,d0000004},\"Заказы\",\r\n{1,\"ru\",\"Заказы синоним\"},\"\",\
             0,0,00000000-0000-0000-0000-000000000000,0}\r\n},\
-            0,1,9,0,1,1}}";
+            0,1,9,0,1,1},5,\
+            {21c53e09-8950-4b5e-a6a0-1054f1bbc274,0},\
+            {3daea016-69b7-4ed4-9453-127911372fe6,0},\
+            {45e46cbc-3e24-4165-8b7b-cc98a6f80211,0},\
+            {b544fc6a-2ba3-4885-8fb2-cb289fb6d65e,0},\
+            {fb880e93-47d7-4127-9357-a20e69c17545,0}}";
         ConfigBundle::from_files(vec![
             ("cfg".to_string(), config.to_string()),
             ("cat".to_string(), catalog.to_string()),
@@ -825,6 +1414,62 @@ mod tests {
 
     fn synonym_of(desc: &V8Value) -> String {
         effective_synonym(desc)
+    }
+
+    fn collect_attr_descs(value: &V8Value, out: &mut Vec<V8Value>) {
+        if is_attr_desc(value) {
+            out.push(value.clone());
+            return;
+        }
+        if let V8Value::List(items) = value {
+            for item in items {
+                collect_attr_descs(item, out);
+            }
+        }
+    }
+
+    fn attr_descs(bundle: &str, file: &str) -> Vec<V8Value> {
+        let ast = v8text::parse(&bundle_file(bundle, file)).unwrap();
+        let mut out = Vec::new();
+        collect_attr_descs(&ast, &mut out);
+        out
+    }
+
+    fn find_attr_collection(value: &V8Value) -> Option<&V8Value> {
+        if let V8Value::List(items) = value {
+            for item in items {
+                if item
+                    .as_list()
+                    .and_then(|list| list.first())
+                    .and_then(V8Value::as_atom)
+                    == Some(ATTR_COLLECTION_GUID)
+                {
+                    return Some(item);
+                }
+                if let Some(found) = find_attr_collection(item) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    fn attr_collection_count(bundle: &str, file: &str) -> Option<String> {
+        let ast = v8text::parse(&bundle_file(bundle, file)).unwrap();
+        find_attr_collection(&ast)
+            .and_then(|collection| collection.get(1))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    }
+
+    fn catalog_with_attribute(attr: AttrDef) -> String {
+        let mut model = sample_model();
+        model.catalogs[0].attributes.push(attr);
+        edit_configuration_text(&sample_bundle(), &model).unwrap().0
+    }
+
+    fn attr_spec(desc: &V8Value) -> &V8Value {
+        desc.get(2).unwrap().get(1).unwrap()
     }
 
     #[test]
@@ -997,6 +1642,217 @@ mod tests {
     }
 
     // -------------------------------------------------------------------
+    // Attributes of matched objects
+    // -------------------------------------------------------------------
+
+    #[test]
+    fn catalog_attribute_is_added() {
+        let mut model = sample_model();
+        model.catalogs[0]
+            .attributes
+            .push(AttrDef::new("Артикул", "Артикул", ModelTypeDef::String));
+        let (edited, report) = edit_configuration_text(&sample_bundle(), &model).unwrap();
+        assert_eq!(report.added_attributes, 1);
+        assert_eq!(report.removed_attributes, 0);
+        assert_eq!(attr_collection_count(&edited, "cat").as_deref(), Some("1"));
+
+        let descs = attr_descs(&edited, "cat");
+        assert_eq!(descs.len(), 1);
+        assert_eq!(attr_desc_name(&descs[0]), Some("Артикул"));
+        assert_eq!(synonym_of(descs[0].get(1).unwrap()), "Артикул");
+        assert_eq!(attr_spec(&descs[0]), &V8Value::List(vec![
+            V8Value::String("S".into()),
+            V8Value::Atom("0".into()),
+        ]));
+        assert_eq!(descs[0].get(3).and_then(|v| v.as_atom()), Some("0"));
+    }
+
+    #[test]
+    fn catalog_attribute_is_removed() {
+        let bundle = catalog_with_attribute(AttrDef::new("Артикул", "Артикул", ModelTypeDef::String));
+        assert_eq!(attr_descs(&bundle, "cat").len(), 1);
+        let (edited, report) = edit_configuration_text(&bundle, &sample_model()).unwrap();
+        assert_eq!(report.removed_attributes, 1);
+        assert_eq!(report.added_attributes, 0);
+        assert!(attr_descs(&edited, "cat").is_empty());
+        assert_eq!(attr_collection_count(&edited, "cat").as_deref(), Some("0"));
+    }
+
+    #[test]
+    fn catalog_attribute_rename_keeps_the_descriptor_guid() {
+        let bundle = catalog_with_attribute(AttrDef::new("Старое", "Общий синоним", ModelTypeDef::String));
+        let before = attr_descs(&bundle, "cat").pop().unwrap();
+        let before_guid = before
+            .get(1)
+            .and_then(|named| named.get(1))
+            .and_then(|ids| ids.get(2))
+            .unwrap()
+            .clone();
+
+        let mut model = sample_model();
+        model.catalogs[0]
+            .attributes
+            .push(AttrDef::new("Новое", "Общий синоним", ModelTypeDef::String));
+        let (edited, report) = edit_configuration_text(&bundle, &model).unwrap();
+        assert_eq!(report.changed_attributes, 1);
+        assert_eq!(report.added_attributes, 0);
+        assert_eq!(report.removed_attributes, 0);
+
+        let after = attr_descs(&edited, "cat").pop().unwrap();
+        assert_eq!(attr_desc_name(&after), Some("Новое"));
+        assert_eq!(
+            after
+                .get(1)
+                .and_then(|named| named.get(1))
+                .and_then(|ids| ids.get(2))
+                .unwrap(),
+            &before_guid
+        );
+    }
+
+    #[test]
+    fn catalog_attribute_type_string_to_number() {
+        let bundle = catalog_with_attribute(AttrDef::new("Цена", "Цена", ModelTypeDef::String));
+        let mut model = sample_model();
+        model.catalogs[0].attributes.push(AttrDef::new(
+            "Цена",
+            "Цена",
+            ModelTypeDef::Number {
+                precision: 10,
+                scale: 2,
+            },
+        ));
+        let (edited, report) = edit_configuration_text(&bundle, &model).unwrap();
+        assert_eq!(report.changed_attributes, 1);
+        let desc = attr_descs(&edited, "cat").pop().unwrap();
+        assert_eq!(attr_spec(&desc), &V8Value::List(vec![
+            V8Value::String("N".into()),
+            V8Value::Atom("10".into()),
+            V8Value::Atom("2".into()),
+            V8Value::Atom("0".into()),
+        ]));
+    }
+
+    #[test]
+    fn catalog_attribute_required_is_written() {
+        let bundle = catalog_with_attribute(AttrDef::new("Артикул", "Артикул", ModelTypeDef::String));
+        let mut model = sample_model();
+        let mut attr = AttrDef::new("Артикул", "Артикул", ModelTypeDef::String);
+        attr.required = true;
+        model.catalogs[0].attributes.push(attr);
+        let (edited, report) = edit_configuration_text(&bundle, &model).unwrap();
+        assert_eq!(report.changed_attributes, 1);
+        let desc = attr_descs(&edited, "cat").pop().unwrap();
+        assert_eq!(desc.get(3).and_then(|v| v.as_atom()), Some("1"));
+    }
+
+    #[test]
+    fn catalog_attribute_synonym_is_edited() {
+        let bundle = catalog_with_attribute(AttrDef::new("Артикул", "Артикул", ModelTypeDef::String));
+        let mut model = sample_model();
+        model.catalogs[0]
+            .attributes
+            .push(AttrDef::new("Артикул", "Новый артикул", ModelTypeDef::String));
+        let (edited, report) = edit_configuration_text(&bundle, &model).unwrap();
+        assert_eq!(report.changed_attributes, 1);
+        let desc = attr_descs(&edited, "cat").pop().unwrap();
+        assert_eq!(synonym_of(desc.get(1).unwrap()), "Новый артикул");
+    }
+
+    #[test]
+    fn multiple_catalog_attributes_are_added() {
+        let mut model = sample_model();
+        model.catalogs[0]
+            .attributes
+            .push(AttrDef::new("Первый", "Первый", ModelTypeDef::String));
+        model.catalogs[0]
+            .attributes
+            .push(AttrDef::new("Второй", "Второй", ModelTypeDef::Bool));
+        let (edited, report) = edit_configuration_text(&sample_bundle(), &model).unwrap();
+        assert_eq!(report.added_attributes, 2);
+        assert_eq!(attr_collection_count(&edited, "cat").as_deref(), Some("2"));
+        let names: Vec<String> = attr_descs(&edited, "cat")
+            .iter()
+            .filter_map(|d| attr_desc_name(d).map(str::to_string))
+            .collect();
+        assert_eq!(names, vec!["Первый".to_string(), "Второй".to_string()]);
+    }
+
+    #[test]
+    fn unchanged_attributes_keep_the_bundle_identical() {
+        let attr = AttrDef::new("Артикул", "Артикул", ModelTypeDef::String);
+        let bundle = catalog_with_attribute(attr.clone());
+        let mut model = sample_model();
+        model.catalogs[0].attributes.push(attr);
+        let (edited, report) = edit_configuration_text(&bundle, &model).unwrap();
+        assert_eq!(edited, bundle);
+        assert_eq!(report.changed_attributes, 0);
+        assert_eq!(report.changed_fields, 0);
+    }
+
+    #[test]
+    fn ambiguous_object_match_skips_attribute_edits() {
+        let mut model = ConfigModel::new("Конфигурация", "Конфигурация");
+        model.add_catalog("Первый", "Товары синоним").unwrap();
+        model.add_catalog("Второй", "Товары синоним").unwrap();
+        model.catalogs[0]
+            .attributes
+            .push(AttrDef::new("А", "А", ModelTypeDef::String));
+        model.catalogs[1]
+            .attributes
+            .push(AttrDef::new("Б", "Б", ModelTypeDef::String));
+        model.add_document("Заказы", "Заказы синоним").unwrap();
+
+        let bundle = sample_bundle();
+        let (edited, report) = edit_configuration_text(&bundle, &model).unwrap();
+        assert_eq!(edited, bundle);
+        assert_eq!(report.added_attributes, 0);
+        assert!(report
+            .skipped
+            .iter()
+            .any(|s| s.starts_with("object Товары") && s.contains("not in model")));
+    }
+
+    #[test]
+    fn attribute_ref_to_an_object_missing_from_the_bundle_is_reported() {
+        let mut model = sample_model();
+        model.catalogs[0].attributes.push(AttrDef::new(
+            "Ссылка",
+            "Ссылка",
+            ModelTypeDef::Ref {
+                to: "НетВБандле".to_string(),
+            },
+        ));
+        let bundle = sample_bundle();
+        let (edited, report) = edit_configuration_text(&bundle, &model).unwrap();
+        assert_eq!(edited, bundle);
+        assert_eq!(report.added_attributes, 0);
+        assert!(report
+            .skipped
+            .iter()
+            .any(|s| s.starts_with("attribute Ссылка") && s.contains("cannot be written")));
+    }
+
+    #[test]
+    fn attribute_ref_to_an_object_in_the_bundle_is_written() {
+        let mut model = sample_model();
+        model.catalogs[0].attributes.push(AttrDef::new(
+            "Ссылка",
+            "Ссылка",
+            ModelTypeDef::Ref {
+                to: "Заказы".to_string(),
+            },
+        ));
+        let (edited, report) = edit_configuration_text(&sample_bundle(), &model).unwrap();
+        assert_eq!(report.added_attributes, 1);
+        let desc = attr_descs(&edited, "cat").pop().unwrap();
+        assert_eq!(attr_spec(&desc), &V8Value::List(vec![
+            V8Value::String("#".into()),
+            V8Value::Atom("d0000003".into()),
+        ]));
+    }
+
+    // -------------------------------------------------------------------
     // Real infobase (skipped when InfoBaseClone is absent)
     // -------------------------------------------------------------------
 
@@ -1156,6 +2012,153 @@ mod tests {
         let alias = dir.0.join(".").join("source.1CD");
         assert!(save_model_to_copy(&source, &alias, &model).is_err());
         assert_eq!(fnv_hash(&std::fs::read(&source).unwrap()), before);
+    }
+
+    #[test]
+    fn real_added_catalog_attribute_reloads() {
+        let Some((dir, source)) = temp_copy("attr-add") else {
+            return;
+        };
+        let mut model = model_from(&source);
+        let catalog = model.catalogs.first_mut().expect("real catalog");
+        let catalog_name = catalog.name.clone();
+        catalog.attributes.push(AttrDef::new(
+            "НовыйРеквизит",
+            "Новый реквизит",
+            ModelTypeDef::String,
+        ));
+        let target = dir.0.join("target.1CD");
+        let report = save_model_to_copy(&source, &target, &model).unwrap();
+        assert!(report.added_attributes >= 1, "{:?}", report);
+
+        let config = load_configuration(&Cd1File::open(&target).unwrap()).unwrap();
+        let attr = config
+            .object(&catalog_name)
+            .unwrap()
+            .attribute("НовыйРеквизит")
+            .expect("added attribute reloads");
+        assert_eq!(attr.synonym, "Новый реквизит");
+        assert!(matches!(attr.ty, crate::meta::TypeDef::String { .. }));
+    }
+
+    #[test]
+    fn real_removed_catalog_attribute_is_gone() {
+        let Some((dir, source)) = temp_copy("attr-remove") else {
+            return;
+        };
+        let target1 = dir.0.join("first.1CD");
+        let mut model = model_from(&source);
+        let catalog = model.catalogs.first_mut().expect("real catalog");
+        let catalog_name = catalog.name.clone();
+        catalog.attributes.push(AttrDef::new(
+            "ВременныйРеквизит",
+            "Временный",
+            ModelTypeDef::String,
+        ));
+        save_model_to_copy(&source, &target1, &model).unwrap();
+
+        let mut reloaded = model_from(&target1);
+        reloaded
+            .remove_attribute(
+                &crate::designer::model::ObjectRef::catalog(&catalog_name),
+                "ВременныйРеквизит",
+            )
+            .unwrap();
+        let target2 = dir.0.join("second.1CD");
+        let report = save_model_to_copy(&target1, &target2, &reloaded).unwrap();
+        assert!(report.removed_attributes >= 1, "{:?}", report);
+
+        let config = load_configuration(&Cd1File::open(&target2).unwrap()).unwrap();
+        assert!(config
+            .object(&catalog_name)
+            .unwrap()
+            .attribute("ВременныйРеквизит")
+            .is_none());
+    }
+
+    #[test]
+    fn real_attribute_edit_keeps_the_source_and_refuses_it_as_target() {
+        let Some((_dir, source)) = temp_copy("attr-source") else {
+            return;
+        };
+        let before = fnv_hash(&std::fs::read(&source).unwrap());
+        let mut model = model_from(&source);
+        model.catalogs[0].attributes.push(AttrDef::new(
+            "ЧисловойРеквизит",
+            "Число",
+            ModelTypeDef::Number {
+                precision: 12,
+                scale: 3,
+            },
+        ));
+        assert!(save_model_to_copy(&source, &source, &model).is_err());
+        assert_eq!(fnv_hash(&std::fs::read(&source).unwrap()), before);
+    }
+
+    #[test]
+    fn real_catalog_attribute_type_reloads() {
+        let Some((dir, source)) = temp_copy("attr-type") else {
+            return;
+        };
+        let mut model = model_from(&source);
+        let catalog = model.catalogs.first_mut().expect("real catalog");
+        let catalog_name = catalog.name.clone();
+        catalog.attributes.push(AttrDef::new(
+            "ЧислоРеквизит",
+            "Число",
+            ModelTypeDef::Number {
+                precision: 12,
+                scale: 3,
+            },
+        ));
+        let target = dir.0.join("target.1CD");
+        save_model_to_copy(&source, &target, &model).unwrap();
+
+        let config = load_configuration(&Cd1File::open(&target).unwrap()).unwrap();
+        let attr = config
+            .object(&catalog_name)
+            .unwrap()
+            .attribute("ЧислоРеквизит")
+            .expect("added attribute reloads");
+        assert_eq!(
+            attr.ty,
+            crate::meta::TypeDef::Number {
+                length: 12,
+                precision: 3
+            }
+        );
+    }
+
+    #[test]
+    fn real_catalog_attribute_ref_reloads() {
+        let Some((dir, source)) = temp_copy("attr-ref") else {
+            return;
+        };
+        let mut model = model_from(&source);
+        let catalog_name = model.catalogs.first().expect("real catalog").name.clone();
+        let document_name = model.documents.first().expect("real document").name.clone();
+        model.catalogs[0].attributes.push(AttrDef::new(
+            "СсылкаНаДокумент",
+            "Документ",
+            ModelTypeDef::Ref {
+                to: document_name.clone(),
+            },
+        ));
+        let target = dir.0.join("target.1CD");
+        save_model_to_copy(&source, &target, &model).unwrap();
+
+        let config = load_configuration(&Cd1File::open(&target).unwrap()).unwrap();
+        let attr = config
+            .object(&catalog_name)
+            .unwrap()
+            .attribute("СсылкаНаДокумент")
+            .expect("added attribute reloads");
+        assert_eq!(
+            attr.ty,
+            crate::meta::TypeDef::Ref {
+                object: document_name
+            }
+        );
     }
 
     // -------------------------------------------------------------------
