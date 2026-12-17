@@ -10,7 +10,7 @@ pub mod runtime;
 
 pub use runtime::{
     ChoiceForm, CloseDecision, CompareOp, FormError, ItemForm, ListFilter, ListForm, ListRow,
-    ListSort,
+    ListSort, RegisterListForm,
 };
 
 use crate::meta::{Attribute, Configuration, FormKind, MetadataObject, ObjectKind, TypeDef};
