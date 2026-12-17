@@ -321,6 +321,56 @@ fn check_saved_data(db: &Db, code: &str, number: &str) -> Result<String, String>
     Ok(format!("item {} and document {} survived", code, number))
 }
 
+/// Check that exactly one register row survived a reload with the expected
+/// registrar, dimension value and resource quantity.
+fn check_register_movements(
+    db: &Db,
+    register: &str,
+    registrar: &Ref,
+    dimension: &str,
+    dimension_value: &Value,
+    resource: &str,
+    quantity: f64,
+) -> Result<String, String> {
+    let movements = db.register_movements(register);
+    if movements.len() != 1 {
+        return Err(format!(
+            "register {} has {} rows after reload, expected 1",
+            register,
+            movements.len()
+        ));
+    }
+    let movement = &movements[0];
+    if &movement.registrar != registrar {
+        return Err(format!(
+            "register {} registrar is {}, expected {}",
+            register, movement.registrar, registrar
+        ));
+    }
+    match movement.dims.get(dimension) {
+        Some(value) if value == dimension_value => {}
+        other => {
+            return Err(format!(
+                "register {} dimension {} is {:?}, expected {:?}",
+                register, dimension, other, dimension_value
+            ))
+        }
+    }
+    match movement.resources.get(resource) {
+        Some(value) if *value == quantity => {}
+        other => {
+            return Err(format!(
+                "register {} resource {} is {:?}, expected {}",
+                register, resource, other, quantity
+            ))
+        }
+    }
+    Ok(format!(
+        "register {}: 1 row, registrar {}, {} = {}, {} = {}",
+        register, registrar, dimension, dimension_value, resource, quantity
+    ))
+}
+
 /// Load the `CONFIG` metadata of the infobase at `path`.
 fn load_config(path: &Path) -> Result<meta::Configuration, String> {
     let file = Cd1File::open(path).map_err(|e| format!("opening {}: {}", path.display(), e))?;
@@ -505,6 +555,8 @@ fn run(report: &mut Report) -> Result<(), String> {
             )
         }),
     )?;
+    let item_ref = Ref::new(CATALOG, &code);
+    let registrar = Ref::new(DOCUMENT, &number);
 
     // d) save a data copy and reload ----------------------------------------
     let data_copy = dir.0.join("data-copy.1CD");
@@ -530,12 +582,6 @@ fn run(report: &mut Report) -> Result<(), String> {
     //    reloading with it (CONFIG is not rewritten by save_to_cd1).
     let detail = check_saved_data(&reloaded_db, &code, &number)?;
     report.pass("e)", &format!("plain reload: {}", detail));
-    if reloaded_db.register_movements(REGISTER).is_empty() {
-        report.note(
-            "save_to_cd1 does not write register tables: the posted document reloads with \
-             posted=true but without its register movements.",
-        );
-    }
     let existing_width = reloaded_db
         .documents(DOCUMENT)
         .iter()
@@ -557,6 +603,43 @@ fn run(report: &mut Report) -> Result<(), String> {
         .map_err(|e| format!("reloading with the applied configuration: {}", e))?;
     let detail = check_saved_data(&applied_db, &code, &number)?;
     report.pass("e)", &format!("applied-config reload: {}", detail));
+    let detail = check_register_movements(
+        &applied_db,
+        REGISTER,
+        &registrar,
+        "Номенклатура",
+        &Value::Ref(item_ref.clone()),
+        "Количество",
+        NEW_ITEM_QTY,
+    )?;
+    report.pass("e)", &format!("register movements survived: {}", detail));
+
+    // The register table did not exist in the source: the first save created
+    // it. Saving the same database again on top of that copy must reuse the
+    // table and keep exactly one movement row (no duplication).
+    let second_copy = dir.0.join("data-copy-2.1CD");
+    persist::save_to_cd1(&session.db, &data_copy_file, &second_copy)
+        .map_err(|e| format!("saving the data copy a second time: {}", e))?;
+    let second_file = Cd1File::open(&second_copy)
+        .map_err(|e| format!("opening the second data copy: {}", e))?;
+    let second_db = persist::load_demo(&second_file, &applied_config)
+        .map_err(|e| format!("reloading the second data copy: {}", e))?;
+    let detail = check_register_movements(
+        &second_db,
+        REGISTER,
+        &registrar,
+        "Номенклатура",
+        &Value::Ref(item_ref),
+        "Количество",
+        NEW_ITEM_QTY,
+    )?;
+    report.pass(
+        "e)",
+        &format!(
+            "second save did not duplicate the register table: {}",
+            detail
+        ),
+    );
     report.note(
         "save_to_cd1 rewrites data tables only, not CONFIG: a plain reload of the data copy \
          returns the source configuration; the applied model must be reloaded with \
@@ -640,7 +723,9 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clone1c_rust::core::Movement;
     use clone1c_rust::designer::model::{CatalogDef, DocumentDef};
+    use std::collections::BTreeMap;
 
     fn catalog(name: &str, attrs: &[&str]) -> CatalogDef {
         let mut catalog = CatalogDef {
@@ -879,5 +964,115 @@ mod tests {
 
         let err = check_saved_data(&db, "000000999", &number).unwrap_err();
         assert!(err.contains("missing after reload"), "{}", err);
+    }
+
+    fn db_with_movement(registrar: &Ref, dimension: Value, quantity: f64) -> Db {
+        let mut db = Db::new(clone1c_rust::meta::demo::demo_configuration());
+        db.registers
+            .entry(REGISTER.into())
+            .or_default()
+            .push(Movement {
+                registrar: registrar.clone(),
+                dims: BTreeMap::from([("Номенклатура".into(), dimension)]),
+                resources: BTreeMap::from([("Количество".into(), quantity)]),
+            });
+        db
+    }
+
+    #[test]
+    fn register_movement_check_accepts_a_matching_row() {
+        let registrar = Ref::new(DOCUMENT, "000000003");
+        let item = Ref::new(CATALOG, "000000003");
+        let db = db_with_movement(&registrar, Value::Ref(item.clone()), NEW_ITEM_QTY);
+
+        let detail = check_register_movements(
+            &db,
+            REGISTER,
+            &registrar,
+            "Номенклатура",
+            &Value::Ref(item),
+            "Количество",
+            NEW_ITEM_QTY,
+        )
+        .unwrap();
+        assert!(detail.contains(&registrar.to_string()), "{}", detail);
+        assert!(detail.contains("1 row"), "{}", detail);
+    }
+
+    #[test]
+    fn register_movement_check_rejects_mismatches() {
+        let registrar = Ref::new(DOCUMENT, "000000003");
+        let item = Ref::new(CATALOG, "000000003");
+        let db = db_with_movement(&registrar, Value::Ref(item.clone()), NEW_ITEM_QTY);
+
+        let err = check_register_movements(
+            &db,
+            REGISTER,
+            &Ref::new(DOCUMENT, "000000004"),
+            "Номенклатура",
+            &Value::Ref(item.clone()),
+            "Количество",
+            NEW_ITEM_QTY,
+        )
+        .unwrap_err();
+        assert!(err.contains("registrar"), "{}", err);
+
+        let err = check_register_movements(
+            &db,
+            REGISTER,
+            &registrar,
+            "Номенклатура",
+            &Value::Ref(Ref::new(CATALOG, "000000999")),
+            "Количество",
+            NEW_ITEM_QTY,
+        )
+        .unwrap_err();
+        assert!(err.contains("dimension"), "{}", err);
+
+        let err = check_register_movements(
+            &db,
+            REGISTER,
+            &registrar,
+            "Номенклатура",
+            &Value::Ref(item),
+            "Количество",
+            5.0,
+        )
+        .unwrap_err();
+        assert!(err.contains("resource"), "{}", err);
+    }
+
+    #[test]
+    fn register_movement_check_rejects_duplicate_or_missing_rows() {
+        let registrar = Ref::new(DOCUMENT, "000000003");
+        let item = Ref::new(CATALOG, "000000003");
+        let mut db = db_with_movement(&registrar, Value::Ref(item.clone()), NEW_ITEM_QTY);
+
+        let duplicate = db.registers.get(REGISTER).unwrap()[0].clone();
+        db.registers.get_mut(REGISTER).unwrap().push(duplicate);
+        let err = check_register_movements(
+            &db,
+            REGISTER,
+            &registrar,
+            "Номенклатура",
+            &Value::Ref(item.clone()),
+            "Количество",
+            NEW_ITEM_QTY,
+        )
+        .unwrap_err();
+        assert!(err.contains("2 rows"), "{}", err);
+
+        db.registers.get_mut(REGISTER).unwrap().clear();
+        let err = check_register_movements(
+            &db,
+            REGISTER,
+            &registrar,
+            "Номенклатура",
+            &Value::Ref(item),
+            "Количество",
+            NEW_ITEM_QTY,
+        )
+        .unwrap_err();
+        assert!(err.contains("0 rows"), "{}", err);
     }
 }
