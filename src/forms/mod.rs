@@ -8,7 +8,10 @@
 pub mod default_forms;
 pub mod runtime;
 
-pub use runtime::{CloseDecision, FormError, ItemForm, ListForm, ListRow};
+pub use runtime::{
+    ChoiceForm, CloseDecision, CompareOp, FormError, ItemForm, ListFilter, ListForm, ListRow,
+    ListSort,
+};
 
 use crate::meta::{Attribute, Configuration, FormKind, MetadataObject, ObjectKind, TypeDef};
 use std::collections::BTreeMap;

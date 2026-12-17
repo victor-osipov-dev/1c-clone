@@ -252,6 +252,53 @@ pub fn list_form(meta: &MetadataObject) -> FormModel {
     }
 }
 
+/// True when no choice form is defined in the configuration.
+pub fn uses_default_choice_form(meta: &MetadataObject) -> bool {
+    meta.form(FormKind::Choice).is_none()
+}
+
+/// Build the default choice form: the object list with choice commands
+/// ("Выбрать"/"Отмена") instead of the list action buttons.
+pub fn build_choice_form(meta: &MetadataObject) -> FormModel {
+    let mut model = build_list_form(meta);
+    model.kind = FormKind::Choice;
+    model.elements.retain(|e| e.kind != ElementKind::Button);
+    model
+        .elements
+        .insert(0, FormElement::button("Выбрать", "Выбрать"));
+    model
+        .elements
+        .insert(1, FormElement::button("Отмена", "Отмена"));
+    model.commands = vec![
+        FormCommand {
+            name: "Выбрать".into(),
+            title: "Выбрать".into(),
+            action: "choose".into(),
+            enabled_when: None,
+        },
+        FormCommand {
+            name: "Отмена".into(),
+            title: "Отмена".into(),
+            action: "cancel".into(),
+            enabled_when: None,
+        },
+    ];
+    model
+}
+
+/// Choice form for the object: the configured form when the configuration
+/// defines one, otherwise the auto-generated default choice form.
+pub fn choice_form(meta: &MetadataObject) -> FormModel {
+    match meta.form(FormKind::Choice) {
+        Some(form) => {
+            let mut model = build_choice_form(meta);
+            model.title = form.name.clone();
+            model
+        }
+        None => build_choice_form(meta),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -435,5 +482,24 @@ mod tests {
         assert_ne!(model.title, build_item_form(&configured).title);
         // Structure still comes from the object metadata.
         assert!(model.attribute("Артикул").is_some());
+    }
+
+    #[test]
+    fn choice_form_is_generated_and_configured_form_wins() {
+        let plain = catalog(vec![]);
+        assert!(uses_default_choice_form(&plain));
+        let model = choice_form(&plain);
+        assert_eq!(model.kind, FormKind::Choice);
+        assert!(model.element("Список").is_some());
+        assert!(model.command("choose").is_some());
+        assert!(model.command("cancel").is_some());
+        assert!(!model.elements.iter().any(|e| e.name == "Создать"));
+
+        let configured = catalog(vec![FormMeta {
+            name: "ФормаВыбора".into(),
+            kind: FormKind::Choice,
+        }]);
+        assert!(!uses_default_choice_form(&configured));
+        assert_eq!(choice_form(&configured).title, "ФормаВыбора");
     }
 }
