@@ -38,6 +38,38 @@ pub struct Session {
     source_base: Option<PathBuf>,
 }
 
+/// How a designer configuration is applied to a session.
+///
+/// Parsed from the optional `mode` member of a `/designer/apply` request body:
+/// absent (or `"full"`) keeps the original full-synchronization contract,
+/// `"merge"` applies the model as a project on top of the base.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyMode {
+    /// Synchronize the database with the model (removes what it omits).
+    Full,
+    /// Add or update the model's objects and keep the rest of the base.
+    Merge,
+}
+
+impl ApplyMode {
+    /// Parse the request's `mode` member; `None` means [`ApplyMode::Full`].
+    pub fn parse(mode: Option<&str>) -> Result<ApplyMode, String> {
+        match mode {
+            None | Some("full") => Ok(ApplyMode::Full),
+            Some("merge") => Ok(ApplyMode::Merge),
+            Some(other) => Err(format!(
+                "unknown apply mode '{}': expected 'full' or 'merge'",
+                other
+            )),
+        }
+    }
+
+    /// Whether this mode keeps base objects the model does not mention.
+    pub fn is_merge(self) -> bool {
+        matches!(self, ApplyMode::Merge)
+    }
+}
+
 fn posting_rule() -> PostingRule {
     PostingRule {
         document: DOC_OBJECT.into(),
@@ -152,6 +184,41 @@ impl Session {
             Err(err) => {
                 self.db.posting_rules = posting_rules;
                 Err(err)
+            }
+        }
+    }
+
+    /// Apply a designer configuration to this session's database as a project
+    /// on top of it with [`apply_config::apply_model_merged`].
+    ///
+    /// Merge-style counterpart of [`Session::apply_configuration`]: modeled
+    /// objects are added or updated while base objects the model does not
+    /// mention are kept. Like it, the update is atomic (on error the database
+    /// and the open forms are unchanged), posting rules that still refer to an
+    /// existing document and register are kept, and the open list/item forms
+    /// are closed on success.
+    pub fn apply_configuration_merged(
+        &mut self,
+        model: &ConfigModel,
+    ) -> Result<ApplyReport, String> {
+        let posting_rules = std::mem::take(&mut self.db.posting_rules);
+        match apply_config::apply_model_merged(model, &mut self.db) {
+            Ok(report) => {
+                self.db.posting_rules = posting_rules
+                    .into_iter()
+                    .filter(|rule| {
+                        matches!(self.db.config.object(&rule.document),
+                            Some(object) if object.kind == ObjectKind::Document)
+                            && matches!(self.db.config.object(&rule.register),
+                                Some(object) if object.kind == ObjectKind::AccumulationRegister)
+                    })
+                    .collect();
+                self.go_home();
+                Ok(report)
+            }
+            Err(err) => {
+                self.db.posting_rules = posting_rules;
+                Err(err.to_string())
             }
         }
     }
@@ -1202,6 +1269,131 @@ mod tests {
         let second = s.apply_configuration(&model).unwrap();
         assert!(second.is_empty(), "{:?}", second);
         assert_eq!(s.db.catalogs.len(), model.catalogs.len());
+    }
+
+    // ---- applying a designer configuration in merge mode -------------------
+
+    #[test]
+    fn merged_apply_keeps_base_objects_and_closes_forms() {
+        let mut s = Session::new();
+        s.apply_op("enterprise.openSection", "", "Заказы");
+        assert!(!s.kind().is_empty());
+
+        let mut model = ConfigModel::new("Тестовая", "Тестовая");
+        model.add_catalog("Валюты", "Валюты").unwrap();
+        let report = s.apply_configuration_merged(&model).unwrap();
+
+        assert!(s.db.config.object("Номенклатура").is_some());
+        assert!(s.db.config.object("Заказы").is_some());
+        assert!(s.db.config.object("ОстаткиТоваров").is_some());
+        assert!(s.db.config.object("Валюты").is_some());
+        assert!(report.migration.removed_objects.is_empty());
+        assert!(report.kept_objects > 0, "{:?}", report);
+        assert!(s.kind().is_empty());
+        assert!(s.list.is_none());
+    }
+
+    #[test]
+    fn merged_apply_updates_a_model_attribute_and_keeps_values() {
+        let mut s = Session::new();
+        s.db.create_catalog_item("Номенклатура", "", "Товар").unwrap();
+        s.db.catalog_item_mut("Номенклатура", "000000001")
+            .unwrap()
+            .attrs
+            .insert("Цена".into(), Value::Number(5.0));
+
+        let mut model = ConfigModel::from_configuration(&s.db.config);
+        model
+            .set_attribute_type(&ObjectRef::catalog("Номенклатура"), "Цена", TypeDef::String)
+            .unwrap();
+        let report = s.apply_configuration_merged(&model).unwrap();
+
+        assert!(report
+            .changed_attributes
+            .contains(&("Номенклатура".to_string(), "Цена".to_string())));
+        let ty = &s
+            .db
+            .config
+            .object("Номенклатура")
+            .unwrap()
+            .attribute("Цена")
+            .unwrap()
+            .ty;
+        assert!(matches!(ty, crate::meta::TypeDef::String { .. }), "{:?}", ty);
+        // Base objects and stored data survive a merged apply.
+        assert!(s.db.config.object("ОстаткиТоваров").is_some());
+        assert_eq!(s.db.catalog_items("Номенклатура").len(), 1);
+        assert_eq!(
+            s.db.catalog_item("Номенклатура", "000000001")
+                .unwrap()
+                .attrs
+                .get("Цена"),
+            Some(&Value::Number(5.0))
+        );
+    }
+
+    #[test]
+    fn full_apply_still_removes_what_the_model_omits() {
+        let mut s = Session::new();
+        let mut model = ConfigModel::new("Тестовая", "Тестовая");
+        model.add_catalog("Валюты", "Валюты").unwrap();
+
+        s.apply_configuration_merged(&model).unwrap();
+        assert!(s.db.config.object("Номенклатура").is_some());
+
+        s.apply_configuration(&model).unwrap();
+        assert!(s.db.config.object("Номенклатура").is_none());
+        assert!(s.db.config.object("Валюты").is_some());
+    }
+
+    #[test]
+    fn merged_apply_invalid_model_leaves_the_session_unchanged() {
+        let mut s = Session::new();
+        s.apply_op("enterprise.openSection", "", "Заказы");
+        let before_config = s.db.config.clone();
+        let before_kind = s.kind().to_string();
+        let before_rows = s.list.as_ref().map(|l| l.rows.len());
+
+        let mut model = ConfigModel::new("Тестовая", "Тестовая");
+        model.add_catalog("Дубль", "Дубль").unwrap();
+        // Same name in the document collection: invalid as one configuration.
+        model.add_document("Дубль", "Дубль").unwrap();
+        let err = s.apply_configuration_merged(&model).unwrap_err();
+
+        assert!(err.contains("duplicate object name"), "{}", err);
+        assert_eq!(s.db.config, before_config);
+        assert_eq!(s.kind(), before_kind);
+        assert_eq!(s.list.as_ref().map(|l| l.rows.len()), before_rows);
+        assert!(s.item.is_none());
+    }
+
+    #[test]
+    fn merged_apply_is_idempotent() {
+        let mut s = Session::new();
+        let mut model = ConfigModel::from_configuration(&s.db.config);
+        model.add_catalog("Валюты", "Валюты").unwrap();
+
+        let first = s.apply_configuration_merged(&model).unwrap();
+        assert!(!first.is_empty());
+        let objects = s.db.config.objects.len();
+
+        let second = s.apply_configuration_merged(&model).unwrap();
+        assert!(second.is_empty(), "{:?}", second);
+        assert_eq!(second.kept_objects, first.kept_objects);
+        assert_eq!(s.db.config.objects.len(), objects);
+    }
+
+    #[test]
+    fn apply_mode_parsing_defaults_to_full_and_rejects_unknown() {
+        assert_eq!(ApplyMode::parse(None).unwrap(), ApplyMode::Full);
+        assert_eq!(ApplyMode::parse(Some("full")).unwrap(), ApplyMode::Full);
+        assert_eq!(ApplyMode::parse(Some("merge")).unwrap(), ApplyMode::Merge);
+        assert!(ApplyMode::parse(Some("merge")).unwrap().is_merge());
+        assert!(!ApplyMode::parse(None).unwrap().is_merge());
+
+        let err = ApplyMode::parse(Some("partial")).unwrap_err();
+        assert!(err.contains("unknown apply mode"), "{}", err);
+        assert!(err.contains("partial"), "{}", err);
     }
 
     #[test]

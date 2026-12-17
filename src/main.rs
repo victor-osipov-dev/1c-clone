@@ -5,7 +5,7 @@
 // Optional env CLONE1C_BASE=<path to 1Cv8.1CD>: load catalogs/documents from
 // the real infobase via core::persist::load_from_cd1 and use that Db snapshot
 // for every fresh enterprise.open; otherwise sessions use demo_configuration.
-use clone1c_rust::api::{self, Session};
+use clone1c_rust::api::{self, ApplyMode, Session};
 use clone1c_rust::apply_config::ApplyReport;
 use clone1c_rust::core::Db;
 use clone1c_rust::designer::Project;
@@ -147,8 +147,9 @@ fn json_error(message: &str) -> String {
 }
 
 /// JSON report of an applied configuration (names plus `[name, rows]` pairs of
-/// the migration plan).
-fn report_json(report: &ApplyReport) -> String {
+/// the migration plan). A merged apply also reports `keptObjects`; a full
+/// synchronization keeps the original shape.
+fn report_json(report: &ApplyReport, mode: ApplyMode) -> String {
     fn names(items: &[String]) -> String {
         items
             .iter()
@@ -170,13 +171,19 @@ fn report_json(report: &ApplyReport) -> String {
             .collect::<Vec<_>>()
             .join(",")
     }
+    let kept = if mode.is_merge() {
+        format!(",\"keptObjects\":{}", report.kept_objects)
+    } else {
+        String::new()
+    };
     format!(
-        "{{\"ok\":true,\"applied\":true,\"addedObjects\":[{}],\"removedObjects\":[{}],\"changedObjects\":[{}],\"changedAttributes\":[{}],\"droppedPostingRules\":{}}}",
+        "{{\"ok\":true,\"applied\":true,\"addedObjects\":[{}],\"removedObjects\":[{}],\"changedObjects\":[{}],\"changedAttributes\":[{}],\"droppedPostingRules\":{}{}}}",
         names(&report.migration.added_objects),
         pairs(&report.migration.removed_objects),
         names(&report.changed_objects),
         attrs(&report.changed_attributes),
-        report.migration.dropped_posting_rules
+        report.migration.dropped_posting_rules,
+        kept
     )
 }
 
@@ -272,6 +279,13 @@ fn handle(
                 );
                 return;
             };
+            let mode = match ApplyMode::parse(json_string(body, "mode").as_deref()) {
+                Ok(mode) => mode,
+                Err(e) => {
+                    respond(&mut stream, 400, &json_error(&e));
+                    return;
+                }
+            };
             let project = match Project::open(&project_path) {
                 Ok(project) => project,
                 Err(e) => {
@@ -286,9 +300,15 @@ fn handle(
                 *guard = Some(base_session(base, base_source));
             }
             let session = guard.as_mut().unwrap();
-            match session.apply_configuration(&project.model) {
-                Ok(report) => respond(&mut stream, 200, &report_json(&report)),
-                Err(e) => respond(&mut stream, 200, &json_error(&e.to_string())),
+            let result = match mode {
+                ApplyMode::Full => session
+                    .apply_configuration(&project.model)
+                    .map_err(|e| e.to_string()),
+                ApplyMode::Merge => session.apply_configuration_merged(&project.model),
+            };
+            match result {
+                Ok(report) => respond(&mut stream, 200, &report_json(&report, mode)),
+                Err(e) => respond(&mut stream, 200, &json_error(&e)),
             }
         }
         "/designer/config/export" => {
