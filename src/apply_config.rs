@@ -8,6 +8,10 @@
 //! * [`apply_to_db`] exports the model with
 //!   [`ConfigModel::to_configuration`] and runs the schema migration of
 //!   [`crate::core::migration`] against the database;
+//! * [`apply_model_merged`] applies the model as a project on top of the
+//!   existing configuration: modeled objects are added or updated (attributes
+//!   and tabular sections merged by name) while base objects the model does not
+//!   mention are kept unchanged;
 //! * [`enterprise_db`] builds a database from the modeled demo infobase, applies
 //!   the model and returns it ready for [`crate::api::Session::with_db`].
 //!
@@ -84,10 +88,17 @@ pub struct ApplyReport {
     /// Forms written into the configuration metadata by this apply: objects
     /// whose form list changed, plus new objects that have forms.
     pub applied_forms: usize,
+    /// Base objects with no counterpart in the applied model that were kept
+    /// unchanged. Filled only by [`apply_model_merged`] (a full synchronization
+    /// removes them, so [`apply_to_db`] leaves it at 0).
+    pub kept_objects: usize,
 }
 
 impl ApplyReport {
     /// Nothing about the configuration changed.
+    ///
+    /// Kept base objects are not a change: a merged apply that touched nothing
+    /// is empty while still reporting its [`ApplyReport::kept_objects`].
     pub fn is_empty(&self) -> bool {
         self.migration.is_empty()
             && self.changed_objects.is_empty()
@@ -97,7 +108,7 @@ impl ApplyReport {
     }
 }
 
-/// Failure of [`apply_to_db`] / [`enterprise_db`].
+/// Failure of [`apply_to_db`] / [`apply_model_merged`] / [`enterprise_db`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApplyError {
     /// The model cannot be turned into a valid configuration (empty or
@@ -269,6 +280,149 @@ pub fn apply_to_db(model: &ConfigModel, db: &mut Db) -> Result<ApplyReport, Appl
         Ok(build_report(&before, &target, plan))
     });
     result
+}
+
+/// Applies `model` to `db` as a *project on top of* the existing configuration:
+/// modeled objects are added or updated, everything else is kept.
+///
+/// This is the merge-style counterpart of [`apply_to_db`] (which synchronizes
+/// the database with the model and removes what the model does not describe):
+///
+/// * an object of the model that is absent from the database is added;
+/// * an object present in both is updated: its attributes and tabular sections
+///   are merged by name, with the model's definition winning for a shared name
+///   and base-only entries kept (the same merge is used for forms);
+/// * base objects the model does not mention are kept unchanged, and posting
+///   rules that still refer to existing documents/registers stay;
+/// * a merged apply never removes base metadata: it cannot delete an attribute,
+///   tabular section or form, nor turn off posting or auto-numbering of a kept
+///   object. Use [`apply_to_db`] for a full synchronization.
+///
+/// Object-level fields a model leaves at their default (`number_length` 0, an
+/// empty module or synonym) do not erase the base value; an object whose kind
+/// differs from the base's is replaced by the model's definition, which the
+/// migration refuses when stored rows would be lost.
+///
+/// Like [`apply_to_db`], the model is validated first and the migration runs in
+/// a transaction: on any error the database is unchanged. The returned
+/// [`ApplyReport`] reports added/updated objects and the number of base objects
+/// kept unchanged ([`ApplyReport::kept_objects`]).
+pub fn apply_model_merged(model: &ConfigModel, db: &mut Db) -> Result<ApplyReport, ApplyError> {
+    validate_model(model)?;
+    let modeled = model.to_configuration();
+    let before = db.config.clone();
+    let target = merge_configuration(&before, &modeled);
+    let kept = before
+        .objects
+        .iter()
+        .filter(|object| modeled.object(&object.name).is_none())
+        .count();
+    db.transaction(|tx| {
+        let plan = migration::apply(tx, &target)?;
+        let mut report = build_report(&before, &target, plan);
+        report.kept_objects = kept;
+        Ok(report)
+    })
+}
+
+/// Overlays the objects of `model` onto `base`; base objects not in the model
+/// are kept untouched.
+fn merge_configuration(base: &Configuration, model: &Configuration) -> Configuration {
+    let mut merged = base.clone();
+    for object in &model.objects {
+        match merged.objects.iter_mut().find(|o| o.name == object.name) {
+            Some(existing) => {
+                let updated = merge_object(existing, object);
+                *existing = updated;
+            }
+            None => merged.objects.push(object.clone()),
+        }
+    }
+    merged
+}
+
+/// Merges a modeled object into its base object of the same name.
+///
+/// A kind change replaces the object (the migration then refuses it when rows
+/// would be lost). Otherwise the base metadata is preserved and the model only
+/// adds or overrides: attributes, tabular sections and forms merge by name
+/// (model wins on a shared name), and object-level fields are taken from the
+/// model only when it carries a non-default value.
+fn merge_object(base: &MetadataObject, model: &MetadataObject) -> MetadataObject {
+    if base.kind != model.kind {
+        return model.clone();
+    }
+    MetadataObject {
+        name: base.name.clone(),
+        synonym: if model.synonym.is_empty() {
+            base.synonym.clone()
+        } else {
+            model.synonym.clone()
+        },
+        kind: base.kind.clone(),
+        attributes: merge_attributes(&base.attributes, &model.attributes),
+        tabular_sections: merge_tabular_sections(&base.tabular_sections, &model.tabular_sections),
+        forms: merge_forms(&base.forms, &model.forms),
+        module: if model.module.is_empty() {
+            base.module.clone()
+        } else {
+            model.module.clone()
+        },
+        posting: base.posting || model.posting,
+        number_length: if model.number_length == 0 {
+            base.number_length
+        } else {
+            model.number_length
+        },
+        number_auto: base.number_auto || model.number_auto,
+        periodic: base.periodic || model.periodic,
+    }
+}
+
+/// Base attributes kept in order (a shared name takes the model's definition),
+/// followed by attributes only the model has.
+fn merge_attributes(base: &[Attribute], model: &[Attribute]) -> Vec<Attribute> {
+    let mut merged = base.to_vec();
+    for attribute in model {
+        match merged.iter_mut().find(|a| a.name == attribute.name) {
+            Some(existing) => *existing = attribute.clone(),
+            None => merged.push(attribute.clone()),
+        }
+    }
+    merged
+}
+
+/// Tabular sections merged by name; columns of an existing section are merged
+/// like object attributes.
+fn merge_tabular_sections(
+    base: &[meta::TabularSection],
+    model: &[meta::TabularSection],
+) -> Vec<meta::TabularSection> {
+    let mut merged = base.to_vec();
+    for section in model {
+        match merged.iter_mut().find(|s| s.name == section.name) {
+            Some(existing) => {
+                if !section.synonym.is_empty() {
+                    existing.synonym = section.synonym.clone();
+                }
+                existing.attributes = merge_attributes(&existing.attributes, &section.attributes);
+            }
+            None => merged.push(section.clone()),
+        }
+    }
+    merged
+}
+
+/// Forms merged by name (the model's kind wins), base-only forms kept.
+fn merge_forms(base: &[meta::FormMeta], model: &[meta::FormMeta]) -> Vec<meta::FormMeta> {
+    let mut merged = base.to_vec();
+    for form in model {
+        match merged.iter_mut().find(|f| f.name == form.name) {
+            Some(existing) => existing.kind = form.kind,
+            None => merged.push(form.clone()),
+        }
+    }
+    merged
 }
 
 /// Creates a database for running the enterprise client with `model`.
@@ -490,6 +644,7 @@ fn build_report(
         changed_attributes: Vec::new(),
         applied_modules,
         applied_forms,
+        kept_objects: 0,
     };
     for new in &target.objects {
         let Some(old) = before.object(&new.name) else {
@@ -1263,5 +1418,206 @@ mod tests {
         assert!(target.exists());
         assert_eq!((report.applied_modules, report.applied_forms), (0, 0));
         assert_eq!(file_hash(&source), source_hash);
+    }
+
+    // ---- merge-style apply ------------------------------------------------
+
+    fn project_with_catalog(name: &str) -> ConfigModel {
+        let mut model = ConfigModel::new("Проект", "Проект");
+        model.add_catalog(name, name).unwrap();
+        model
+    }
+
+    #[test]
+    fn merged_apply_keeps_base_objects_the_project_does_not_mention() {
+        let mut db = demo_db();
+        let model = project_with_catalog("Валюты");
+        let report = apply_model_merged(&model, &mut db).unwrap();
+
+        assert!(db.catalogs.contains_key("Валюты"));
+        assert!(db.config.object("Номенклатура").is_some());
+        assert!(db.config.object("Заказы").is_some());
+        assert!(db.config.object("ОстаткиТоваров").is_some());
+        assert!(db.config.object("РасчетСтоимостиЗаказа").is_some());
+        assert!(report.migration.removed_objects.is_empty());
+        assert_eq!(report.migration.added_objects, vec!["Валюты".to_string()]);
+        // The demo catalog, document, register and report have no counterpart
+        // in the project and are kept unchanged.
+        assert_eq!(report.kept_objects, 4);
+    }
+
+    #[test]
+    fn merged_apply_updates_a_modeled_attribute() {
+        let mut db = demo_db();
+        let mut model = project_with_catalog("Номенклатура");
+        model
+            .add_attribute(
+                &ObjectRef::catalog("Номенклатура"),
+                AttrDef::new(
+                    "Цена",
+                    "Цена",
+                    TypeDef::Number {
+                        precision: 12,
+                        scale: 3,
+                    },
+                ),
+            )
+            .unwrap();
+        let report = apply_model_merged(&model, &mut db).unwrap();
+
+        let object = db.config.object("Номенклатура").unwrap();
+        assert_eq!(
+            object.attribute("Цена").unwrap().ty,
+            MetaType::Number {
+                length: 12,
+                precision: 3,
+            }
+        );
+        assert!(report.changed_objects.contains(&"Номенклатура".to_string()));
+        assert!(report
+            .changed_attributes
+            .contains(&("Номенклатура".to_string(), "Цена".to_string())));
+    }
+
+    #[test]
+    fn merged_apply_keeps_a_base_only_attribute() {
+        let mut db = demo_db();
+        // The project catalog declares only one attribute; the base has two.
+        let mut model = project_with_catalog("Номенклатура");
+        model
+            .add_attribute(
+                &ObjectRef::catalog("Номенклатура"),
+                AttrDef::new("Артикул", "Артикул", TypeDef::String),
+            )
+            .unwrap();
+        apply_model_merged(&model, &mut db).unwrap();
+
+        let object = db.config.object("Номенклатура").unwrap();
+        assert!(object.attribute("Наименование").is_some());
+        assert!(object.attribute("Цена").is_some());
+        assert!(object.attribute("Артикул").is_some());
+    }
+
+    #[test]
+    fn merged_apply_adds_a_tabular_attribute_and_keeps_base_columns() {
+        let mut db = demo_db();
+        let mut model = ConfigModel::new("Проект", "Проект");
+        model.add_document("Заказы", "Заказы").unwrap();
+        let document = ObjectRef::document("Заказы");
+        model
+            .add_tabular_section(&document, TabularDef::new("Товары", "Товары"))
+            .unwrap();
+        model
+            .add_tabular_attribute(
+                &document,
+                "Товары",
+                AttrDef::new("Артикул", "Артикул", TypeDef::String),
+            )
+            .unwrap();
+        let report = apply_model_merged(&model, &mut db).unwrap();
+
+        let section = db
+            .config
+            .object("Заказы")
+            .unwrap()
+            .tabular_section("Товары")
+            .unwrap();
+        assert!(section.attribute("Артикул").is_some());
+        for column in ["Номенклатура", "Цена", "Количество", "Скидка", "Сумма"] {
+            assert!(section.attribute(column).is_some(), "{} lost", column);
+        }
+        assert!(report
+            .migration
+            .added_attributes
+            .contains(&("Заказы".to_string(), "Товары.Артикул".to_string())));
+    }
+
+    #[test]
+    fn merged_apply_keeps_stored_rows_and_posting_rules() {
+        let mut db = demo_db();
+        db.create_catalog_item("Номенклатура", "", "Товар").unwrap();
+        let mut doc = db.new_document("Заказы").unwrap();
+        let mut row = TabularRow::new();
+        row.insert("Количество".into(), Value::Number(2.0));
+        doc.tabular_rows_mut("Товары").push(row);
+        let number = db.save_document("Заказы", doc).unwrap();
+        db.add_posting_rule(crate::core::PostingRule {
+            document: "Заказы".into(),
+            tabular_section: "Товары".into(),
+            register: "ОстаткиТоваров".into(),
+            dim_map: vec![("Номенклатура".into(), "Номенклатура".into())],
+            resource_map: vec![("Количество".into(), "Количество".into())],
+        });
+
+        let mut model = project_with_catalog("Номенклатура");
+        model
+            .add_attribute(
+                &ObjectRef::catalog("Номенклатура"),
+                AttrDef::new("Артикул", "Артикул", TypeDef::String),
+            )
+            .unwrap();
+        apply_model_merged(&model, &mut db).unwrap();
+
+        assert_eq!(db.catalog_items("Номенклатура").len(), 1);
+        let document = db.document("Заказы", &number).unwrap();
+        assert_eq!(document.tabular_rows("Товары").len(), 1);
+        assert_eq!(
+            document.tabular_rows("Товары")[0].get("Количество"),
+            Some(&Value::Number(2.0))
+        );
+        assert_eq!(db.posting_rules.len(), 1);
+    }
+
+    #[test]
+    fn merged_apply_is_idempotent() {
+        let mut db = demo_db();
+        let mut model = project_with_catalog("Номенклатура");
+        model
+            .add_attribute(
+                &ObjectRef::catalog("Номенклатура"),
+                AttrDef::new("Артикул", "Артикул", TypeDef::String),
+            )
+            .unwrap();
+        let first = apply_model_merged(&model, &mut db).unwrap();
+        assert_eq!(
+            first.migration.added_attributes,
+            vec![("Номенклатура".to_string(), "Артикул".to_string())]
+        );
+        let config = db.config.clone();
+
+        let second = apply_model_merged(&model, &mut db).unwrap();
+        assert!(second.is_empty(), "{:?}", second);
+        assert_eq!(second.kept_objects, first.kept_objects);
+        assert_eq!(db.config, config);
+    }
+
+    #[test]
+    fn merged_apply_with_an_invalid_model_leaves_db_unchanged() {
+        let mut db = demo_db();
+        let before = db.config.clone();
+        let items = db.catalog_items("Номенклатура").len();
+
+        let mut model = ConfigModel::new("Проект", "Проект");
+        model.add_catalog("Дубль", "Дубль").unwrap();
+        model.add_document("Дубль", "Дубль").unwrap();
+        let err = apply_model_merged(&model, &mut db).unwrap_err();
+        assert!(matches!(err, ApplyError::InvalidModel(_)), "{:?}", err);
+        assert_eq!(db.config, before);
+        assert_eq!(db.catalog_items("Номенклатура").len(), items);
+    }
+
+    #[test]
+    fn merged_apply_keeps_base_registers() {
+        let mut db = demo_db();
+        let before = db
+            .config
+            .object("ОстаткиТоваров")
+            .cloned()
+            .expect("demo register");
+        let model = project_with_catalog("Валюты");
+        apply_model_merged(&model, &mut db).unwrap();
+
+        assert!(db.registers.contains_key("ОстаткиТоваров"));
+        assert_eq!(db.config.object("ОстаткиТоваров"), Some(&before));
     }
 }
