@@ -11,8 +11,18 @@ pub const BAND_FILL: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xD9);
 pub const SECT_BORDER: Color32 = Color32::from_rgb(0xBC, 0xAE, 0x5F);
 pub const BTN_BORDER: Color32 = Color32::from_rgb(0xB2, 0xB2, 0xB2);
 pub const BTN_BORDER_A0: Color32 = Color32::from_rgb(0xA0, 0xA0, 0xA0);
+/// Secondary (white/grey) button fill and label, measured on the item forms
+/// (`real_doc_list.png`, `real_doc_opened.png`): fill `#F6F6F6`, text `#4D4D4D`.
+pub const BTN_FILL: Color32 = Color32::from_rgb(0xF6, 0xF6, 0xF6);
+pub const BTN_TEXT: Color32 = Color32::from_rgb(0x4D, 0x4D, 0x4D);
 pub const PRIMARY_YELLOW: Color32 = Color32::from_rgb(0xFE, 0xE2, 0x16);
 pub const PRIMARY_BORDER: Color32 = Color32::from_rgb(0xCC, 0xAA, 0x00);
+/// Primary (yellow) button gradient top/middle/bottom and its dark border,
+/// measured on the item forms: `#FFE83A -> #FCE41E -> #EDD100`, border `#776900`.
+pub const PRIMARY_GRAD_TOP: Color32 = Color32::from_rgb(0xFF, 0xE8, 0x3A);
+pub const PRIMARY_GRAD_MID: Color32 = Color32::from_rgb(0xFC, 0xE4, 0x1E);
+pub const PRIMARY_GRAD_BOT: Color32 = Color32::from_rgb(0xED, 0xD1, 0x00);
+pub const PRIMARY_BORDER_DARK: Color32 = Color32::from_rgb(0x77, 0x69, 0x00);
 pub const HDR_FILL: Color32 = Color32::from_rgb(0xF2, 0xF2, 0xF2);
 pub const SEL_DATE: Color32 = Color32::from_rgb(0xFD, 0xE6, 0x8F);
 pub const SEL_FILL: Color32 = Color32::from_rgb(0xFE, 0xF2, 0xC7);

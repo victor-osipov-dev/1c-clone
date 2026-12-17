@@ -1,7 +1,10 @@
 //! Drawing kit: reusable egui primitives shared by all screens. New screens
 //! must compose these instead of re-implementing rectangles/text.
 
-use super::skin::{BTN_BORDER_A0, TITLE_SEARCH_BORDER, TITLE_SEARCH_FILL, TITLE_SEARCH_PH};
+use super::skin::{
+    BTN_BORDER, BTN_BORDER_A0, BTN_FILL, BTN_TEXT, PRIMARY_BORDER_DARK, PRIMARY_GRAD_BOT,
+    PRIMARY_GRAD_MID, PRIMARY_GRAD_TOP, TITLE_SEARCH_BORDER, TITLE_SEARCH_FILL, TITLE_SEARCH_PH,
+};
 use eframe::egui;
 
 /// Left-top aligned proportional text.
@@ -50,6 +53,57 @@ pub fn btn(
         label,
         egui::FontId::proportional(size),
         egui::Color32::BLACK,
+    );
+}
+
+/// Standard secondary 1C button (Записать, Провести, Еще, …): measured
+/// `#F6F6F6` fill, `#B2B2B2` border and `#4D4D4D` 13px label.
+pub fn btn_secondary(p: &egui::Painter, r: egui::Rect, label: &str) {
+    p.rect_filled(r, 0.0, BTN_FILL);
+    p.rect_stroke(
+        r,
+        0.0,
+        egui::Stroke::new(1.0, BTN_BORDER),
+        egui::StrokeKind::Inside,
+    );
+    p.text(
+        r.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(13.0),
+        BTN_TEXT,
+    );
+}
+
+/// Standard primary 1C button (Провести и закрыть, Выбрать, Да): vertical
+/// `#FFE83A -> #FCE41E -> #EDD100` gradient with a `#776900` border.
+pub fn btn_primary(p: &egui::Painter, r: egui::Rect, label: &str) {
+    let bands = [PRIMARY_GRAD_TOP, PRIMARY_GRAD_MID, PRIMARY_GRAD_BOT];
+    let band_h = r.height() / bands.len() as f32;
+    for (i, c) in bands.iter().enumerate() {
+        // +1px on each band but the last so the bands meet without a seam
+        let h = if i + 1 == bands.len() { band_h } else { band_h + 1.0 };
+        p.rect_filled(
+            egui::Rect::from_min_size(
+                egui::pos2(r.left(), r.top() + i as f32 * band_h),
+                egui::vec2(r.width(), h),
+            ),
+            0.0,
+            *c,
+        );
+    }
+    p.rect_stroke(
+        r,
+        0.0,
+        egui::Stroke::new(1.0, PRIMARY_BORDER_DARK),
+        egui::StrokeKind::Inside,
+    );
+    p.text(
+        r.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(13.0),
+        BTN_TEXT,
     );
 }
 
