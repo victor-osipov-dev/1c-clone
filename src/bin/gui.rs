@@ -14,6 +14,7 @@ use clone1c_rust::designer::model::{
     TypeDef as DType,
 };
 use clone1c_rust::designer::project::{default_recent_path, Project, RecentProjects};
+use clone1c_rust::forms::{ElementKind, FormModel, ItemForm, RegisterListForm};
 use clone1c_rust::meta::config_edit::rewrite_configuration_in_file;
 use clone1c_rust::meta::{Attribute, AttributeRole, Configuration, FormKind, MetadataObject, ObjectKind, TypeDef};
 use clone1c_rust::ui::designer_skin::{self, TreeIcon};
@@ -38,6 +39,125 @@ struct DocRowView {
     date: String,
     number: String,
     posted: bool,
+}
+
+// ---- Enterprise command interface -----------------------------------------
+// The bands and lists are driven by the running configuration: every catalog,
+// document and register becomes one command instead of the fixed
+// Заказы/Номенклатура pair. Documents come first, then catalogs, then
+// registers, each group in configuration order, so the demo base keeps the
+// measured Заказы, Номенклатура order.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EnterpriseObjectKind {
+    Catalog,
+    Document,
+    Register,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EnterpriseCommand {
+    name: String,
+    title: String,
+    kind: EnterpriseObjectKind,
+}
+
+/// Which list screen an object kind is drawn by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListScreen {
+    Documents,
+    Catalogs,
+    Registers,
+}
+
+fn object_command_kind(kind: &ObjectKind) -> Option<EnterpriseObjectKind> {
+    match kind {
+        ObjectKind::Catalog => Some(EnterpriseObjectKind::Catalog),
+        ObjectKind::Document => Some(EnterpriseObjectKind::Document),
+        ObjectKind::AccumulationRegister | ObjectKind::InformationRegister => {
+            Some(EnterpriseObjectKind::Register)
+        }
+        _ => None,
+    }
+}
+
+fn list_screen(kind: &ObjectKind) -> ListScreen {
+    match kind {
+        ObjectKind::Document => ListScreen::Documents,
+        ObjectKind::AccumulationRegister | ObjectKind::InformationRegister => {
+            ListScreen::Registers
+        }
+        _ => ListScreen::Catalogs,
+    }
+}
+
+/// Commands of the enterprise interface, grouped documents → catalogs →
+/// registers, each group in configuration order.
+fn enterprise_commands(config: &Configuration) -> Vec<EnterpriseCommand> {
+    let mut out = Vec::new();
+    for group in [
+        EnterpriseObjectKind::Document,
+        EnterpriseObjectKind::Catalog,
+        EnterpriseObjectKind::Register,
+    ] {
+        for obj in &config.objects {
+            if object_command_kind(&obj.kind) == Some(group) {
+                out.push(EnterpriseCommand {
+                    name: obj.name.clone(),
+                    title: obj.synonym.clone(),
+                    kind: group,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Horizontal positions of the command links in the band: measured start x=18
+/// and 24px gap between links (Заказы at 18, Номенклатура at 86 for the demo
+/// text widths 44 and 86).
+fn layout_command_links(widths: &[f32]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(widths.len());
+    let mut x = 18.0;
+    for width in widths {
+        out.push(x);
+        x += *width + 24.0;
+    }
+    out
+}
+
+/// Command under a click, if any (links are hit by their text rectangle).
+fn command_at<'a>(
+    rects: &'a [(egui::Rect, EnterpriseCommand)],
+    pos: egui::Pos2,
+) -> Option<&'a EnterpriseCommand> {
+    rects
+        .iter()
+        .find(|(rect, _)| rect.contains(pos))
+        .map(|(_, cmd)| cmd)
+}
+
+/// Column data paths of a list form model (deduplicated), falling back to the
+/// standard identity columns when the model has no table.
+fn list_columns(model: &FormModel) -> Vec<String> {
+    let mut columns: Vec<String> = Vec::new();
+    for element in &model.elements {
+        if element.kind != ElementKind::Table {
+            continue;
+        }
+        for child in &element.children {
+            if !columns.iter().any(|c| c.eq_ignore_ascii_case(&child.data_path)) {
+                columns.push(child.data_path.clone());
+            }
+        }
+    }
+    if columns.is_empty() {
+        columns = ["Код", "Наименование", "Дата", "Номер", "Проведен", "Комментарий"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+    }
+    columns
 }
 
 // ---- Configurator tree ------------------------------------------------------
@@ -1587,6 +1707,12 @@ struct App {
     tab_search_focus: bool,
     /// Status of a base-copy save (shown as a toast on the next frame).
     save_notice: Option<(String, String)>,
+    /// Commands of the enterprise interface, built from the running config.
+    enterprise_commands: Vec<EnterpriseCommand>,
+    /// Open read-only register list (None when a catalog/document form shows).
+    register_list: Option<RegisterListForm>,
+    /// Attribute edited in the generic item screen (field_focus == 3).
+    generic_field: Option<String>,
 }
 
 impl Default for App {
@@ -1649,6 +1775,7 @@ impl Default for App {
             .map(|p| !p.trim().is_empty())
             .unwrap_or(false);
         let save_notice = save_requested.then(|| save_copy_notice(&session, &save_copy_target()));
+        let enterprise_commands = enterprise_commands(&session.db.config);
         let mut app = App {
             session,
             doc_sel: 1,
@@ -1714,6 +1841,9 @@ impl Default for App {
             tab_search: String::new(),
             tab_search_focus: false,
             save_notice,
+            enterprise_commands,
+            register_list: None,
+            generic_field: None,
         };
         // Optional startup project: CLONE1C_PROJECT=<path> opens a saved
         // configurator project (designer mode only).
@@ -1724,6 +1854,12 @@ impl Default for App {
             {
                 app.open_project_path(Path::new(p.trim()), 0.0);
             }
+        }
+        // Startup navigation for screenshots/automation: CLONE1C_GUI_OPEN
+        // names an object of the running configuration (the same command as a
+        // band link) and CLONE1C_GUI_ITEM opens its item form.
+        if !app.mode_designer {
+            app.apply_startup_navigation();
         }
         app
     }
@@ -1839,7 +1975,7 @@ impl App {
 
     fn catalog_rows(&self) -> Vec<(String, String)> {
         if let Some(list) = &self.session.list {
-            if list.object_kind == ObjectKind::Catalog && list.object == "Номенклатура" {
+            if list.object_kind == ObjectKind::Catalog {
                 return list
                     .rows
                     .iter()
@@ -1853,6 +1989,14 @@ impl App {
             .iter()
             .map(|i| (i.description.clone(), i.code.clone()))
             .collect()
+    }
+
+    /// Object of the open list (catalog or document), if any.
+    fn current_list_object(&self) -> Option<(String, ObjectKind)> {
+        self.session
+            .list
+            .as_ref()
+            .map(|l| (l.object.clone(), l.object_kind.clone()))
     }
 
     fn sync_dirty(&mut self) {
@@ -1876,8 +2020,46 @@ impl App {
         self.sync_dirty();
     }
 
+    /// Startup navigation used by screenshots/automation: open the named
+    /// object of the running configuration and optionally its item form.
+    fn apply_startup_navigation(&mut self) {
+        let Some(name) = std::env::var("CLONE1C_GUI_OPEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return;
+        };
+        let Some(cmd) = self
+            .enterprise_commands
+            .iter()
+            .find(|c| c.name == name.trim())
+            .cloned()
+        else {
+            return;
+        };
+        self.session.sel_tab = 1;
+        self.open_enterprise_object(&cmd);
+        if std::env::var("CLONE1C_GUI_ITEM").is_ok() {
+            match cmd.kind {
+                EnterpriseObjectKind::Document => self.create_doc_gui(),
+                EnterpriseObjectKind::Catalog => self.begin_catalog_gui(None),
+                EnterpriseObjectKind::Register => {}
+            }
+        }
+    }
+
     fn create_doc_gui(&mut self) {
-        let _ = self.session.apply_op("enterprise.createDoc", "", "");
+        let object = self
+            .current_list_object()
+            .filter(|(_, k)| *k == ObjectKind::Document)
+            .map(|(name, _)| name)
+            .unwrap_or_else(|| "Заказы".to_string());
+        match ItemForm::new_document(&self.session.db, &object) {
+            Ok(form) => self.session.item = Some(form),
+            Err(_) => {
+                let _ = self.session.apply_op("enterprise.createDoc", "", "");
+            }
+        }
         self.doc_dirty = false;
         self.close_confirm = false;
         self.editing = false;
@@ -1889,39 +2071,80 @@ impl App {
     }
 
     fn open_doc_gui(&mut self, key: &str) -> bool {
-        if self.session.open_doc_by_key(key).is_ok() {
-            self.doc_dirty = false;
-            self.close_confirm = false;
-            self.editing = false;
-            self.picker_open = false;
-            self.focus_col = 1;
-            self.line_sel = 0;
-            self.field_focus = 0;
-            self.field_buf.clear();
-            true
-        } else {
-            false
+        let object = self
+            .current_list_object()
+            .filter(|(_, k)| *k == ObjectKind::Document)
+            .map(|(name, _)| name)
+            .unwrap_or_else(|| "Заказы".to_string());
+        match ItemForm::open_document(&self.session.db, &object, key) {
+            Ok(form) => {
+                self.session.item = Some(form);
+                self.doc_dirty = false;
+                self.close_confirm = false;
+                self.editing = false;
+                self.picker_open = false;
+                self.focus_col = 1;
+                self.line_sel = 0;
+                self.field_focus = 0;
+                self.field_buf.clear();
+                true
+            }
+            Err(_) => false,
         }
     }
 
     fn begin_catalog_gui(&mut self, code: Option<&str>) {
-        if self
-            .session
-            .begin_catalog_item("Номенклатура", code)
-            .is_ok()
-        {
+        let catalog = self
+            .current_list_object()
+            .filter(|(_, k)| *k == ObjectKind::Catalog)
+            .map(|(name, _)| name)
+            .unwrap_or_else(|| "Номенклатура".to_string());
+        if self.session.begin_catalog_item(&catalog, code).is_ok() {
             self.field_focus = 3;
+            self.generic_field = None;
             self.field_buf = code
                 .map(|c| {
                     self.session
                         .db
-                        .catalog_item("Номенклатура", c)
+                        .catalog_item(&catalog, c)
                         .map(|i| i.description.clone())
                         .unwrap_or_default()
                 })
                 .unwrap_or_default();
             self.editing = false;
             self.picker_open = false;
+        }
+    }
+
+    /// Open one command of the interface: catalog/document list through the
+    /// forms runtime, registers as a read-only register list.
+    fn open_enterprise_object(&mut self, cmd: &EnterpriseCommand) {
+        self.editing = false;
+        self.picker_open = false;
+        self.close_confirm = false;
+        self.doc_dirty = false;
+        self.field_focus = 0;
+        self.field_buf.clear();
+        self.calendar_open = false;
+        self.cal_year_list = false;
+        self.register_list = None;
+        match cmd.kind {
+            EnterpriseObjectKind::Register => {
+                if let Ok(form) = RegisterListForm::open(&self.session.db, &cmd.name) {
+                    self.session.go_home();
+                    self.session.sel_tab = 1;
+                    self.register_list = Some(form);
+                }
+            }
+            EnterpriseObjectKind::Catalog | EnterpriseObjectKind::Document => {
+                let _ = self
+                    .session
+                    .apply_op("enterprise.openSection", "", &cmd.name);
+                self.doc_sel = 0;
+                self.cat_sel = 0;
+                self.doc_search.clear();
+                self.doc_search_focus = false;
+            }
         }
     }
 
@@ -2142,6 +2365,16 @@ impl App {
             }
             return;
         }
+        if self.register_list.is_some() {
+            // read-only register list: Esc is the Back path, other keys ignored
+            let events = ctx.input(|i| i.events.clone());
+            for ev in events {
+                if let egui::Event::Key { key: egui::Key::Escape, pressed: true, .. } = ev {
+                    self.register_list = None;
+                }
+            }
+            return;
+        }
         let kind = self.session.kind().to_string();
         if kind == "catalogList" {
             let events = ctx.input(|i| i.events.clone());
@@ -2241,9 +2474,14 @@ impl App {
                                 self.sync_dirty();
                             } else if self.field_focus == 3 {
                                 let buf = self.field_buf.clone();
+                                let field = self
+                                    .generic_field
+                                    .clone()
+                                    .unwrap_or_else(|| "Наименование".to_string());
                                 let _ = self
                                     .session
-                                    .item_set_field("Наименование", Value::String(buf));
+                                    .item_set_field(&field, Value::String(buf));
+                                self.sync_dirty();
                             }
                             self.field_focus = 0;
                             self.field_buf.clear();
@@ -4348,6 +4586,8 @@ impl App {
         self.cal_year_list = false;
         self.menu = None;
         self.doc_filter_menu = false;
+        self.register_list = None;
+        self.enterprise_commands = enterprise_commands(&self.session.db.config);
         self.session.go_home();
     }
 
@@ -5424,7 +5664,13 @@ impl App {
     fn draw_doc_list(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, pointer: Option<egui::Pos2>, clicked: bool, dbl_clicked: bool, now: f64) {
         let x = base.x;
         let top = base.y + CONTENT_Y;
-        form_header(p, x, top, w, "Заказы");
+        let title = self
+            .session
+            .list
+            .as_ref()
+            .map(|l| l.model.title.clone())
+            .unwrap_or_else(|| "Заказы".to_string());
+        form_header(p, x, top, w, &title);
         let cmd_y = top + 52.0;
         let create = egui::Rect::from_min_size(egui::pos2(x + 12.0, cmd_y), egui::vec2(77.0, 26.0));
         btn(p, create, "Создать", egui::Color32::WHITE, BTN_BORDER, false);
@@ -6721,6 +6967,294 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
         }
     }
 
+    /// Whether the open item belongs to the measured demo pair (the specialized
+    /// docItem/catalogItem drawing).
+    fn is_demo_item(&self, kind: ObjectKind) -> bool {
+        self.session
+            .item
+            .as_ref()
+            .map(|i| match kind {
+                ObjectKind::Document => i.object == "Заказы",
+                ObjectKind::Catalog => i.object == "Номенклатура",
+                _ => false,
+            })
+            .unwrap_or(false)
+    }
+
+    /// Read-only register list (RegisterListForm) with a Back command.
+    fn draw_register_list(
+        &mut self,
+        p: &egui::Painter,
+        base: egui::Pos2,
+        w: f32,
+        pointer: Option<egui::Pos2>,
+        clicked: bool,
+        _now: f64,
+    ) {
+        let Some(reg) = self.register_list.as_ref() else {
+            return;
+        };
+        let x = base.x;
+        let top = base.y + CONTENT_Y;
+        form_header(p, x, top, w, reg.title());
+        let back = egui::Rect::from_min_size(egui::pos2(x + 12.0, top + 52.0), egui::vec2(77.0, 26.0));
+        btn(p, back, "Назад", egui::Color32::WHITE, BTN_BORDER_A0, false);
+        text(
+            p,
+            x + 98.0,
+            top + 59.0,
+            "только просмотр",
+            13.0,
+            egui::Color32::from_gray(110),
+        );
+        let columns = list_columns(&reg.list.model);
+        let indices = reg.list.filtered_rows();
+        let ty = top + 82.0;
+        p.rect_filled(
+            egui::Rect::from_min_size(egui::pos2(x, ty), egui::vec2(w, 28.0)),
+            0.0,
+            HDR_FILL,
+        );
+        p.line_segment(
+            [egui::pos2(x, ty + 27.0), egui::pos2(x + w, ty + 27.0)],
+            egui::Stroke::new(1.0, BTN_BORDER_A0),
+        );
+        let col_w = if columns.is_empty() {
+            w
+        } else {
+            w / columns.len() as f32
+        };
+        for (i, name) in columns.iter().enumerate() {
+            text(p, x + (i as f32) * col_w + 8.0, ty + 6.0, name, 13.0, egui::Color32::BLACK);
+            if i > 0 {
+                p.rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(x + (i as f32) * col_w, ty), egui::vec2(1.0, 28.0)),
+                    0.0,
+                    egui::Color32::from_rgb(0xCC, 0xCC, 0xCC),
+                );
+            }
+        }
+        let mut row_rects: Vec<(egui::Rect, usize)> = Vec::new();
+        for (vi, &ri) in indices.iter().enumerate() {
+            let ry = ty + 28.0 + (vi as f32) * 28.0;
+            let rr = egui::Rect::from_min_size(egui::pos2(x, ry), egui::vec2(w, 28.0));
+            row_rects.push((rr, ri));
+            if reg.list.selected == Some(ri) {
+                p.rect_filled(rr, 0.0, SEL_FILL);
+            } else if vi % 2 == 1 {
+                p.rect_filled(rr, 0.0, egui::Color32::from_rgb(0xFA, 0xFA, 0xFA));
+            }
+            let Some(row) = reg.list.rows.get(ri) else {
+                continue;
+            };
+            for (ci, name) in columns.iter().enumerate() {
+                let value = row
+                    .values
+                    .get(name)
+                    .map(|v| v.to_1c_string())
+                    .unwrap_or_default();
+                text(
+                    p,
+                    x + (ci as f32) * col_w + 8.0,
+                    ry + 5.0,
+                    &value,
+                    13.0,
+                    egui::Color32::BLACK,
+                );
+            }
+            p.line_segment(
+                [egui::pos2(x + 1.0, ry + 27.0), egui::pos2(x + w - 1.0, ry + 27.0)],
+                egui::Stroke::new(1.0, egui::Color32::from_rgb(0xE6, 0xE6, 0xE6)),
+            );
+        }
+        let table_bottom = ty + 28.0 + (indices.len() as f32) * 28.0;
+        p.rect_stroke(
+            egui::Rect::from_min_max(egui::pos2(x, ty), egui::pos2(x + w, table_bottom)),
+            0.0,
+            egui::Stroke::new(1.0, BTN_BORDER_A0),
+            egui::StrokeKind::Inside,
+        );
+        if clicked {
+            if let Some(pos) = pointer {
+                if back.contains(pos) {
+                    self.register_list = None;
+                    return;
+                }
+                for (rr, ri) in &row_rects {
+                    if rr.contains(pos) {
+                        if let Some(reg) = self.register_list.as_mut() {
+                            reg.list.select(*ri);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Item form of any configuration object, driven by the ItemForm model:
+    /// header, command bar, attributes and tabular sections, with Back.
+    fn draw_generic_item(
+        &mut self,
+        p: &egui::Painter,
+        base: egui::Pos2,
+        w: f32,
+        pointer: Option<egui::Pos2>,
+        clicked: bool,
+        _now: f64,
+    ) {
+        let Some(item) = self.session.item.as_ref() else {
+            return;
+        };
+        let x = base.x;
+        let top = base.y + CONTENT_Y;
+        let title = item.title();
+        let is_doc = item.model.object_kind == ObjectKind::Document;
+        let number = item.number.clone();
+        let date = item.date.clone();
+        let fields: Vec<(String, String)> = item
+            .fields
+            .iter()
+            .map(|(k, v)| (k.clone(), v.to_1c_string()))
+            .collect();
+        let tables: Vec<(String, Vec<clone1c_rust::core::TabularRow>)> = item
+            .tables
+            .iter()
+            .filter(|(_, rows)| !rows.is_empty())
+            .map(|(k, rows)| (k.clone(), rows.clone()))
+            .collect();
+        form_header(p, x, top, w, &title);
+        let close_rect = egui::Rect::from_min_size(egui::pos2(x + w - 28.0, top + 8.0), egui::vec2(28.0, 28.0));
+        for (off, glyph) in [(-121.0, "🔗"), (-82.0, "⋮"), (-51.0, "▢"), (-21.0, "✕")] {
+            let cx = x + w + off;
+            p.text(
+                egui::pos2(cx, top + 19.0),
+                egui::Align2::CENTER_CENTER,
+                glyph,
+                egui::FontId::proportional(14.0),
+                egui::Color32::BLACK,
+            );
+        }
+        let by = top + 44.0;
+        let b_save_close = egui::Rect::from_min_size(egui::pos2(x + 12.0, by), egui::vec2(160.0, 27.0));
+        for (i, col) in [
+            egui::Color32::from_rgb(0xFF, 0xE8, 0x3C),
+            egui::Color32::from_rgb(0xFC, 0xE4, 0x1E),
+            egui::Color32::from_rgb(0xED, 0xD1, 0x00),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let hh = 26.0 / 3.0;
+            p.rect_filled(
+                egui::Rect::from_min_size(egui::pos2(b_save_close.left(), by + (i as f32) * hh), egui::vec2(b_save_close.width(), hh + 1.0)),
+                0.0,
+                *col,
+            );
+        }
+        p.rect_stroke(b_save_close, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(0xAA, 0x96, 0x00)), egui::StrokeKind::Inside);
+        p.text(b_save_close.center(), egui::Align2::CENTER_CENTER, "Записать и закрыть", egui::FontId::proportional(13.0), egui::Color32::from_rgb(0x47, 0x47, 0x47));
+        let b_save = egui::Rect::from_min_size(egui::pos2(x + 181.0, by), egui::vec2(83.0, 27.0));
+        btn(p, b_save, "Записать", egui::Color32::WHITE, BTN_BORDER, false);
+        let b_back = egui::Rect::from_min_size(egui::pos2(x + w - 80.0, by), egui::vec2(61.0, 27.0));
+        btn(p, b_back, "Назад", egui::Color32::WHITE, BTN_BORDER, false);
+
+        let mut field_rects: Vec<(egui::Rect, String, String, u8)> = Vec::new();
+        let mut fy = top + 82.0;
+        if is_doc {
+            text(p, x + 12.0, fy + 4.0, "Номер:", 13.0, egui::Color32::BLACK);
+            let nf = egui::Rect::from_min_size(egui::pos2(x + 60.0, fy), egui::vec2(101.0, 25.0));
+            p.rect_filled(nf, 0.0, egui::Color32::WHITE);
+            p.rect_stroke(nf, 0.0, egui::Stroke::new(1.0, BTN_BORDER_A0), egui::StrokeKind::Inside);
+            let shown = if self.field_focus == 1 { &self.field_buf } else { &number };
+            text(p, nf.left() + 6.0, nf.top() + 4.0, shown, 13.0, egui::Color32::BLACK);
+            field_rects.push((nf, "Номер".into(), number.clone(), 1));
+            fy += 33.0;
+            text(p, x + 12.0, fy + 4.0, "Дата:", 13.0, egui::Color32::BLACK);
+            let df = egui::Rect::from_min_size(egui::pos2(x + 57.0, fy), egui::vec2(188.0, 25.0));
+            p.rect_filled(df, 0.0, egui::Color32::WHITE);
+            p.rect_stroke(df, 0.0, egui::Stroke::new(1.0, BTN_BORDER_A0), egui::StrokeKind::Inside);
+            let shown = if self.field_focus == 2 { &self.field_buf } else { &date };
+            text(p, df.left() + 6.0, df.top() + 4.0, shown, 13.0, egui::Color32::BLACK);
+            field_rects.push((df, "Дата".into(), date.clone(), 2));
+            fy += 33.0;
+        }
+        for (name, value) in &fields {
+            text(p, x + 12.0, fy + 4.0, &format!("{}:", name), 13.0, egui::Color32::BLACK);
+            let fw = (w - 160.0).max(120.0);
+            let fr = egui::Rect::from_min_size(egui::pos2(x + 150.0, fy), egui::vec2(fw, 25.0));
+            p.rect_filled(fr, 0.0, egui::Color32::WHITE);
+            let focused = self.field_focus == 3 && self.generic_field.as_deref() == Some(name.as_str());
+            p.rect_stroke(
+                fr,
+                0.0,
+                egui::Stroke::new(if focused { 2.0 } else { 1.0 }, if focused { FOCUS_YELLOW } else { BTN_BORDER_A0 }),
+                egui::StrokeKind::Inside,
+            );
+            let shown = if focused { &self.field_buf } else { value };
+            text(p, fr.left() + 6.0, fr.top() + 4.0, shown, 13.0, egui::Color32::BLACK);
+            field_rects.push((fr, name.clone(), value.clone(), 3));
+            fy += 30.0;
+        }
+        for (section, rows) in &tables {
+            fy += 8.0;
+            text(p, x + 12.0, fy, section, 13.0, egui::Color32::from_gray(90));
+            fy += 20.0;
+            let Some(first) = rows.first() else {
+                continue;
+            };
+            let cols: Vec<String> = first.keys().cloned().collect();
+            let col_w = if cols.is_empty() { w } else { w / cols.len() as f32 };
+            p.rect_filled(egui::Rect::from_min_size(egui::pos2(x, fy), egui::vec2(w, 24.0)), 0.0, HDR_FILL);
+            for (i, c) in cols.iter().enumerate() {
+                text(p, x + (i as f32) * col_w + 8.0, fy + 4.0, c, 13.0, egui::Color32::BLACK);
+            }
+            fy += 24.0;
+            for row in rows {
+                for (i, c) in cols.iter().enumerate() {
+                    let v = row.get(c).map(|v| v.to_1c_string()).unwrap_or_default();
+                    text(p, x + (i as f32) * col_w + 8.0, fy + 4.0, &v, 13.0, egui::Color32::BLACK);
+                }
+                p.line_segment(
+                    [egui::pos2(x, fy + 23.0), egui::pos2(x + w, fy + 23.0)],
+                    egui::Stroke::new(1.0, egui::Color32::from_rgb(0xE6, 0xE6, 0xE6)),
+                );
+                fy += 24.0;
+            }
+        }
+        if clicked {
+            if let Some(pos) = pointer {
+                if close_rect.contains(pos) || b_back.contains(pos) {
+                    self.session.close_item_without_save();
+                    self.field_focus = 0;
+                    self.field_buf.clear();
+                    self.generic_field = None;
+                    return;
+                }
+                if b_save_close.contains(pos) {
+                    let _ = self.session.write_item_and_close();
+                    self.field_focus = 0;
+                    self.field_buf.clear();
+                    self.generic_field = None;
+                    return;
+                }
+                if b_save.contains(pos) {
+                    let _ = self.session.write_item();
+                    self.sync_dirty();
+                    return;
+                }
+                for (r, name, value, focus) in &field_rects {
+                    if r.contains(pos) {
+                        self.field_focus = *focus;
+                        self.field_buf = value.clone();
+                        self.generic_field = if *focus == 3 { Some(name.clone()) } else { None };
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     // ---- docList filter dropdown (▽▾) --------------------------------------
     // Measured live by agent-b @1024x768: x 680-1022 (right-aligned, width 343),
     // y 223-383. White fill, 1px #A0A0A0 border, first row highlighted #FACC1F
@@ -7136,11 +7670,36 @@ impl eframe::App for App {
             [egui::pos2(x, band_y + BAND_H - 2.0), egui::pos2(x + w, band_y + BAND_H - 2.0)],
             egui::Stroke::new(1.0, egui::Color32::from_gray(160)),
         );
-        let link1 = egui::Rect::from_min_size(egui::pos2(x + 18.0, band_y + 16.0), egui::vec2(52.0, 22.0));
-        let link2 = egui::Rect::from_min_size(egui::pos2(x + 86.0, band_y + 16.0), egui::vec2(110.0, 22.0));
+        // command links of the running configuration, measured like the demo
+        // band (start x=18, 24px gap); same geometry, colours and 14px font.
+        let mut command_rects: Vec<(egui::Rect, EnterpriseCommand)> = Vec::new();
         if self.session.sel_tab == 1 {
-            text(&p, x + 18.0, band_y + 16.0, "Заказы", 14.0, egui::Color32::BLACK);
-            text(&p, x + 86.0, band_y + 16.0, "Номенклатура", 14.0, egui::Color32::BLACK);
+            let font = egui::FontId::proportional(14.0);
+            let widths: Vec<f32> = self
+                .enterprise_commands
+                .iter()
+                .map(|c| {
+                    p.layout_no_wrap(c.title.clone(), font.clone(), egui::Color32::BLACK)
+                        .size()
+                        .x
+                })
+                .collect();
+            let xs = layout_command_links(&widths);
+            for ((cmd, width), lx) in self
+                .enterprise_commands
+                .iter()
+                .zip(widths)
+                .zip(xs)
+            {
+                text(&p, x + lx, band_y + 16.0, &cmd.title, 14.0, egui::Color32::BLACK);
+                command_rects.push((
+                    egui::Rect::from_min_size(
+                        egui::pos2(x + lx, band_y + 16.0),
+                        egui::vec2(width, 22.0),
+                    ),
+                    cmd.clone(),
+                ));
+            }
         }
 
         // clicks: tabs + band links (before forms, which handle their own clicks)
@@ -7149,6 +7708,7 @@ impl eframe::App for App {
             if let Some(pos) = pointer {
                 if tab0.contains(pos) {
                     self.session.go_home();
+                    self.register_list = None;
                     self.editing = false;
                     self.picker_open = false;
                     self.close_confirm = false;
@@ -7160,32 +7720,44 @@ impl eframe::App for App {
                 } else if tab1.contains(pos) {
                     self.session.sel_tab = 1;
                     handled = true;
-                } else if self.session.sel_tab == 1 && link1.contains(pos) {
-                    let _ = self.session.apply_op("enterprise.openSection", "", "Заказы");
-                    self.editing = false;
-                    self.picker_open = false;
-                    self.close_confirm = false;
-                    self.doc_dirty = false;
-                    self.calendar_open = false;
-                    handled = true;
-                } else if self.session.sel_tab == 1 && link2.contains(pos) {
-                    let _ = self.session.apply_op("enterprise.openSection", "", "Номенклатура");
-                    self.editing = false;
-                    self.picker_open = false;
-                    self.field_focus = 0;
-                    self.field_buf.clear();
-                    handled = true;
+                } else if self.session.sel_tab == 1 {
+                    if let Some(cmd) = command_at(&command_rects, pos) {
+                        let cmd = cmd.clone();
+                        self.open_enterprise_object(&cmd);
+                        handled = true;
+                    }
                 }
             }
         }
 
-        // content form
-        match self.session.kind().to_string().as_str() {
-            "docList" => self.draw_doc_list(&p, egui::pos2(x, y), w, pointer, clicked && !handled, dbl_clicked, now),
-            "docItem" => self.draw_doc_item(&p, egui::pos2(x, y), w, pointer, clicked && !handled && !self.close_confirm, dbl_clicked),
-            "catalogList" => self.draw_catalog_list(&p, egui::pos2(x, y), w, pointer, clicked && !handled, dbl_clicked, now),
-            "catalogItem" => self.draw_catalog_item(&p, egui::pos2(x, y), w, pointer, clicked && !handled, now),
-            _ => {}
+        // content form: an open register list wins, then an item form, then the
+        // forms runtime list screens (registers are read-only).
+        if self.register_list.is_some() {
+            self.draw_register_list(&p, egui::pos2(x, y), w, pointer, clicked && !handled, now);
+        } else if self.session.item.is_some() {
+            match self.session.kind().to_string().as_str() {
+                "docItem" => {
+                    if self.is_demo_item(ObjectKind::Document) {
+                        self.draw_doc_item(&p, egui::pos2(x, y), w, pointer, clicked && !handled && !self.close_confirm, dbl_clicked)
+                    } else {
+                        self.draw_generic_item(&p, egui::pos2(x, y), w, pointer, clicked && !handled, now)
+                    }
+                }
+                "catalogItem" => {
+                    if self.is_demo_item(ObjectKind::Catalog) {
+                        self.draw_catalog_item(&p, egui::pos2(x, y), w, pointer, clicked && !handled, now)
+                    } else {
+                        self.draw_generic_item(&p, egui::pos2(x, y), w, pointer, clicked && !handled, now)
+                    }
+                }
+                _ => {}
+            }
+        } else if let Some((_, list_kind)) = self.current_list_object() {
+            match list_screen(&list_kind) {
+                ListScreen::Documents => self.draw_doc_list(&p, egui::pos2(x, y), w, pointer, clicked && !handled, dbl_clicked, now),
+                ListScreen::Catalogs => self.draw_catalog_list(&p, egui::pos2(x, y), w, pointer, clicked && !handled, dbl_clicked, now),
+                ListScreen::Registers => {}
+            }
         }
 
         if self.pickall_open {
@@ -7571,6 +8143,104 @@ mod tests {
             })
             .collect();
         assert_eq!(adds, NewObjectKind::ALL.to_vec());
+    }
+
+    // -- enterprise interface driven by the configuration --------------------
+
+    #[test]
+    fn enterprise_commands_follow_configuration_and_keep_demo_order() {
+        let session = Session::new();
+        let commands = enterprise_commands(&session.db.config);
+        assert_eq!(
+            commands
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Заказы", "Номенклатура", "ОстаткиТоваров"]
+        );
+        assert_eq!(commands[0].kind, EnterpriseObjectKind::Document);
+        assert_eq!(commands[1].kind, EnterpriseObjectKind::Catalog);
+        assert_eq!(commands[2].kind, EnterpriseObjectKind::Register);
+        assert_eq!(commands[0].title, "Заказы");
+    }
+
+    #[test]
+    fn object_kinds_map_to_commands_and_list_screens() {
+        assert_eq!(
+            object_command_kind(&ObjectKind::Catalog),
+            Some(EnterpriseObjectKind::Catalog)
+        );
+        assert_eq!(
+            object_command_kind(&ObjectKind::Document),
+            Some(EnterpriseObjectKind::Document)
+        );
+        assert_eq!(
+            object_command_kind(&ObjectKind::AccumulationRegister),
+            Some(EnterpriseObjectKind::Register)
+        );
+        assert_eq!(
+            object_command_kind(&ObjectKind::InformationRegister),
+            Some(EnterpriseObjectKind::Register)
+        );
+        // Reports are not enterprise commands.
+        assert_eq!(object_command_kind(&ObjectKind::Report), None);
+        assert_eq!(list_screen(&ObjectKind::Document), ListScreen::Documents);
+        assert_eq!(list_screen(&ObjectKind::Catalog), ListScreen::Catalogs);
+        assert_eq!(
+            list_screen(&ObjectKind::AccumulationRegister),
+            ListScreen::Registers
+        );
+    }
+
+    #[test]
+    fn command_links_keep_the_measured_band_geometry() {
+        // Demo text widths: Заказы 44px, Номенклатура 86px.
+        let xs = layout_command_links(&[44.0, 86.0]);
+        assert_eq!(xs, vec![18.0, 86.0]);
+        // A third link follows the same 24px gap.
+        assert_eq!(layout_command_links(&[44.0, 86.0, 100.0])[2], 196.0);
+    }
+
+    #[test]
+    fn command_selection_finds_the_clicked_link() {
+        let rects = vec![
+            (
+                egui::Rect::from_min_size(egui::pos2(18.0, 114.0), egui::vec2(44.0, 22.0)),
+                EnterpriseCommand {
+                    name: "Заказы".into(),
+                    title: "Заказы".into(),
+                    kind: EnterpriseObjectKind::Document,
+                },
+            ),
+            (
+                egui::Rect::from_min_size(egui::pos2(86.0, 114.0), egui::vec2(86.0, 22.0)),
+                EnterpriseCommand {
+                    name: "Номенклатура".into(),
+                    title: "Номенклатура".into(),
+                    kind: EnterpriseObjectKind::Catalog,
+                },
+            ),
+        ];
+        assert_eq!(
+            command_at(&rects, egui::pos2(30.0, 120.0)).map(|c| c.name.as_str()),
+            Some("Заказы")
+        );
+        assert_eq!(
+            command_at(&rects, egui::pos2(100.0, 120.0)).map(|c| c.name.as_str()),
+            Some("Номенклатура")
+        );
+        assert_eq!(command_at(&rects, egui::pos2(10.0, 120.0)), None);
+        assert_eq!(command_at(&rects, egui::pos2(300.0, 120.0)), None);
+    }
+
+    #[test]
+    fn list_columns_come_from_the_form_model_table() {
+        let session = Session::new();
+        let form = clone1c_rust::forms::ListForm::open(&session.db, "Заказы").unwrap();
+        assert_eq!(
+            list_columns(&form.model),
+            vec!["Дата", "Номер", "Проведен", "Комментарий"]
+        );
     }
 }
 
