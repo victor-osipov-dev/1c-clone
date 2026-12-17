@@ -136,6 +136,94 @@ pub enum FieldType {
     DateTime,
 }
 
+/// Schema of one field for [`Cd1Writer::create_table_with_schema`].
+///
+/// The field carries everything the table description needs: the physical
+/// column name, the 1CD type code and its length/precision. `null_exists`
+/// adds the one-byte NULL prefix used by many real 1C fields; the row layout is
+/// computed from the same rules as when reading an existing table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldSpec {
+    pub name: String,
+    pub ftype: FieldType,
+    pub length: u32,
+    pub precision: u32,
+    pub null_exists: bool,
+    pub case_sensitive: bool,
+}
+
+impl FieldSpec {
+    pub fn new(name: impl Into<String>, ftype: FieldType, length: u32, precision: u32) -> FieldSpec {
+        FieldSpec {
+            name: name.into(),
+            ftype,
+            length,
+            precision,
+            null_exists: false,
+            case_sensitive: true,
+        }
+    }
+
+    /// Add (or remove) the NULL prefix byte of the field.
+    pub fn nullable(mut self, null_exists: bool) -> FieldSpec {
+        self.null_exists = null_exists;
+        self
+    }
+
+    /// Mark the field as case-insensitive (`CI` in the table description).
+    pub fn case_insensitive(mut self) -> FieldSpec {
+        self.case_sensitive = false;
+        self
+    }
+
+    fn type_code(&self) -> &'static str {
+        match self.ftype {
+            FieldType::Binary => "B",
+            FieldType::Bool => "L",
+            FieldType::Numeric => "N",
+            FieldType::TextFixed => "NC",
+            FieldType::TextVar => "NVC",
+            FieldType::Version => "RV",
+            FieldType::Number64 => "NT",
+            FieldType::Integer64 => "I",
+            FieldType::DateTime => "DT",
+        }
+    }
+}
+
+/// Default schema of [`Cd1Writer::create_table`].
+fn default_field_specs() -> Vec<FieldSpec> {
+    vec![
+        FieldSpec::new("_IDRREF", FieldType::Binary, 16, 0),
+        FieldSpec::new("_MARKED", FieldType::Bool, 0, 0),
+        FieldSpec::new("_VALUE", FieldType::TextVar, 100, 0).case_insensitive(),
+    ]
+}
+
+fn validate_field_specs(fields: &[FieldSpec]) -> Result<()> {
+    for (i, field) in fields.iter().enumerate() {
+        if field.name.is_empty() {
+            return Err(Cd1Error::BadValue(format!("field {} has an empty name", i)));
+        }
+        if field.name.chars().any(|c| c == '"' || c.is_control()) {
+            return Err(Cd1Error::BadValue(format!(
+                "field name {:?} contains a quote or control character",
+                field.name
+            )));
+        }
+        if fields[..i]
+            .iter()
+            .any(|other| other.name.eq_ignore_ascii_case(&field.name))
+        {
+            return Err(Cd1Error::BadValue(format!(
+                "duplicate field name {:?}",
+                field.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct Cd1Field {
     pub name: String,
@@ -163,6 +251,13 @@ pub struct Cd1Table {
 impl Cd1Table {
     pub fn field(&self, name: &str) -> Option<&Cd1Field> {
         self.fields.iter().find(|f| f.name == name)
+    }
+
+    /// Build the in-memory description of a table with the given schema but no
+    /// file pages. Useful to plan or map a table before it is created.
+    pub fn from_schema(name: &str, fields: &[FieldSpec]) -> Result<Cd1Table> {
+        validate_field_specs(fields)?;
+        Cd1Table::parse(&table_description(name, 0, 0, fields))
     }
 
     fn parse(desc: &str) -> Result<Cd1Table> {
@@ -970,13 +1065,29 @@ impl Cd1Writer {
         Ok(())
     }
 
-    /// Create a new empty table called `name` and return its description.
-    ///
-    /// The table gets the default schema `_IDRREF B(16)`, `_MARKED L`,
-    /// `_VALUE NVC(100)` (row length 220, byte 0 is the row state marker), a
-    /// fresh data object and a fresh blob object. Duplicate names are
-    /// rejected case-insensitively, matching [`Cd1File::table`].
+    /// Create a new empty table called `name` with the default schema
+    /// `_IDRREF B(16)`, `_MARKED L`, `_VALUE NVC(100)` and return its
+    /// description. See [`Cd1Writer::create_table_with_schema`].
     pub fn create_table(&mut self, name: &str) -> Result<Cd1Table> {
+        self.create_table_with_schema(name, &default_field_specs())
+    }
+
+    /// Create a new empty table called `name` with the given field schema.
+    ///
+    /// The returned [`Cd1Table`] is the parsed description of the new table and
+    /// can be passed to [`Cd1Writer::write_row`] / [`Cd1Writer::write_table_rows`].
+    /// Every field keeps the row layout rules of existing tables (byte 0 is
+    /// the row state marker, fields follow in declaration order, a nullable
+    /// field starts with a one-byte NULL prefix).
+    ///
+    /// Duplicate table names are rejected case-insensitively, matching
+    /// [`Cd1File::table`]; field names must be non-empty, unique
+    /// case-insensitively and free of quotes/control characters.
+    pub fn create_table_with_schema(
+        &mut self,
+        name: &str,
+        fields: &[FieldSpec],
+    ) -> Result<Cd1Table> {
         if name.is_empty() {
             return Err(Cd1Error::BadValue("table name is empty".into()));
         }
@@ -986,6 +1097,7 @@ impl Cd1Writer {
                 name
             )));
         }
+        validate_field_specs(fields)?;
         let root = self.read_object(ROOT_OBJECT_PAGE as u32)?;
         let dir = read_blob_chain(&root, 1)?;
         if dir.len() < 36 {
@@ -1021,7 +1133,7 @@ impl Cd1Writer {
         let (data_page, blob_page) = (pages[0], pages[1]);
         self.init_object_page(data_page)?;
         self.init_object_page(blob_page)?;
-        let description = table_description(name, data_page, blob_page);
+        let description = table_description(name, data_page, blob_page, fields);
         descriptions.push(description.clone().into_bytes());
 
         let new_root = build_root_object(&root, &locale, &descriptions);
@@ -1167,12 +1279,28 @@ impl Cd1Writer {
     }
 }
 
-/// Description text of a newly created table. The schema is the writer's
-/// default: a 16-byte binary id, a marked flag and a 100-char variable text.
-fn table_description(name: &str, data_page: u32, blob_page: u32) -> String {
+/// Description text of a newly created table from its field schema.
+fn table_description(name: &str, data_page: u32, blob_page: u32, fields: &[FieldSpec]) -> String {
+    let field_lines: Vec<String> = fields
+        .iter()
+        .map(|f| {
+            format!(
+                "{{\"{}\",\"{}\",{}, {}, {}, \"{}\"}}",
+                f.name,
+                f.type_code(),
+                if f.null_exists { 1 } else { 0 },
+                f.length,
+                f.precision,
+                if f.case_sensitive { "CS" } else { "CI" }
+            )
+        })
+        .collect();
     format!(
-        "{{\"{}\",0,\n{{\"Fields\",\n{{\"_IDRREF\",\"B\",0,16,0,\"CS\"}},\n{{\"_MARKED\",\"L\",0,0,0,\"CS\"}},\n{{\"_VALUE\",\"NVC\",0,100,0,\"CI\"}}\n}},\n{{\"Indexes\"}},\n{{\"Recordlock\",\"0\"}},\n{{\"Files\",{}, {},0}}\n}}",
-        name, data_page, blob_page
+        "{{\"{}\",0,\n{{\"Fields\",\n{}}},\n{{\"Indexes\"}},\n{{\"Recordlock\",\"0\"}},\n{{\"Files\",{}, {},0}}\n}}",
+        name,
+        field_lines.join(",\n"),
+        data_page,
+        blob_page
     )
 }
 
@@ -2084,6 +2212,86 @@ mod tests {
             reloaded.value(&t, &rows[1], "_MARKED").unwrap(),
             Cd1Value::Bool(true)
         );
+    }
+
+    #[test]
+    fn create_table_with_schema_uses_custom_fields_and_layout() {
+        let file = open_test_file(&["_T1"]);
+        let mut w = Cd1Writer::new(&file);
+        let specs = vec![
+            FieldSpec::new("_PERIOD", FieldType::DateTime, 0, 0),
+            FieldSpec::new("_ACTIVE", FieldType::Bool, 0, 0),
+            FieldSpec::new("_FLD1RREF", FieldType::Binary, 16, 0),
+            FieldSpec::new("_FLD2", FieldType::Numeric, 15, 2),
+            FieldSpec::new("_VALUE", FieldType::TextVar, 10, 0).nullable(true),
+        ];
+        let table = w.create_table_with_schema("_REG", &specs).unwrap();
+        assert_eq!(table.name, "_REG");
+        assert_eq!(table.fields.len(), 5);
+        assert_eq!(table.field("_FLD2").unwrap().ftype, FieldType::Numeric);
+        assert!(table.field("_VALUE").unwrap().null_exists);
+        // row state byte + DT(7) + L(1) + B(16) + N(15 -> 8) + nullable NVC(10)
+        assert_eq!(table.row_length, 1 + 7 + 1 + 16 + 8 + (1 + 10 * 2 + 2));
+
+        w.write_row(
+            &table,
+            &[
+                (
+                    "_PERIOD",
+                    Cd1Value::DateTime(DateTime {
+                        year: 2026,
+                        month: 12,
+                        day: 17,
+                        hour: 10,
+                        minute: 20,
+                        second: 30,
+                    }),
+                ),
+                ("_ACTIVE", Cd1Value::Bool(true)),
+                ("_FLD1RREF", Cd1Value::Binary(vec![7; 16])),
+                ("_FLD2", Cd1Value::Number(12.5)),
+                ("_VALUE", Cd1Value::Text("ok".into())),
+            ],
+        )
+        .unwrap();
+
+        let reloaded = Cd1File::from_bytes(w.bytes().to_vec()).unwrap();
+        let t = test_table(&reloaded, "_REG");
+        let rows = reloaded.table_rows(&t).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            reloaded.value(&t, &rows[0], "_FLD2").unwrap(),
+            Cd1Value::Number(12.5)
+        );
+        assert_eq!(
+            reloaded.value(&t, &rows[0], "_VALUE").unwrap(),
+            Cd1Value::Text("ok".into())
+        );
+        assert_eq!(
+            reloaded.value(&t, &rows[0], "_ACTIVE").unwrap(),
+            Cd1Value::Bool(true)
+        );
+    }
+
+    #[test]
+    fn create_table_with_schema_rejects_bad_fields_without_changes() {
+        let file = open_test_file(&["_T1"]);
+        let mut w = Cd1Writer::new(&file);
+        let duplicate = [
+            FieldSpec::new("_A", FieldType::Binary, 4, 0),
+            FieldSpec::new("_a", FieldType::Bool, 0, 0),
+        ];
+        assert!(w.create_table_with_schema("_X", &duplicate).is_err());
+        assert!(w
+            .create_table_with_schema("_X", &[FieldSpec::new("", FieldType::Bool, 0, 0)])
+            .is_err());
+        assert!(w
+            .create_table_with_schema(
+                "_X",
+                &[FieldSpec::new("bad\"name", FieldType::Bool, 0, 0)]
+            )
+            .is_err());
+        assert_eq!(w.bytes(), &file.data[..]);
     }
 
     #[test]

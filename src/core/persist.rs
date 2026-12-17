@@ -16,6 +16,7 @@ use crate::meta::loader::{
     SchemaField, SchemaTable, TabularSectionMapping,
 };
 use crate::meta::{AttributeRole, Configuration, MetadataObject, ObjectKind, TypeDef};
+use crate::storage::cd1::{FieldSpec, FieldType};
 use crate::storage::{
     Cd1Error, Cd1File, Cd1Row, Cd1Table, Cd1Value, Cd1Writer, DateTime,
 };
@@ -869,9 +870,11 @@ fn save_tabular(
 /// marked, mapped attributes), document tabular section lines
 /// (update/insert/delete), catalog item fields (code, description, marked,
 /// mapped attributes) including newly created items/documents, and the
-/// accumulation/information register tables that already exist in the
-/// infobase (`_AccumRg<id>`, `_AccumRgT<id>`, `_AccumRgTn<id>`, `_InfoRg<id>`).
-/// Register rows are derived from the `registers` and
+/// accumulation/information register main tables (`_AccumRg<id>`,
+/// `_InfoRg<id>`). A register main table that does not exist in the infobase is
+/// created from the register metadata before its movements are written; totals
+/// and turnover tables (`_AccumRgT<id>`, `_AccumRgTn<id>`) are only rewritten
+/// when they already exist. Register rows are derived from the `registers` and
 /// `information_registers` maps of [`Db`] and matched to physical tables
 /// through the same DBSCHEMA/DBNames metadata as catalogs/documents. Blobs,
 /// indexes and defragmentation are not rewritten (see `Cd1Writer` docs).
@@ -924,8 +927,15 @@ pub fn save_database_copy(
 // Accumulation registers have `_AccumRg<id>` (records), `_AccumRgT<id>`
 // (balance totals) and `_AccumRgTn<id>` (turnover totals); information
 // registers have `_InfoRg<id>`. The register object and its attributes are
-// located in DBSCHEMA/DBNames exactly like catalog/document fields, so only
-// tables that already exist in the infobase are read or written.
+// located in DBSCHEMA/DBNames exactly like catalog/document fields.
+//
+// A missing main table is planned from the register metadata and created with
+// `Cd1Writer::create_table_with_schema`: standard columns first (`_Period`,
+// `_Recorder`, `_LineNo`, `_Active`, `_RecordKind`), then `Fld<id>` attribute
+// columns (`_Fld<id>RREF` for references). The `<id>` is the DBNames id of the
+// attribute GUID when known, else the DBSCHEMA `Fld<id>` id, else the 1-based
+// attribute position. The table name comes from the `.si` mapping/DBSCHEMA when
+// known, else `_AccumRg<n>`/`_InfoRg<n>` by register order.
 //
 // Modeled decisions (see also `save_to_cd1`):
 // * a movement has no period of its own, so the accumulation-register period
@@ -936,7 +946,8 @@ pub fn save_database_copy(
 // * `_DimHash`, `_Splitter`, a composite registrar type column, the
 //   information-register `_Recorder`/`_LineNo` columns and the slice tables
 //   (`_InfoRgSL`/`_InfoRgSF`) are not maintained; totals/turnover tables are
-//   re-aggregated from the movements.
+//   re-aggregated from the movements and are never created (a register created
+//   on save therefore has no totals table until one is added elsewhere).
 
 #[derive(Debug, Clone)]
 struct RegisterColumnMapping {
@@ -966,6 +977,21 @@ struct RegisterMapping {
     columns: Vec<RegisterColumnMapping>,
     totals: Option<RegisterTotalsMapping>,
     turnovers: Option<RegisterTotalsMapping>,
+    /// Schema of the main table when it does not exist in the infobase yet.
+    /// `None` means the table is already there and is only rewritten.
+    create_schema: Option<Vec<FieldSpec>>,
+}
+
+/// Main register table planned from configuration metadata (used when the
+/// physical table is absent, or when no DBSCHEMA/.si mapping describes it).
+struct PlannedRegisterTable {
+    fields: Vec<FieldSpec>,
+    columns: Vec<RegisterColumnMapping>,
+    period_column: Option<String>,
+    recorder_column: Option<String>,
+    line_no_column: Option<String>,
+    active_column: Option<String>,
+    record_kind_column: Option<String>,
 }
 
 /// Physical column of a DBSCHEMA field (same candidates as the metadata
@@ -1071,6 +1097,164 @@ fn map_register_columns(
     out
 }
 
+/// Physical column for a register attribute field (`Fld<id>`): references use
+/// the `RREF` suffix, exactly like [`resolve_register_column`] expects.
+fn register_attribute_column(field_id: u32, is_ref: bool) -> String {
+    if is_ref {
+        format!("_FLD{}RREF", field_id)
+    } else {
+        format!("_FLD{}", field_id)
+    }
+}
+
+/// 1CD field type/length for a register attribute.
+fn register_field_type(ty: &TypeDef, is_ref: bool) -> (FieldType, u32, u32) {
+    if is_ref {
+        return (FieldType::Binary, 16, 0);
+    }
+    match ty {
+        TypeDef::String { length } => (FieldType::TextVar, *length, 0),
+        TypeDef::Number { length, precision } => (FieldType::Numeric, *length, *precision),
+        TypeDef::Date => (FieldType::DateTime, 0, 0),
+        TypeDef::Boolean => (FieldType::Bool, 0, 0),
+        TypeDef::Ref { .. } => (FieldType::Binary, 16, 0),
+        // A heterogeneous value has no single 1CD column; store its 1C text
+        // form in a variable text field (modeled fallback).
+        TypeDef::Any => (FieldType::TextVar, 100, 0),
+    }
+}
+
+/// Role classification shared by mapping and planning: an explicit
+/// `Dimension`/`Resource` role wins; otherwise a non-numeric attribute is a
+/// dimension and a numeric one a resource (see [`AttributeRole`]).
+fn attribute_is_dimension(attr: &crate::meta::Attribute) -> bool {
+    match attr.role {
+        AttributeRole::Dimension => true,
+        AttributeRole::Resource => false,
+        AttributeRole::Attribute => !matches!(attr.ty, TypeDef::Number { .. }),
+    }
+}
+
+/// Plan the main table of a register from its metadata.
+///
+/// Standard columns come first (period, registrar, line number, active,
+/// record kind) and attributes follow as `Fld<id>` columns. The `<id>` is the
+/// `DBNames` id of the attribute GUID when known, else the matching DBSCHEMA
+/// `Fld<id>` id, else the 1-based attribute position; references become
+/// `_Fld<id>RREF`.
+fn plan_register_table(
+    object: &MetadataObject,
+    schema_table: Option<&SchemaTable>,
+    guid_info: Option<&ConfigObjectGuid>,
+    db_names: &[DbNameEntry],
+) -> PlannedRegisterTable {
+    let is_accumulation = object.kind == ObjectKind::AccumulationRegister;
+    let schema_has_period = schema_table
+        .map(|st| {
+            st.fields
+                .iter()
+                .any(|f| f.name.eq_ignore_ascii_case("Period"))
+        })
+        .unwrap_or(false);
+    let mut fields = Vec::new();
+    let period_column = if is_accumulation || object.periodic || schema_has_period {
+        fields.push(FieldSpec::new("_PERIOD", FieldType::DateTime, 0, 0));
+        Some("_PERIOD".to_string())
+    } else {
+        None
+    };
+    let recorder_column = if is_accumulation {
+        fields.push(FieldSpec::new("_RECORDER", FieldType::Binary, 16, 0));
+        Some("_RECORDER".to_string())
+    } else {
+        None
+    };
+    let line_no_column = if is_accumulation {
+        fields.push(FieldSpec::new("_LINENO", FieldType::Numeric, 9, 0));
+        Some("_LINENO".to_string())
+    } else {
+        None
+    };
+    fields.push(FieldSpec::new("_ACTIVE", FieldType::Bool, 0, 0));
+    let active_column = Some("_ACTIVE".to_string());
+    let record_kind_column = if is_accumulation {
+        fields.push(FieldSpec::new("_RECORDKIND", FieldType::Numeric, 1, 0));
+        Some("_RECORDKIND".to_string())
+    } else {
+        None
+    };
+
+    // DBSCHEMA Fld ids in declaration order, used when DBNames has no entry.
+    let schema_field_ids: Vec<u32> = schema_table
+        .map(|st| {
+            st.fields
+                .iter()
+                .filter_map(|f| {
+                    f.name
+                        .to_ascii_lowercase()
+                        .strip_prefix("fld")
+                        .and_then(|n| n.parse::<u32>().ok())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut used_ids = Vec::new();
+    let mut columns = Vec::new();
+    for (i, attr) in object.attributes.iter().enumerate() {
+        let guid_id = guid_info
+            .and_then(|g| {
+                g.attributes
+                    .iter()
+                    .find(|a| a.name == attr.name)
+                    .or_else(|| g.attributes.get(i))
+            })
+            .and_then(|a| {
+                db_names.iter().find(|e| {
+                    e.name.eq_ignore_ascii_case("Fld") && e.guid.eq_ignore_ascii_case(&a.guid)
+                })
+            })
+            .map(|e| e.id);
+        let mut field_id = guid_id
+            .or_else(|| schema_field_ids.get(i).copied())
+            .unwrap_or((i + 1) as u32);
+        while used_ids.contains(&field_id) {
+            field_id += 1;
+        }
+        used_ids.push(field_id);
+
+        let schema_field = schema_table.and_then(|st| {
+            st.fields
+                .iter()
+                .find(|f| f.name.eq_ignore_ascii_case(&format!("Fld{}", field_id)))
+        });
+        let is_ref = matches!(attr.ty, TypeDef::Ref { .. })
+            || schema_field
+                .map(|f| f.types.iter().any(|t| t.code.eq_ignore_ascii_case("R")))
+                .unwrap_or(false);
+        let column = register_attribute_column(field_id, is_ref);
+        let (ftype, length, precision) = register_field_type(&attr.ty, is_ref);
+        fields.push(FieldSpec::new(column.clone(), ftype, length, precision));
+        columns.push(RegisterColumnMapping {
+            attribute_name: attr.name.clone(),
+            physical_column: column,
+            ty: attr.ty.clone(),
+            is_dimension: attribute_is_dimension(attr),
+        });
+    }
+
+    PlannedRegisterTable {
+        fields,
+        columns,
+        period_column,
+        recorder_column,
+        line_no_column,
+        active_column,
+        record_kind_column,
+    }
+}
+
+
 fn map_totals_table(
     file: &Cd1File,
     schema: &DbSchema,
@@ -1093,16 +1277,17 @@ fn map_totals_table(
 }
 
 /// Locate the physical tables of accumulation/information registers from the
-/// `*.si` name mappings, DBSCHEMA and DBNames. Missing metadata or tables are
-/// skipped: the registers simply are not written (best effort, documents keep
-/// working).
+/// `*.si` name mappings, DBSCHEMA and DBNames.
+///
+/// When a register has no physical table (or no metadata describes it yet),
+/// the mapping is planned from the register metadata instead: the table name
+/// comes from `.si`/DBSCHEMA when known, else `_AccumRg<n>`/`_InfoRg<n>` by
+/// register order, and the columns follow the standard `Fld<id>` convention.
+/// The table itself is created on save (see [`save_registers`]).
 fn derive_register_mappings(file: &Cd1File, config: &Configuration) -> Vec<RegisterMapping> {
-    let Ok(schema_text) = load_dbschema(file) else {
-        return Vec::new();
-    };
-    let Ok(schema) = parse_db_schema(&schema_text) else {
-        return Vec::new();
-    };
+    let schema = load_dbschema(file)
+        .ok()
+        .and_then(|text| parse_db_schema(&text).ok());
     let params = load_params(file).unwrap_or_default();
     let mut name_mappings = Vec::new();
     for param in &params {
@@ -1124,54 +1309,139 @@ fn derive_register_mappings(file: &Cd1File, config: &Configuration) -> Vec<Regis
     let config_guids = load_config_object_guids(file).unwrap_or_default();
 
     let mut out = Vec::new();
+    let mut accum_index = 0usize;
+    let mut info_index = 0usize;
     for object in &config.objects {
         let prefix = match object.kind {
             ObjectKind::AccumulationRegister => "AccumulationRegister",
             ObjectKind::InformationRegister => "InformationRegister",
             _ => continue,
         };
-        let Some(mapping) = name_mappings
+        let mapping = name_mappings
             .iter()
-            .find(|m| m.kind == prefix && m.name == object.name)
-        else {
-            continue;
-        };
-        let Some(schema_table) = schema.table(&mapping.table_name) else {
-            continue;
-        };
-        let Some(file_table) = file.table(&schema_table.physical_name()) else {
-            continue;
-        };
+            .find(|m| m.kind == prefix && m.name == object.name);
+        let schema_table = mapping.and_then(|m| {
+            schema
+                .as_ref()
+                .and_then(|s| s.table(&m.table_name))
+        });
         let guid_info = config_guids.iter().find(|g| g.object_name == object.name);
-        let columns = map_register_columns(file_table, schema_table, object, guid_info, &db_names);
+
+        // Existing table with full metadata: the original path.
+        if let (Some(mapping), Some(schema_table)) = (mapping, schema_table) {
+            if let Some(file_table) = file.table(&schema_table.physical_name()) {
+                let columns =
+                    map_register_columns(file_table, schema_table, object, guid_info, &db_names);
+                let mut register = RegisterMapping {
+                    object_name: object.name.clone(),
+                    kind: object.kind.clone(),
+                    physical_table: file_table.name.clone(),
+                    period_column: map_special_field(file_table, schema_table, "Period"),
+                    recorder_column: map_special_field(file_table, schema_table, "Recorder"),
+                    line_no_column: map_special_field(file_table, schema_table, "LineNo"),
+                    active_column: map_special_field(file_table, schema_table, "Active"),
+                    record_kind_column: map_special_field(file_table, schema_table, "RecordKind"),
+                    columns,
+                    totals: None,
+                    turnovers: None,
+                    create_schema: None,
+                };
+                if object.kind == ObjectKind::AccumulationRegister {
+                    register.totals = map_totals_table(
+                        file,
+                        schema.as_ref().unwrap(),
+                        mapping.table_id,
+                        "AccumRgT",
+                        &register.columns,
+                    );
+                    register.turnovers = map_totals_table(
+                        file,
+                        schema.as_ref().unwrap(),
+                        mapping.table_id,
+                        "AccumRgTn",
+                        &register.columns,
+                    );
+                }
+                out.push(register);
+                continue;
+            }
+        }
+
+        // Missing table (or missing metadata): plan it from the register.
+        let index = match object.kind {
+            ObjectKind::AccumulationRegister => {
+                let i = accum_index;
+                accum_index += 1;
+                i
+            }
+            _ => {
+                let i = info_index;
+                info_index += 1;
+                i
+            }
+        };
+        let physical_table = if let Some(st) = schema_table {
+            st.physical_name()
+        } else if let Some(m) = mapping {
+            format!("_{}", m.table_name)
+        } else if object.kind == ObjectKind::AccumulationRegister {
+            format!("_AccumRg{}", index + 1)
+        } else {
+            format!("_InfoRg{}", index + 1)
+        };
+        let planned = plan_register_table(object, schema_table, guid_info, &db_names);
+        let file_table = file.table(&physical_table);
+        let table_handle = match file_table {
+            Some(t) => t.clone(),
+            None => match Cd1Table::from_schema(&physical_table, &planned.fields) {
+                Ok(t) => t,
+                Err(_) => continue,
+            },
+        };
+        let keep_column = |column: &Option<String>| {
+            column
+                .as_ref()
+                .filter(|c| table_handle.field(c).is_some())
+                .cloned()
+        };
+        let columns: Vec<RegisterColumnMapping> = planned
+            .columns
+            .into_iter()
+            .filter(|c| table_handle.field(&c.physical_column).is_some())
+            .collect();
         let mut register = RegisterMapping {
             object_name: object.name.clone(),
             kind: object.kind.clone(),
-            physical_table: file_table.name.clone(),
-            period_column: map_special_field(file_table, schema_table, "Period"),
-            recorder_column: map_special_field(file_table, schema_table, "Recorder"),
-            line_no_column: map_special_field(file_table, schema_table, "LineNo"),
-            active_column: map_special_field(file_table, schema_table, "Active"),
-            record_kind_column: map_special_field(file_table, schema_table, "RecordKind"),
+            physical_table,
+            period_column: keep_column(&planned.period_column),
+            recorder_column: keep_column(&planned.recorder_column),
+            line_no_column: keep_column(&planned.line_no_column),
+            active_column: keep_column(&planned.active_column),
+            record_kind_column: keep_column(&planned.record_kind_column),
             columns,
             totals: None,
             turnovers: None,
+            create_schema: file_table.is_none().then_some(planned.fields),
         };
         if object.kind == ObjectKind::AccumulationRegister {
-            register.totals = map_totals_table(
-                file,
-                &schema,
-                mapping.table_id,
-                "AccumRgT",
-                &register.columns,
-            );
-            register.turnovers = map_totals_table(
-                file,
-                &schema,
-                mapping.table_id,
-                "AccumRgTn",
-                &register.columns,
-            );
+            if let (Some(schema), Some(table_id)) =
+                (schema.as_ref(), mapping.map(|m| m.table_id))
+            {
+                register.totals = map_totals_table(
+                    file,
+                    schema,
+                    table_id,
+                    "AccumRgT",
+                    &register.columns,
+                );
+                register.turnovers = map_totals_table(
+                    file,
+                    schema,
+                    table_id,
+                    "AccumRgTn",
+                    &register.columns,
+                );
+            }
         }
         out.push(register);
     }
@@ -1201,6 +1471,21 @@ fn save_registers(
         }
     }
     Ok(())
+}
+
+/// Table of a register: create it from the planned schema when the infobase
+/// has no physical table yet, otherwise use the existing one.
+fn register_table(
+    file: &Cd1File,
+    writer: &mut Cd1Writer,
+    map: &RegisterMapping,
+) -> Result<Cd1Table, DbError> {
+    match &map.create_schema {
+        Some(schema) => writer
+            .create_table_with_schema(&map.physical_table, schema)
+            .map_err(|e| storage_err(&format!("creating table {}", map.physical_table), e)),
+        None => find_table(file, &map.physical_table).cloned(),
+    }
 }
 
 fn registrar_period(db: &Db, registrar: &Ref) -> Option<String> {
@@ -1261,7 +1546,8 @@ fn save_accumulation_register(
     db: &Db,
     ref_ids: &HashMap<String, HashMap<String, Vec<u8>>>,
 ) -> Result<(), DbError> {
-    let table = find_table(file, &map.physical_table)?;
+    let table = register_table(file, writer, map)?;
+    let table = &table;
     let mut rows = writer
         .table_rows(table)
         .map_err(|e| storage_err(&format!("table {}", table.name), e))?;
@@ -1460,7 +1746,8 @@ fn save_information_register(
     records: &[InformationRecord],
     ref_ids: &HashMap<String, HashMap<String, Vec<u8>>>,
 ) -> Result<(), DbError> {
-    let table = find_table(file, &map.physical_table)?;
+    let table = register_table(file, writer, map)?;
+    let table = &table;
     let mut rows = writer
         .table_rows(table)
         .map_err(|e| storage_err(&format!("table {}", table.name), e))?;
@@ -1532,7 +1819,9 @@ fn load_registers(
     ref_maps: &HashMap<String, HashMap<Vec<u8>, String>>,
 ) -> Result<(), DbError> {
     for map in mappings {
-        let table = find_table(file, &map.physical_table)?;
+        let Some(table) = file.table(&map.physical_table) else {
+            continue;
+        };
         let rows = non_empty_rows(file, table)?;
         match &map.kind {
             ObjectKind::AccumulationRegister => {
@@ -2509,6 +2798,7 @@ mod tests {
                 columns,
             }),
             turnovers: None,
+            create_schema: None,
         }
     }
 
@@ -2755,6 +3045,7 @@ mod tests {
             ],
             totals: None,
             turnovers: None,
+            create_schema: None,
         };
         let mut writer = Cd1Writer::new(&file);
         save_registers(&file, &mut writer, &db, std::slice::from_ref(&mapping), &HashMap::new()).unwrap();
@@ -2866,6 +3157,227 @@ mod tests {
             });
         save_to_cd1(&db, &file, &target).unwrap();
         assert!(Cd1File::open(&target).is_ok());
+    }
+
+    #[test]
+    fn missing_register_table_is_created_and_movements_reload() {
+        let Some((_dir, source_path)) = copy_real_infobase("register-create") else {
+            return;
+        };
+        let target = source_path.with_file_name("target.1CD");
+        let file = Cd1File::open(&source_path).unwrap();
+        let (db, item, number, _doc_id, _item_id) = posted_db();
+        assert!(file.table("_AccumRg1").is_none(), "source has no register table");
+
+        save_to_cd1(&db, &file, &target).unwrap();
+
+        let saved = Cd1File::open(&target).unwrap();
+        let table = saved.table("_AccumRg1").expect("register table was created");
+        // Standard columns the reader expects plus Fld<id> attribute columns.
+        for column in [
+            "_PERIOD",
+            "_RECORDER",
+            "_LINENO",
+            "_ACTIVE",
+            "_RECORDKIND",
+            "_FLD1RREF",
+            "_FLD2",
+        ] {
+            assert!(table.field(column).is_some(), "missing column {}", column);
+        }
+        let rows = non_empty_rows_of(&saved, "_AccumRg1");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            saved.value(table, &rows[0], "_FLD2").unwrap(),
+            Cd1Value::Number(2.0)
+        );
+        match saved.value(table, &rows[0], "_FLD1RREF").unwrap() {
+            Cd1Value::Binary(bytes) => {
+                assert_eq!(bytes.len(), 16);
+                assert!(bytes.iter().any(|&b| b != 0), "dimension reference is empty");
+            }
+            other => panic!("expected binary dimension, got {:?}", other),
+        }
+
+        // The base's own CONFIG has no register, but it still loads.
+        let (_config, reloaded) = load_from_cd1(&saved).unwrap();
+        assert!(reloaded.document("Заказы", &number).is_some());
+
+        // The demo configuration knows the register: the same saved file
+        // reloads it with the movement (registrar, dimension, resource).
+        let demo = crate::meta::demo::demo_configuration();
+        let reloaded = load_demo(&saved, &demo).unwrap();
+        let movements = reloaded.register_movements("ОстаткиТоваров");
+        assert_eq!(movements.len(), 1);
+        assert_eq!(movements[0].registrar, Ref::new("Заказы", &number));
+        assert_eq!(
+            movements[0].dims.get("Номенклатура"),
+            Some(&Value::Ref(item))
+        );
+        assert_eq!(movements[0].resources.get("Количество"), Some(&2.0));
+    }
+
+    #[test]
+    fn creating_a_register_table_twice_does_not_duplicate_it() {
+        let Some((_dir, source_path)) = copy_real_infobase("register-idempotent-create") else {
+            return;
+        };
+        let first = source_path.with_file_name("first.1CD");
+        let second = source_path.with_file_name("second.1CD");
+        let file = Cd1File::open(&source_path).unwrap();
+        let (db, _item, _number, _doc_id, _item_id) = posted_db();
+        save_to_cd1(&db, &file, &first).unwrap();
+
+        let first_file = Cd1File::open(&first).unwrap();
+        save_to_cd1(&db, &first_file, &second).unwrap();
+        let second_file = Cd1File::open(&second).unwrap();
+
+        assert_eq!(
+            second_file
+                .tables
+                .iter()
+                .filter(|t| t.name.eq_ignore_ascii_case("_AccumRg1"))
+                .count(),
+            1,
+            "the second save must reuse the created table"
+        );
+        let first_rows = non_empty_rows_of(&first_file, "_AccumRg1");
+        let second_rows = non_empty_rows_of(&second_file, "_AccumRg1");
+        assert_eq!(first_rows.len(), second_rows.len());
+        for (a, b) in first_rows.iter().zip(second_rows.iter()) {
+            assert_eq!(a.bytes, b.bytes);
+        }
+    }
+
+    #[test]
+    fn existing_register_table_is_reused_and_other_tables_are_untouched() {
+        let (_dir, _source_path, file) = open_test_file(accumulation_tables());
+        let target_dir = TempDir::new("register-existing");
+        let target = target_dir.0.join("target.1CD");
+        let (db, item, number, doc_id, item_id) = posted_db();
+        save_registers_to(
+            &db,
+            &file,
+            &target,
+            &register_mapping(),
+            &ref_ids_for(&item, &number, &doc_id, &item_id),
+        );
+
+        let saved = Cd1File::open(&target).unwrap();
+        assert_eq!(saved.tables.len(), file.tables.len());
+        assert_eq!(
+            saved
+                .tables
+                .iter()
+                .filter(|t| t.name == "_AccumRg1")
+                .count(),
+            1
+        );
+        assert!(saved.table("_AccumRgT1").is_some());
+    }
+
+    #[test]
+    fn creating_a_register_table_does_not_modify_the_source_file() {
+        let Some((_dir, source_path)) = copy_real_infobase("register-create-source") else {
+            return;
+        };
+        let before = std::fs::read(&source_path).unwrap();
+        let target = source_path.with_file_name("target.1CD");
+        let file = Cd1File::open(&source_path).unwrap();
+        let (db, _item, _number, _doc_id, _item_id) = posted_db();
+        save_to_cd1(&db, &file, &target).unwrap();
+        assert_eq!(std::fs::read(&source_path).unwrap(), before);
+        assert!(Cd1File::open(&target).unwrap().table("_AccumRg1").is_some());
+    }
+
+    #[test]
+    fn posted_document_and_created_movements_both_survive() {
+        let Some((_dir, source_path)) = copy_real_infobase("register-posted") else {
+            return;
+        };
+        let target = source_path.with_file_name("target.1CD");
+        let file = Cd1File::open(&source_path).unwrap();
+        let (db, _item, number, _doc_id, _item_id) = posted_db();
+        assert!(db.document("Заказы", &number).unwrap().posted);
+        save_to_cd1(&db, &file, &target).unwrap();
+
+        let saved = Cd1File::open(&target).unwrap();
+        let (_config, reloaded) = load_from_cd1(&saved).unwrap();
+        assert!(reloaded.document("Заказы", &number).unwrap().posted);
+        let demo_reload =
+            load_demo(&saved, &crate::meta::demo::demo_configuration()).unwrap();
+        assert_eq!(demo_reload.register_movements("ОстаткиТоваров").len(), 1);
+    }
+
+    #[test]
+    fn register_without_movements_gets_an_empty_table() {
+        let Some((_dir, source_path)) = copy_real_infobase("register-empty-create") else {
+            return;
+        };
+        let target = source_path.with_file_name("target.1CD");
+        let file = Cd1File::open(&source_path).unwrap();
+        let db = Db::new(crate::meta::demo::demo_configuration());
+        assert!(db.register_movements("ОстаткиТоваров").is_empty());
+        save_to_cd1(&db, &file, &target).unwrap();
+
+        let saved = Cd1File::open(&target).unwrap();
+        let table = saved.table("_AccumRg1").expect("empty register table");
+        assert!(saved.table_rows(table).unwrap().iter().all(|r| r.is_empty()));
+    }
+
+    #[test]
+    fn information_register_table_is_created_and_reloads() {
+        let Some((_dir, source_path)) = copy_real_infobase("info-register-create") else {
+            return;
+        };
+        let target = source_path.with_file_name("target.1CD");
+        let file = Cd1File::open(&source_path).unwrap();
+        let mut config = crate::meta::demo::demo_configuration();
+        config.objects.push(crate::meta::demo::demo_information_register());
+        let mut db = Db::new(config.clone());
+        db.write_information_record(
+            "КурсыВалют",
+            InformationRecord {
+                period: Some("01.02.2026 12:30:00".into()),
+                dims: BTreeMap::from([("Валюта".into(), Value::String("USD".into()))]),
+                resources: BTreeMap::from([("Курс".into(), Value::Number(90.5))]),
+            },
+        )
+        .unwrap();
+        save_to_cd1(&db, &file, &target).unwrap();
+
+        let saved = Cd1File::open(&target).unwrap();
+        let table = saved.table("_InfoRg1").expect("information register table");
+        assert!(table.field("_PERIOD").is_some());
+        assert!(table.field("_FLD1").is_some());
+        assert!(table.field("_FLD2").is_some());
+        let reloaded = load_demo(&saved, &config).unwrap();
+        let records = reloaded.information_records("КурсыВалют");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].period.as_deref(), Some("01.02.2026 12:30:00"));
+        assert_eq!(
+            records[0].dims.get("Валюта"),
+            Some(&Value::String("USD".into()))
+        );
+        assert_eq!(records[0].resources.get("Курс"), Some(&Value::Number(90.5)));
+    }
+
+    #[test]
+    fn totals_tables_are_not_created_for_a_missing_register() {
+        let Some((_dir, source_path)) = copy_real_infobase("register-no-totals") else {
+            return;
+        };
+        let target = source_path.with_file_name("target.1CD");
+        let file = Cd1File::open(&source_path).unwrap();
+        let (db, _item, _number, _doc_id, _item_id) = posted_db();
+        save_to_cd1(&db, &file, &target).unwrap();
+
+        let saved = Cd1File::open(&target).unwrap();
+        assert!(saved.table("_AccumRg1").is_some());
+        // Modeled limitation: totals/turnover tables are derived data and are
+        // only rewritten when they already exist in the infobase.
+        assert!(saved.table("_AccumRgT1").is_none());
+        assert!(saved.table("_AccumRgTn1").is_none());
     }
 
     #[test]
