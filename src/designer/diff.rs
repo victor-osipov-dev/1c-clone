@@ -259,6 +259,23 @@ fn diff_object(old: &meta::MetadataObject, new: &meta::MetadataObject, diff: &mu
         };
         diff.changed_objects.push(DiffEntry::object(&new.name, detail));
     }
+    if old.number_length != new.number_length {
+        diff.changed_objects.push(DiffEntry::object(
+            &new.name,
+            format!(
+                "длина номера: {} -> {}",
+                old.number_length, new.number_length
+            ),
+        ));
+    }
+    if old.number_auto != new.number_auto {
+        let detail = if new.number_auto {
+            "автонумерация включена"
+        } else {
+            "автонумерация выключена"
+        };
+        diff.changed_objects.push(DiffEntry::object(&new.name, detail));
+    }
     for form in &old.forms {
         match new.forms.iter().find(|f| f.name == form.name) {
             None => diff.changed_objects.push(DiffEntry::object(
@@ -628,6 +645,18 @@ mod tests {
         assert_eq!(entry.object, "Номенклатура");
         assert_eq!(entry.attribute.as_deref(), Some("Наименование"));
         assert!(entry.detail.contains("тип:"), "{}", entry.detail);
+    }
+
+    #[test]
+    fn number_length_change_is_reported() {
+        let config = base_model().to_configuration();
+        let mut model = base_model();
+        model.set_document_number_length("Заказы", 9).unwrap();
+        let diff = diff_model_against_configuration(&model, &config);
+        assert_eq!(diff.changed_objects.len(), 1);
+        assert_eq!(diff.changed_objects[0].object, "Заказы");
+        assert_eq!(diff.changed_objects[0].detail, "длина номера: 0 -> 9");
+        assert!(!diff.has_destructive_changes(&Db::new(config)));
     }
 
     #[test]

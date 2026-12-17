@@ -18,6 +18,7 @@
 //! synonym Клон 1С
 //! catalog Номенклатура
 //!   synonym Номенклатура
+//!   code_length 9
 //!   module &НаКлиенте\\nПроцедура Тест()\\nКонецПроцедуры
 //!   attribute Наименование
 //!     synonym Наименование
@@ -34,6 +35,9 @@
 //! document Заказы
 //!   synonym Заказы
 //!   posting true
+//!   number_length 9
+//!   number_auto true
+//!   number_periodicity none
 //!   tabular Товары
 //!     synonym Товары
 //!     attribute Номенклатура
@@ -62,7 +66,17 @@
 //! and `\r` escapes. Blank lines and `#` comments are ignored. Order of
 //! objects, attributes, tabular sections, forms and form elements is preserved.
 //! Files saved before forms and modules existed still load: those sections are
-//! simply absent and default to empty.
+//! simply absent and default to empty. The same holds for the numbering lines
+//! (`code_length`, `number_length`, `number_auto`, `number_periodicity`): an
+//! old file without them loads with a length of 0 (platform default),
+//! automatic numbering off and non-periodic numbering.
+//!
+//! # Numbering
+//!
+//! `number_length`/`code_length` are digit/character counts, `0` meaning the
+//! platform default. `number_periodicity` uses the 1C numerator periodicity
+//! values: `none` (`Непериодический`), `year` (`Год`), `quarter` (`Квартал`),
+//! `month` (`Месяц`) and `day` (`День`).
 
 use std::fmt;
 use std::path::Path;
@@ -191,6 +205,39 @@ pub struct CatalogDef {
     pub attributes: Vec<AttrDef>,
     pub tabular_sections: Vec<TabularDef>,
     pub forms: Vec<FormDef>,
+    /// Code length in characters; `0` means the platform default.
+    ///
+    /// `meta::MetadataObject` has a single `number_length` field shared by all
+    /// object kinds, so for a catalog it carries the code length and is
+    /// imported/exported through this field.
+    pub code_length: usize,
+}
+
+/// Periodicity of document numbering.
+///
+/// Mirrors 1C's numerator periodicity; the designer text format uses the
+/// tokens in parentheses:
+///
+/// | 1C value          | text       |
+/// |-------------------|------------|
+/// | `Непериодический` | `none`     |
+/// | `Год`             | `year`     |
+/// | `Квартал`         | `quarter`  |
+/// | `Месяц`           | `month`    |
+/// | `День`            | `day`      |
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NumberPeriodicity {
+    /// No period in the number (1C `Непериодический`).
+    #[default]
+    NonPeriodic,
+    /// Number restarts every year (1C `Год`).
+    Year,
+    /// Number restarts every quarter (1C `Квартал`).
+    Quarter,
+    /// Number restarts every month (1C `Месяц`).
+    Month,
+    /// Number restarts every day (1C `День`).
+    Day,
 }
 
 /// Document definition in the editable model.
@@ -205,7 +252,19 @@ pub struct DocumentDef {
     pub forms: Vec<FormDef>,
     /// Posting is allowed for this document.
     pub posting: bool,
+    /// Number length in digits; `0` means the platform default.
+    pub number_length: usize,
+    /// Numbers are assigned automatically on write.
+    pub number_auto: bool,
+    /// Periodicity of the numbering.
+    pub number_periodicity: NumberPeriodicity,
 }
+
+/// Largest accepted code/number length (`0` means the platform default).
+///
+/// This is a sanity bound for the editing API and the text parser, not a 1C
+/// limit: the real infobase may store a wider number field.
+pub const MAX_NUMBER_LENGTH: usize = 32;
 
 /// Kind of an accumulation register.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -318,6 +377,7 @@ pub enum ModelError {
     EmptyName,
     DuplicateName { kind: &'static str, name: String },
     NotFound { kind: &'static str, name: String },
+    InvalidValue { field: &'static str, value: String },
 }
 
 impl ModelError {
@@ -343,6 +403,9 @@ impl fmt::Display for ModelError {
                 write!(f, "duplicate {} name '{}'", kind, name)
             }
             ModelError::NotFound { kind, name } => write!(f, "{} '{}' not found", kind, name),
+            ModelError::InvalidValue { field, value } => {
+                write!(f, "invalid {} '{}'", field, value)
+            }
         }
     }
 }
@@ -426,6 +489,17 @@ fn register_field_kind(resource: bool) -> &'static str {
 fn check_name(name: &str) -> Result<(), ModelError> {
     if name.trim().is_empty() {
         Err(ModelError::EmptyName)
+    } else {
+        Ok(())
+    }
+}
+
+fn check_number_length(field: &'static str, length: usize) -> Result<(), ModelError> {
+    if length > MAX_NUMBER_LENGTH {
+        Err(ModelError::InvalidValue {
+            field,
+            value: length.to_string(),
+        })
     } else {
         Ok(())
     }
@@ -570,6 +644,7 @@ impl ConfigModel {
             attributes: Vec::new(),
             tabular_sections: Vec::new(),
             forms: Vec::new(),
+            code_length: 0,
         });
         Ok(())
     }
@@ -624,6 +699,9 @@ impl ConfigModel {
             tabular_sections: Vec::new(),
             forms: Vec::new(),
             posting: false,
+            number_length: 0,
+            number_auto: false,
+            number_periodicity: NumberPeriodicity::NonPeriodic,
         });
         Ok(())
     }
@@ -665,6 +743,68 @@ impl ConfigModel {
             .find(|d| d.name == name)
             .ok_or_else(|| ModelError::not_found("document", name))?;
         doc.posting = posting;
+        Ok(())
+    }
+
+    /// Set the number length of a document (`0` = platform default).
+    pub fn set_document_number_length(
+        &mut self,
+        name: &str,
+        length: usize,
+    ) -> Result<(), ModelError> {
+        check_number_length("number length", length)?;
+        let doc = self
+            .documents
+            .iter_mut()
+            .find(|d| d.name == name)
+            .ok_or_else(|| ModelError::not_found("document", name))?;
+        doc.number_length = length;
+        Ok(())
+    }
+
+    /// Set whether a document is numbered automatically on write.
+    pub fn set_document_number_auto(
+        &mut self,
+        name: &str,
+        auto: bool,
+    ) -> Result<(), ModelError> {
+        let doc = self
+            .documents
+            .iter_mut()
+            .find(|d| d.name == name)
+            .ok_or_else(|| ModelError::not_found("document", name))?;
+        doc.number_auto = auto;
+        Ok(())
+    }
+
+    /// Set the numbering periodicity of a document.
+    pub fn set_document_number_periodicity(
+        &mut self,
+        name: &str,
+        periodicity: NumberPeriodicity,
+    ) -> Result<(), ModelError> {
+        let doc = self
+            .documents
+            .iter_mut()
+            .find(|d| d.name == name)
+            .ok_or_else(|| ModelError::not_found("document", name))?;
+        doc.number_periodicity = periodicity;
+        Ok(())
+    }
+
+    /// Set the code length of a catalog (`0` = platform default).
+    pub fn set_catalog_code_length(
+        &mut self,
+        name: &str,
+        length: usize,
+    ) -> Result<(), ModelError> {
+        check_number_length("code length", length)?;
+        let catalog = self
+            .catalogs
+            .iter_mut()
+            .find(|c| c.name == name)
+            .ok_or_else(|| ModelError::not_found("catalog", name))?;
+        catalog.code_length = length;
         Ok(())
     }
 
@@ -1352,10 +1492,13 @@ impl ConfigModel {
     /// are imported. Register attributes become dimensions/resources (see
     /// [`register_fields_from_meta`]); an accumulation register's kind cannot be
     /// recovered and defaults to [`AccKind::Balances`], and register forms,
-    /// modules and tabular sections are dropped. Within an object the
-    /// following `meta` fields are dropped: attribute `role`, `number_length`,
-    /// `number_auto`, `periodic`, and string lengths / number lengths (see
-    /// [`TypeDef`]). `meta::FormMeta` only carries a form name and kind, so an
+    /// modules and tabular sections are dropped. Document `number_length` and
+    /// `number_auto` and catalog `number_length` (as the code length) are kept;
+    /// the numbering periodicity is not in `meta` and defaults to
+    /// [`NumberPeriodicity::NonPeriodic`]. Within an object the following
+    /// `meta` fields are dropped: attribute `role`, `periodic`, and string
+    /// lengths / number lengths (see [`TypeDef`]). `meta::FormMeta` only
+    /// carries a form name and kind, so an
     /// imported form gets an empty synonym, module and element list; the
     /// configuration `version` and `subsystems` are not modeled either.
     pub fn from_configuration(config: &meta::Configuration) -> ConfigModel {
@@ -1376,6 +1519,7 @@ impl ConfigModel {
                     attributes,
                     tabular_sections,
                     forms,
+                    code_length: object.number_length as usize,
                 }),
                 ObjectKind::Document => model.documents.push(DocumentDef {
                     name: object.name.clone(),
@@ -1385,6 +1529,10 @@ impl ConfigModel {
                     tabular_sections,
                     forms,
                     posting: object.posting,
+                    number_length: object.number_length as usize,
+                    number_auto: object.number_auto,
+                    // `meta::MetadataObject` has no numbering periodicity.
+                    number_periodicity: NumberPeriodicity::NonPeriodic,
                 }),
                 ObjectKind::AccumulationRegister => {
                     let (dimensions, resources) = register_fields_from_meta(&object.attributes);
@@ -1423,7 +1571,9 @@ impl ConfigModel {
     /// interleaving; the accumulation kind is dropped because
     /// `meta::MetadataObject` has no field for it. `version`
     /// and `subsystems` are empty, and object flags other than document
-    /// `posting` are reset to their defaults. Object modules and form names and
+    /// `posting`, `number_length`, `number_auto` and catalog `code_length`
+    /// (exported as `number_length`) are reset to their defaults. Object
+    /// modules and form names and
     /// kinds are exported; a form's synonym, module and elements cannot
     /// round-trip because `meta::FormMeta` has no fields for them, and
     /// [`FormKind::Other`] is mapped to the closest standard kind by name.
@@ -1443,7 +1593,7 @@ impl ConfigModel {
                 forms: catalog.forms.iter().map(form_to_meta).collect(),
                 module: catalog.module.clone(),
                 posting: false,
-                number_length: 0,
+                number_length: catalog.code_length as u32,
                 number_auto: false,
                 periodic: false,
             });
@@ -1462,8 +1612,8 @@ impl ConfigModel {
                 forms: document.forms.iter().map(form_to_meta).collect(),
                 module: document.module.clone(),
                 posting: document.posting,
-                number_length: 0,
-                number_auto: false,
+                number_length: document.number_length as u32,
+                number_auto: document.number_auto,
                 periodic: false,
             });
         }
@@ -1519,6 +1669,7 @@ impl ConfigModel {
         for catalog in &self.catalogs {
             out.push_str(&format!("catalog {}\n", escape(&catalog.name)));
             out.push_str(&format!("  synonym {}\n", escape(&catalog.synonym)));
+            out.push_str(&format!("  code_length {}\n", catalog.code_length));
             write_module(&mut out, "  ", &catalog.module);
             for attribute in &catalog.attributes {
                 write_attr(&mut out, "  ", attribute);
@@ -1534,6 +1685,12 @@ impl ConfigModel {
             out.push_str(&format!("document {}\n", escape(&document.name)));
             out.push_str(&format!("  synonym {}\n", escape(&document.synonym)));
             out.push_str(&format!("  posting {}\n", document.posting));
+            out.push_str(&format!("  number_length {}\n", document.number_length));
+            out.push_str(&format!("  number_auto {}\n", document.number_auto));
+            out.push_str(&format!(
+                "  number_periodicity {}\n",
+                number_periodicity_to_text(document.number_periodicity)
+            ));
             write_module(&mut out, "  ", &document.module);
             for attribute in &document.attributes {
                 write_attr(&mut out, "  ", attribute);
@@ -1806,6 +1963,43 @@ fn acc_kind_from_text(text: &str, line: usize) -> Result<AccKind, String> {
             format!("unknown accumulation register kind '{}'", text),
         )),
     }
+}
+
+fn number_periodicity_to_text(periodicity: NumberPeriodicity) -> &'static str {
+    match periodicity {
+        NumberPeriodicity::NonPeriodic => "none",
+        NumberPeriodicity::Year => "year",
+        NumberPeriodicity::Quarter => "quarter",
+        NumberPeriodicity::Month => "month",
+        NumberPeriodicity::Day => "day",
+    }
+}
+
+fn number_periodicity_from_text(text: &str, line: usize) -> Result<NumberPeriodicity, String> {
+    match text {
+        "none" => Ok(NumberPeriodicity::NonPeriodic),
+        "year" => Ok(NumberPeriodicity::Year),
+        "quarter" => Ok(NumberPeriodicity::Quarter),
+        "month" => Ok(NumberPeriodicity::Month),
+        "day" => Ok(NumberPeriodicity::Day),
+        _ => Err(line_error(
+            line,
+            format!("unknown number periodicity '{}'", text),
+        )),
+    }
+}
+
+fn parse_number_length(value: &str, line: usize) -> Result<usize, String> {
+    let length = value
+        .parse::<usize>()
+        .map_err(|_| line_error(line, format!("invalid length '{}'", value)))?;
+    if length > MAX_NUMBER_LENGTH {
+        return Err(line_error(
+            line,
+            format!("length {} exceeds the maximum {}", length, MAX_NUMBER_LENGTH),
+        ));
+    }
+    Ok(length)
 }
 
 fn write_accumulation_register(out: &mut String, register: &AccumulationRegisterDef) {
@@ -2161,6 +2355,10 @@ impl Parser {
             "resource" => self.push_register_field(value, line, true)?,
             "periodic" => self.set_periodic(value, line)?,
             "posting" => self.set_posting(value, line)?,
+            "number_length" => self.set_number_length(value, line)?,
+            "number_auto" => self.set_number_auto(value, line)?,
+            "number_periodicity" => self.set_number_periodicity(value, line)?,
+            "code_length" => self.set_code_length(value, line)?,
             "module" => self.set_module(value, line)?,
             "attribute" => self.push_attribute(value, line)?,
             "tabular" => self.push_tabular(value, line)?,
@@ -2254,6 +2452,7 @@ impl Parser {
                 attributes: Vec::new(),
                 tabular_sections: Vec::new(),
                 forms: Vec::new(),
+                code_length: 0,
             });
             self.model.catalogs.len() - 1
         } else {
@@ -2271,6 +2470,9 @@ impl Parser {
                 tabular_sections: Vec::new(),
                 forms: Vec::new(),
                 posting: false,
+                number_length: 0,
+                number_auto: false,
+                number_periodicity: NumberPeriodicity::NonPeriodic,
             });
             self.model.documents.len() - 1
         };
@@ -2405,6 +2607,74 @@ impl Parser {
             _ => Err(line_error(
                 line,
                 "'posting' is only allowed inside a document",
+            )),
+        }
+    }
+
+    fn set_number_length(&mut self, value: &str, line: usize) -> Result<(), String> {
+        let length = parse_number_length(value, line)?;
+        match self.ctx {
+            Ctx::Object {
+                catalog: false,
+                object,
+            } => {
+                self.model.documents[object].number_length = length;
+                Ok(())
+            }
+            _ => Err(line_error(
+                line,
+                "'number_length' is only allowed inside a document",
+            )),
+        }
+    }
+
+    fn set_number_auto(&mut self, value: &str, line: usize) -> Result<(), String> {
+        let auto = parse_bool(value, line)?;
+        match self.ctx {
+            Ctx::Object {
+                catalog: false,
+                object,
+            } => {
+                self.model.documents[object].number_auto = auto;
+                Ok(())
+            }
+            _ => Err(line_error(
+                line,
+                "'number_auto' is only allowed inside a document",
+            )),
+        }
+    }
+
+    fn set_number_periodicity(&mut self, value: &str, line: usize) -> Result<(), String> {
+        let periodicity = number_periodicity_from_text(value, line)?;
+        match self.ctx {
+            Ctx::Object {
+                catalog: false,
+                object,
+            } => {
+                self.model.documents[object].number_periodicity = periodicity;
+                Ok(())
+            }
+            _ => Err(line_error(
+                line,
+                "'number_periodicity' is only allowed inside a document",
+            )),
+        }
+    }
+
+    fn set_code_length(&mut self, value: &str, line: usize) -> Result<(), String> {
+        let length = parse_number_length(value, line)?;
+        match self.ctx {
+            Ctx::Object {
+                catalog: true,
+                object,
+            } => {
+                self.model.catalogs[object].code_length = length;
+                Ok(())
+            }
+            _ => Err(line_error(
+                line,
+                "'code_length' is only allowed inside a catalog",
             )),
         }
     }
@@ -3388,6 +3658,9 @@ mod tests {
         let catalog = model.catalog("Номенклатура").unwrap();
         assert_eq!(catalog.name, "Номенклатура");
         let document = model.document("Заказы").unwrap();
+        // The real infobase numbers Заказы with 9 digits; the model must keep
+        // the length so applying it does not shorten new numbers.
+        assert_eq!(document.number_length, 9);
         let section = document
             .tabular_sections
             .iter()
@@ -3397,6 +3670,186 @@ mod tests {
 
         let loaded = ConfigModel::load_from_str(&model.save_to_str()).unwrap();
         assert_eq!(loaded, model);
+    }
+
+    #[test]
+    fn from_configuration_keeps_numbering() {
+        let model = ConfigModel::from_configuration(&demo_configuration());
+        let document = model.document("Заказы").unwrap();
+        assert_eq!(document.number_length, 8);
+        assert!(document.number_auto);
+        assert_eq!(
+            document.number_periodicity,
+            NumberPeriodicity::NonPeriodic
+        );
+        // A catalog's meta number_length is its code length.
+        assert_eq!(model.catalog("Номенклатура").unwrap().code_length, 9);
+    }
+
+    #[test]
+    fn to_configuration_exports_numbering() {
+        let model = ConfigModel::from_configuration(&demo_configuration());
+        let config = model.to_configuration();
+        let document = config.object("Заказы").unwrap();
+        assert_eq!(document.number_length, 8);
+        assert!(document.number_auto);
+        assert_eq!(config.object("Номенклатура").unwrap().number_length, 9);
+    }
+
+    #[test]
+    fn numbering_text_round_trip() {
+        let mut model = ConfigModel::default();
+        model.add_catalog("С", "С").unwrap();
+        model.add_document("Д", "Д").unwrap();
+        model.set_catalog_code_length("С", 11).unwrap();
+        model.set_document_number_length("Д", 9).unwrap();
+        model.set_document_number_auto("Д", true).unwrap();
+        model
+            .set_document_number_periodicity("Д", NumberPeriodicity::Month)
+            .unwrap();
+
+        let text = model.save_to_str();
+        assert!(text.contains("code_length 11"), "{}", text);
+        assert!(text.contains("number_length 9"), "{}", text);
+        assert!(text.contains("number_auto true"), "{}", text);
+        assert!(text.contains("number_periodicity month"), "{}", text);
+        assert_eq!(ConfigModel::load_from_str(&text).unwrap(), model);
+    }
+
+    #[test]
+    fn old_format_without_numbering_uses_defaults() {
+        let text = "clone1c-config 1\ncatalog А\n  synonym А\ndocument Д\n  synonym Д\n  posting true\n";
+        let model = ConfigModel::load_from_str(text).unwrap();
+        assert_eq!(model.catalog("А").unwrap().code_length, 0);
+        let document = model.document("Д").unwrap();
+        assert_eq!(document.number_length, 0);
+        assert!(!document.number_auto);
+        assert_eq!(
+            document.number_periodicity,
+            NumberPeriodicity::NonPeriodic
+        );
+    }
+
+    #[test]
+    fn numbering_setters_update_the_model() {
+        let mut model = ConfigModel::default();
+        model.add_catalog("С", "").unwrap();
+        model.add_document("Д", "").unwrap();
+        model.set_catalog_code_length("С", 5).unwrap();
+        model.set_document_number_length("Д", 7).unwrap();
+        model.set_document_number_auto("Д", true).unwrap();
+        model
+            .set_document_number_periodicity("Д", NumberPeriodicity::Day)
+            .unwrap();
+
+        let document = model.document("Д").unwrap();
+        assert_eq!(document.number_length, 7);
+        assert!(document.number_auto);
+        assert_eq!(document.number_periodicity, NumberPeriodicity::Day);
+        assert_eq!(model.catalog("С").unwrap().code_length, 5);
+    }
+
+    #[test]
+    fn numbering_setters_validate_length_and_target() {
+        let mut model = ConfigModel::default();
+        model.add_catalog("С", "").unwrap();
+        model.add_document("Д", "").unwrap();
+        assert!(matches!(
+            model.set_document_number_length("Д", MAX_NUMBER_LENGTH + 1),
+            Err(ModelError::InvalidValue { .. })
+        ));
+        assert!(matches!(
+            model.set_catalog_code_length("С", MAX_NUMBER_LENGTH + 1),
+            Err(ModelError::InvalidValue { .. })
+        ));
+        assert!(matches!(
+            model.set_document_number_length("Нет", 1),
+            Err(ModelError::NotFound { .. })
+        ));
+        assert!(matches!(
+            model.set_catalog_code_length("Нет", 1),
+            Err(ModelError::NotFound { .. })
+        ));
+        // A rejected value leaves the model unchanged.
+        assert_eq!(model.document("Д").unwrap().number_length, 0);
+        assert_eq!(model.catalog("С").unwrap().code_length, 0);
+        // The maximum itself is accepted.
+        model
+            .set_document_number_length("Д", MAX_NUMBER_LENGTH)
+            .unwrap();
+        model
+            .set_catalog_code_length("С", MAX_NUMBER_LENGTH)
+            .unwrap();
+    }
+
+    #[test]
+    fn number_periodicity_round_trips_all_values() {
+        for periodicity in [
+            NumberPeriodicity::NonPeriodic,
+            NumberPeriodicity::Year,
+            NumberPeriodicity::Quarter,
+            NumberPeriodicity::Month,
+            NumberPeriodicity::Day,
+        ] {
+            let mut model = ConfigModel::default();
+            model.add_document("Д", "").unwrap();
+            model
+                .set_document_number_periodicity("Д", periodicity)
+                .unwrap();
+            let loaded = ConfigModel::load_from_str(&model.save_to_str()).unwrap();
+            assert_eq!(
+                loaded.document("Д").unwrap().number_periodicity,
+                periodicity
+            );
+        }
+    }
+
+    #[test]
+    fn load_rejects_malformed_numbering() {
+        let err = ConfigModel::load_from_str("clone1c-config 1\ndocument Д\n  number_length x\n")
+            .unwrap_err();
+        assert!(err.contains("line 3"), "{}", err);
+        assert!(err.contains("invalid length"), "{}", err);
+
+        let err = ConfigModel::load_from_str("clone1c-config 1\ndocument Д\n  number_length 99\n")
+            .unwrap_err();
+        assert!(err.contains("maximum"), "{}", err);
+
+        let err =
+            ConfigModel::load_from_str("clone1c-config 1\ndocument Д\n  number_auto да\n")
+                .unwrap_err();
+        assert!(err.contains("true or false"), "{}", err);
+
+        let err = ConfigModel::load_from_str(
+            "clone1c-config 1\ndocument Д\n  number_periodicity неделя\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("unknown number periodicity"), "{}", err);
+
+        let err = ConfigModel::load_from_str("clone1c-config 1\ncatalog А\n  code_length -1\n")
+            .unwrap_err();
+        assert!(err.contains("invalid length"), "{}", err);
+    }
+
+    #[test]
+    fn numbering_lines_are_only_allowed_in_their_object() {
+        let err =
+            ConfigModel::load_from_str("clone1c-config 1\ncatalog А\n  number_length 9\n")
+                .unwrap_err();
+        assert!(err.contains("only allowed inside a document"), "{}", err);
+
+        let err =
+            ConfigModel::load_from_str("clone1c-config 1\ndocument Д\n  code_length 9\n")
+                .unwrap_err();
+        assert!(err.contains("only allowed inside a catalog"), "{}", err);
+
+        // Inside a document attribute the context is the attribute, not the
+        // document.
+        let err = ConfigModel::load_from_str(
+            "clone1c-config 1\ndocument Д\n  attribute А\n    number_length 9\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("only allowed inside a document"), "{}", err);
     }
 
     #[test]

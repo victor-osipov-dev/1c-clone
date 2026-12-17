@@ -525,6 +525,7 @@ mod tests {
             attributes: Vec::new(),
             tabular_sections: Vec::new(),
             forms: Vec::new(),
+            code_length: 0,
         };
         for attr in attrs {
             catalog.attributes.push(AttrDef::new(
@@ -551,6 +552,9 @@ mod tests {
             tabular_sections: vec![tabular],
             forms: Vec::new(),
             posting: true,
+            number_length: 0,
+            number_auto: false,
+            number_periodicity: Default::default(),
         }
     }
 
