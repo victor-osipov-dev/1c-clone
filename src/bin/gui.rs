@@ -311,6 +311,66 @@ fn default_apply_mode(project_objects: usize, base_objects: usize) -> ApplyMode 
     }
 }
 
+/// Preview of an apply shown inside the confirmation dialog.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ApplyPreview {
+    /// Short Russian summary of the diff (`ConfigDiff::summary`).
+    summary: String,
+    /// Applying would lose stored data or a posting rule.
+    destructive: bool,
+    /// The preview failed: shown in red and Да is disabled.
+    error: Option<String>,
+}
+
+/// What a click on Да does in the current dialog state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApplyYes {
+    /// The preview failed: the button is disabled.
+    Ignore,
+    /// Destructive change: the first click only asks for confirmation.
+    Arm,
+    /// Apply now.
+    Apply,
+}
+
+/// Simple measured-style safeguard for destructive applies: the first Да click
+/// only arms the confirmation (the dialog text turns into the red
+/// «Подтвердите разрушительные изменения»), the second one applies. A preview
+/// error disables Да entirely.
+fn apply_yes_action(preview: &ApplyPreview, armed: bool) -> ApplyYes {
+    if preview.error.is_some() {
+        ApplyYes::Ignore
+    } else if preview.destructive && !armed {
+        ApplyYes::Arm
+    } else {
+        ApplyYes::Apply
+    }
+}
+
+/// Lines of the preview block as (text, red). The summary keeps one line per
+/// non-zero count; a destructive change adds a red warning (or, once armed,
+/// the red confirmation request); an error replaces everything with one red
+/// line.
+fn apply_preview_lines(preview: &ApplyPreview, armed: bool) -> Vec<(String, bool)> {
+    if let Some(error) = &preview.error {
+        return vec![(format!("Ошибка: {}", error), true)];
+    }
+    let mut lines: Vec<(String, bool)> = preview
+        .summary
+        .lines()
+        .map(|line| (line.to_string(), false))
+        .collect();
+    if preview.destructive {
+        let warning = if armed {
+            "Подтвердите разрушительные изменения"
+        } else {
+            "Есть разрушительные изменения: данные могут быть потеряны"
+        };
+        lines.push((warning.to_string(), true));
+    }
+    lines
+}
+
 /// After a successful apply the project is saved (and thus its dirty flag
 /// cleared) only when it already has a file. A never-saved project stays dirty:
 /// applying to the database does not choose a project file for the user.
@@ -376,9 +436,34 @@ struct ApplyConfirmRects {
     full: egui::Rect,
 }
 
+/// Top of the preview block, below the mode rows (which end at top+104).
+const APPLY_PREVIEW_TOP: f32 = 110.0;
+/// Line pitch of the preview text (11px font).
+const APPLY_PREVIEW_LINE_H: f32 = 16.0;
+/// Gap between the preview block and the button row.
+const APPLY_PREVIEW_GAP: f32 = 8.0;
+
 fn apply_confirm_rects(base: egui::Pos2, w: f32, h: f32) -> ApplyConfirmRects {
+    apply_confirm_rects_for_lines(base, w, h, 0)
+}
+
+/// Apply-confirmation geometry grown downwards to fit `lines` preview text
+/// lines between the mode rows and the buttons. With no lines this is exactly
+/// the measured 340x150 dialog; the mode rows and button geometry keep their
+/// offsets, only the bottom edge moves.
+fn apply_confirm_rects_for_lines(
+    base: egui::Pos2,
+    w: f32,
+    h: f32,
+    lines: usize,
+) -> ApplyConfirmRects {
     let dw = 340.0_f32;
-    let dh = 150.0_f32;
+    let extra = if lines == 0 {
+        0.0
+    } else {
+        lines as f32 * APPLY_PREVIEW_LINE_H + APPLY_PREVIEW_GAP
+    };
+    let dh = 150.0_f32 + extra;
     let dx = base.x + ((w - dw) / 2.0).max(0.0);
     let dy = base.y + ((h - dh) / 2.0).max(0.0);
     let dlg = egui::Rect::from_min_size(egui::pos2(dx, dy), egui::vec2(dw, dh));
@@ -386,7 +471,7 @@ fn apply_confirm_rects(base: egui::Pos2, w: f32, h: f32) -> ApplyConfirmRects {
     let cancel = egui::Rect::from_min_size(egui::pos2(dlg.right() - 12.0 - 69.0, by), egui::vec2(69.0, 27.0));
     let no = egui::Rect::from_min_size(egui::pos2(cancel.left() - 8.0 - 69.0, by), egui::vec2(69.0, 27.0));
     let yes = egui::Rect::from_min_size(egui::pos2(no.left() - 8.0 - 69.0, by), egui::vec2(69.0, 27.0));
-    // Rows sit below the project name (top+44) and above the buttons (top+110).
+    // Rows sit below the project name (top+44) and above the preview block.
     let row_w = dw - 32.0;
     let merge = egui::Rect::from_min_size(egui::pos2(dx + 16.0, dy + 62.0), egui::vec2(row_w, 20.0));
     let full = egui::Rect::from_min_size(egui::pos2(dx + 16.0, dy + 84.0), egui::vec2(row_w, 20.0));
@@ -1472,6 +1557,11 @@ struct App {
     apply_confirm: bool,
     /// Mode chosen in that confirmation (merge or full synchronization).
     apply_mode: ApplyMode,
+    /// Preview of the apply (summary, destructive warning or error).
+    apply_preview: ApplyPreview,
+    /// First Да click of a destructive apply was given: the dialog now asks
+    /// for the second, explicit confirmation.
+    apply_destructive_confirm: bool,
     project_notice: Option<(String, f64)>,
     last_window_title: String,
     editor_open: bool,
@@ -1602,6 +1692,8 @@ impl Default for App {
             path_dialog: None,
             apply_confirm: false,
             apply_mode: ApplyMode::Full,
+            apply_preview: ApplyPreview::default(),
+            apply_destructive_confirm: false,
             project_notice: None,
             last_window_title: String::new(),
             editor_open: false,
@@ -4101,6 +4193,7 @@ impl App {
                         model_object_count(&project.model),
                         self.session.db.config.objects.len(),
                     );
+                    self.refresh_apply_preview();
                     self.apply_confirm = true;
                 } else {
                     self.notify("Нет открытого проекта", now);
@@ -4122,6 +4215,37 @@ impl App {
             // enterprise client in this process on the project configuration.
             FileAction::LaunchEnterprise => self.launch_enterprise(now),
         }
+    }
+
+    /// Recompute the dialog preview for the current project and mode.
+    ///
+    /// Called when the dialog opens and after every mode change; it also
+    /// disarms a pending destructive confirmation, so a change of mode always
+    /// asks again. A failed preview (e.g. an invalid model) is kept as text:
+    /// the dialog shows it in red and disables Да.
+    fn refresh_apply_preview(&mut self) {
+        self.apply_destructive_confirm = false;
+        let preview = match self.project.as_ref() {
+            None => ApplyPreview::default(),
+            Some(project) => {
+                match self
+                    .session
+                    .preview_configuration_apply(&project.model, self.apply_mode)
+                {
+                    Ok(diff) => ApplyPreview {
+                        summary: diff.summary(),
+                        destructive: diff.has_destructive_changes(&self.session.db),
+                        error: None,
+                    },
+                    Err(e) => ApplyPreview {
+                        summary: String::new(),
+                        destructive: false,
+                        error: Some(e),
+                    },
+                }
+            }
+        };
+        self.apply_preview = preview;
     }
 
     /// Apply the project model to the running database and rebuild the view.
@@ -4209,6 +4333,7 @@ impl App {
         self.file_menu_open = false;
         self.path_dialog = None;
         self.apply_confirm = false;
+        self.apply_destructive_confirm = false;
         self.designer_focus = None;
         self.designer_edit.clear();
         self.designer_type_menu = None;
@@ -4588,7 +4713,8 @@ impl App {
     /// (same 340x150 white dialog, #A5A5A5 border and Да/Нет/Отмена buttons as
     /// the close confirmation).
     fn draw_apply_confirm(&self, p: &egui::Painter, x: f32, y: f32, w: f32, bottom: f32) {
-        let r = apply_confirm_rects(egui::pos2(x, y), w, bottom - y);
+        let lines = apply_preview_lines(&self.apply_preview, self.apply_destructive_confirm);
+        let r = apply_confirm_rects_for_lines(egui::pos2(x, y), w, bottom - y, lines.len());
         p.rect_filled(r.dlg, 0.0, egui::Color32::WHITE);
         p.rect_stroke(
             r.dlg,
@@ -4629,23 +4755,54 @@ impl App {
             "Полная синхронизация",
             self.apply_mode == ApplyMode::Full,
         );
-        p.rect_stroke(
-            egui::Rect::from_min_size(
-                egui::pos2(r.yes.left() - 3.0, r.yes.top() - 3.0),
-                egui::vec2(r.yes.width() + 6.0, r.yes.height() + 6.0),
-            ),
-            0.0,
-            egui::Stroke::new(1.0, FOCUS_YELLOW),
-            egui::StrokeKind::Inside,
-        );
-        btn(
-            p,
-            r.yes,
-            "Да",
-            egui::Color32::from_rgb(0xFC, 0xE4, 0x1E),
-            egui::Color32::from_rgb(0xAA, 0x96, 0x00),
-            false,
-        );
+        // Preview: one line per non-zero count in gray, the destructive
+        // warning (or its confirmation request) and a preview error in red.
+        for (i, (line, red)) in lines.iter().enumerate() {
+            let color = if *red {
+                egui::Color32::from_rgb(0xC0, 0x00, 0x00)
+            } else {
+                MENU_HINT
+            };
+            text(
+                p,
+                r.dlg.left() + 16.0,
+                r.dlg.top() + APPLY_PREVIEW_TOP + i as f32 * APPLY_PREVIEW_LINE_H,
+                line,
+                11.0,
+                color,
+            );
+        }
+        let yes_enabled = self.apply_preview.error.is_none();
+        if yes_enabled {
+            p.rect_stroke(
+                egui::Rect::from_min_size(
+                    egui::pos2(r.yes.left() - 3.0, r.yes.top() - 3.0),
+                    egui::vec2(r.yes.width() + 6.0, r.yes.height() + 6.0),
+                ),
+                0.0,
+                egui::Stroke::new(1.0, FOCUS_YELLOW),
+                egui::StrokeKind::Inside,
+            );
+            btn(
+                p,
+                r.yes,
+                "Да",
+                egui::Color32::from_rgb(0xFC, 0xE4, 0x1E),
+                egui::Color32::from_rgb(0xAA, 0x96, 0x00),
+                false,
+            );
+        } else {
+            // Disabled Да: same measured box, gray label, no focus frame.
+            p.rect_filled(r.yes, 0.0, egui::Color32::WHITE);
+            p.rect_stroke(r.yes, 0.0, egui::Stroke::new(1.0, BTN_BORDER), egui::StrokeKind::Inside);
+            p.text(
+                r.yes.center(),
+                egui::Align2::CENTER_CENTER,
+                "Да",
+                egui::FontId::proportional(13.0),
+                MENU_DISABLED,
+            );
+        }
         btn(p, r.no, "Нет", egui::Color32::WHITE, BTN_BORDER, false);
         btn(p, r.cancel, "Отмена", egui::Color32::WHITE, BTN_BORDER, false);
     }
@@ -5141,16 +5298,37 @@ impl App {
                         self.designer_actions_menu = false;
                     }
                 } else if self.apply_confirm {
-                    let r = apply_confirm_rects(egui::pos2(x, y), w, bottom - y);
+                    let lines =
+                        apply_preview_lines(&self.apply_preview, self.apply_destructive_confirm);
+                    let r = apply_confirm_rects_for_lines(
+                        egui::pos2(x, y),
+                        w,
+                        bottom - y,
+                        lines.len(),
+                    );
                     if r.merge.contains(pos) {
-                        self.apply_mode = ApplyMode::Merge;
+                        if self.apply_mode != ApplyMode::Merge {
+                            self.apply_mode = ApplyMode::Merge;
+                            self.refresh_apply_preview();
+                        }
                     } else if r.full.contains(pos) {
-                        self.apply_mode = ApplyMode::Full;
+                        if self.apply_mode != ApplyMode::Full {
+                            self.apply_mode = ApplyMode::Full;
+                            self.refresh_apply_preview();
+                        }
                     } else if r.yes.contains(pos) {
-                        self.apply_confirm = false;
-                        self.apply_project_configuration(now);
+                        match apply_yes_action(&self.apply_preview, self.apply_destructive_confirm)
+                        {
+                            ApplyYes::Ignore => {}
+                            ApplyYes::Arm => self.apply_destructive_confirm = true,
+                            ApplyYes::Apply => {
+                                self.apply_confirm = false;
+                                self.apply_project_configuration(now);
+                            }
+                        }
                     } else if r.no.contains(pos) || r.cancel.contains(pos) {
                         self.apply_confirm = false;
+                        self.apply_destructive_confirm = false;
                     }
                 } else if self.path_dialog.is_some() {
                     let dialog_rect = path_dialog_rect(x, y, w, bottom);
@@ -7118,6 +7296,88 @@ mod tests {
         assert_eq!((r.yes.width(), r.yes.height()), (69.0, 27.0));
         assert!(r.merge.left() > r.dlg.left());
         assert!(r.merge.right() < r.dlg.right());
+    }
+
+    #[test]
+    fn apply_preview_shows_summary_and_the_destructive_warning() {
+        let preview = ApplyPreview {
+            summary: "Удалено объектов: 1\nУдалено реквизитов: 2".into(),
+            destructive: true,
+            error: None,
+        };
+        let lines = apply_preview_lines(&preview, false);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], ("Удалено объектов: 1".to_string(), false));
+        assert_eq!(lines[1], ("Удалено реквизитов: 2".to_string(), false));
+        assert_eq!(
+            lines[2],
+            (
+                "Есть разрушительные изменения: данные могут быть потеряны".to_string(),
+                true
+            )
+        );
+    }
+
+    #[test]
+    fn apply_preview_armed_turns_the_warning_into_a_confirmation() {
+        let preview = ApplyPreview {
+            summary: "Удалено объектов: 1".into(),
+            destructive: true,
+            error: None,
+        };
+        let lines = apply_preview_lines(&preview, true);
+        assert_eq!(
+            lines.last(),
+            Some(&("Подтвердите разрушительные изменения".to_string(), true))
+        );
+    }
+
+    #[test]
+    fn apply_preview_error_is_red_and_disables_yes() {
+        let preview = ApplyPreview {
+            summary: String::new(),
+            destructive: false,
+            error: Some("неизвестный вид объекта".into()),
+        };
+        assert_eq!(
+            apply_preview_lines(&preview, false),
+            vec![("Ошибка: неизвестный вид объекта".to_string(), true)]
+        );
+        assert_eq!(apply_yes_action(&preview, false), ApplyYes::Ignore);
+        assert_eq!(apply_yes_action(&preview, true), ApplyYes::Ignore);
+    }
+
+    #[test]
+    fn apply_yes_arms_a_destructive_apply_before_it_runs() {
+        let safe = ApplyPreview {
+            summary: "Добавлено объектов: 1".into(),
+            destructive: false,
+            error: None,
+        };
+        assert_eq!(apply_yes_action(&safe, false), ApplyYes::Apply);
+        let destructive = ApplyPreview {
+            summary: "Удалено объектов: 1".into(),
+            destructive: true,
+            error: None,
+        };
+        assert_eq!(apply_yes_action(&destructive, false), ApplyYes::Arm);
+        assert_eq!(apply_yes_action(&destructive, true), ApplyYes::Apply);
+    }
+
+    #[test]
+    fn apply_dialog_grows_for_the_preview_without_moving_buttons_or_rows() {
+        let base = apply_confirm_rects(egui::pos2(0.0, 0.0), 1000.0, 600.0);
+        let r = apply_confirm_rects_for_lines(egui::pos2(0.0, 0.0), 1000.0, 600.0, 8);
+        // Width, mode rows and button size keep the measured geometry.
+        assert_eq!(r.dlg.width(), 340.0);
+        assert_eq!((r.yes.width(), r.yes.height()), (69.0, 27.0));
+        assert_eq!(r.merge.top() - r.dlg.top(), base.merge.top() - base.dlg.top());
+        assert_eq!(r.full.top() - r.dlg.top(), base.full.top() - base.dlg.top());
+        // Buttons sit below the tallest preview block.
+        let preview_bottom =
+            r.dlg.top() + APPLY_PREVIEW_TOP + 8.0 * APPLY_PREVIEW_LINE_H;
+        assert!(preview_bottom + APPLY_PREVIEW_GAP <= r.yes.top());
+        assert!(r.yes.bottom() <= r.dlg.bottom());
     }
 
     #[test]
