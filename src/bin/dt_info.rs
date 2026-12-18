@@ -1,0 +1,91 @@
+//! CLI inspector for 1C infobase dumps (`.dt`).
+//!
+//! Usage:
+//!   dt_info <path-to-dt>              configuration summary (objects by kind)
+//!   dt_info <path-to-dt> <folder>     rows of a file store (`Config`, `Params`, ...)
+
+use clone1c_rust::meta::loader::load_configuration_from_dt;
+use clone1c_rust::storage::dt::read_dt_folder;
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::BufReader;
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
+        eprintln!("usage: dt_info <path-to-dt> [folder]");
+        std::process::exit(2);
+    }
+    let path = &args[1];
+
+    if let Some(folder) = args.get(2) {
+        let file = match File::open(path) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("error: {}", e);
+                std::process::exit(1);
+            }
+        };
+        match read_dt_folder(BufReader::new(file), folder) {
+            Ok(entries) => {
+                let total: usize = entries.iter().map(|e| e.data.len()).sum();
+                println!("folder {}: rows={} bytes={}", folder, entries.len(), total);
+                for entry in entries.iter().take(20) {
+                    println!("  {:>10} {}", entry.data.len(), entry.name);
+                }
+                if entries.len() > 20 {
+                    println!("  ... {} more", entries.len() - 20);
+                }
+            }
+            Err(e) => {
+                eprintln!("error: {}", e);
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            std::process::exit(1);
+        }
+    };
+    let started = std::time::Instant::now();
+    match load_configuration_from_dt(BufReader::new(file)) {
+        Ok(config) => {
+            println!(
+                "configuration: name={:?} synonym={:?} version={} objects={}",
+                config.name,
+                config.synonym,
+                config.version,
+                config.objects.len()
+            );
+            let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
+            for object in &config.objects {
+                *by_kind.entry(format!("{:?}", object.kind)).or_default() += 1;
+            }
+            for (kind, count) in by_kind {
+                println!("  {:28} {}", kind, count);
+            }
+            let with_forms = config
+                .objects
+                .iter()
+                .filter(|o| !o.forms.is_empty())
+                .count();
+            let forms: usize = config.objects.iter().map(|o| o.forms.len()).sum();
+            let attrs: usize = config.objects.iter().map(|o| o.attributes.len()).sum();
+            let tabular: usize = config.objects.iter().map(|o| o.tabular_sections.len()).sum();
+            println!(
+                "  objects with forms={} forms={} attributes={} tabular_sections={}",
+                with_forms, forms, attrs, tabular
+            );
+        }
+        Err(e) => {
+            eprintln!("error: {}", e);
+            std::process::exit(1);
+        }
+    }
+    println!("elapsed: {:.1}s", started.elapsed().as_secs_f64());
+}

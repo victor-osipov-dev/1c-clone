@@ -1232,37 +1232,40 @@ pub(crate) fn load_config_files(file: &Cd1File) -> Result<Vec<ConfigFile>, Strin
             Some(Err(e)) => return Err(format!("CONFIG row {} BINARYDATA: {}", i, e)),
             None => Vec::new(),
         };
-        if raw.is_empty() {
-            continue;
+        if let Some(cf) = decode_config_file(filename, &raw) {
+            out.push(cf);
         }
-        let decoded = match inflate_raw(&raw) {
-            Ok(inflated) => inflated,
-            Err(_) if raw.starts_with(UTF8_BOM) => raw,
-            // A few real payloads use a DEFLATE variant we cannot inflate;
-            // they are binary resources, not metadata, so skip them.
-            Err(_) => continue,
-        };
-        // CONFIG mixes V8 metadata with XML forms, module sources and other
-        // binary resources in the same table. Only decode the V8 text ones.
-        let Some(start) = v8_payload_offset(&decoded) else {
-            continue;
-        };
-        let Ok(text) = std::str::from_utf8(&decoded[start..]) else {
-            continue;
-        };
-        if !text
-            .trim_start_matches('\u{feff}')
-            .trim_start()
-            .starts_with('{')
-        {
-            continue;
-        }
-        let Ok(value) = parse_v8_json(text) else {
-            continue;
-        };
-        out.push(ConfigFile { filename, value });
     }
     Ok(out)
+}
+
+/// Decodes one CONFIG file-store payload: raw DEFLATE (or already-inflated
+/// V8 text), then the V8 metadata text. Returns `None` for binary resources
+/// (XML forms, `MOXCEL` templates, module sources) that are not V8 metadata.
+pub(crate) fn decode_config_file(filename: String, raw: &[u8]) -> Option<ConfigFile> {
+    if raw.is_empty() {
+        return None;
+    }
+    let decoded = match inflate_raw(raw) {
+        Ok(inflated) => inflated,
+        Err(_) if raw.starts_with(UTF8_BOM) => raw.to_vec(),
+        // A few real payloads use a DEFLATE variant we cannot inflate;
+        // they are binary resources, not metadata, so skip them.
+        Err(_) => return None,
+    };
+    // CONFIG mixes V8 metadata with XML forms, module sources and other
+    // binary resources in the same table. Only decode the V8 text ones.
+    let start = v8_payload_offset(&decoded)?;
+    let text = std::str::from_utf8(&decoded[start..]).ok()?;
+    if !text
+        .trim_start_matches('\u{feff}')
+        .trim_start()
+        .starts_with('{')
+    {
+        return None;
+    }
+    let value = parse_v8_json(text).ok()?;
+    Some(ConfigFile { filename, value })
 }
 
 fn parse_synonym(value: &V8Value) -> Option<String> {
@@ -1775,6 +1778,43 @@ pub fn load_configuration(file: &Cd1File) -> Result<Configuration, String> {
         .ok()
         .and_then(|text| parse_db_schema(&text).ok());
     build_configuration_from_files(&files, &mappings, schema.as_ref())
+}
+
+/// Loads the configuration from a `.dt` infobase dump (see
+/// [`crate::storage::dt`]): streams the dump once, keeps the `Config` and
+/// `Params` file stores, decodes the V8 metadata payloads and uses the
+/// `Params` `.si` name mappings to classify objects.
+///
+/// The dump's `DBSchema` lives in the `Database` section; physical table
+/// mappings are not applied in this slice (modeled limitation), so objects
+/// come from the configuration metadata and the `.si` name maps.
+pub fn load_configuration_from_dt<R: std::io::Read>(src: R) -> Result<Configuration, String> {
+    let mut folders = crate::storage::dt::DtReader::new(src)?.read_folders(&["Config", "Params"])?;
+    let params: Vec<DbParamInfo> = folders
+        .remove("Params")
+        .unwrap_or_default()
+        .into_iter()
+        .map(|entry| DbParamInfo {
+            filename: entry.name,
+            creation: None,
+            modified: None,
+            attributes: 0,
+            data_size: entry.data.len() as u64,
+            partno: 0,
+            payload: classify_param_payload(&entry.data),
+        })
+        .collect();
+    let mappings = extract_name_mappings(&params);
+    let files: Vec<ConfigFile> = folders
+        .remove("Config")
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|entry| decode_config_file(entry.name, &entry.data))
+        .collect();
+    if files.is_empty() {
+        return Err("Config file store has no metadata files".to_string());
+    }
+    build_configuration_from_files(&files, &mappings, None)
 }
 
 // ---------------------------------------------------------------------------
