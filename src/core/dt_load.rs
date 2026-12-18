@@ -303,6 +303,24 @@ pub fn derive_dt_tables(
     out
 }
 
+/// Flattens the schema in the order the `DataBase` section lists tables:
+/// depth-first, each table followed by its sub-tables (the `all_tables()`
+/// order). Confirmed on the accounting 3.0.111 dump: the data container has
+/// exactly one entry per flattened table (7833 = 6490 + 1343).
+pub fn flatten_schema_tables(schema: &DbSchema) -> Vec<&str> {
+    fn walk<'a>(table: &'a crate::meta::loader::SchemaTable, out: &mut Vec<&'a str>) {
+        out.push(table.name.as_str());
+        for sub in &table.sub_tables {
+            walk(sub, out);
+        }
+    }
+    let mut out = Vec::new();
+    for table in &schema.tables {
+        walk(table, &mut out);
+    }
+    out
+}
+
 /// Rows collected for one planned table (field values in schema order).
 pub type DtRows = Vec<Vec<Option<DtValue>>>;
 
@@ -850,6 +868,38 @@ mod tests {
         assert_eq!(tables.len(), 1);
         assert_eq!(tables[0].table, "Reference53");
         assert_eq!(tables[0].code_field.as_deref(), Some("Code"));
+    }
+
+    #[test]
+    fn flattens_the_schema_depth_first() {
+        let table = |name: &str, subs: Vec<crate::meta::loader::SchemaTable>| {
+            crate::meta::loader::SchemaTable {
+                name: name.into(),
+                kind: "N".into(),
+                id: 0,
+                owner: String::new(),
+                fields: vec![schema_field("ID")],
+                sub_tables: subs,
+                indexes: Vec::new(),
+                category: "R".into(),
+                flags: 1,
+            }
+        };
+        let schema = DbSchema {
+            version: 0,
+            tables: vec![
+                table(
+                    "Reference53",
+                    vec![table("VT100", Vec::new()), table("VT101", Vec::new())],
+                ),
+                table("Document412", vec![table("VT200", Vec::new())]),
+                table("Enum7", Vec::new()),
+            ],
+        };
+        assert_eq!(
+            flatten_schema_tables(&schema),
+            vec!["Reference53", "VT100", "VT101", "Document412", "VT200", "Enum7"]
+        );
     }
 
     #[test]
