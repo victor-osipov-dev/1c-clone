@@ -1288,6 +1288,9 @@ pub fn inspect_database(file: &Cd1File) -> Result<DatabaseInfo, String> {
 pub(crate) struct ConfigFile {
     pub(crate) filename: String,
     pub(crate) value: V8Value,
+    /// The decoded V8 text mentions the configuration root name; only such
+    /// files need the recursive descriptor scan.
+    pub(crate) has_config_name: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1378,8 +1381,13 @@ pub(crate) fn decode_config_file(filename: String, raw: &[u8]) -> Option<ConfigF
     {
         return None;
     }
+    let has_config_name = text.contains("Конфигурация");
     let value = parse_v8_json(text).ok()?;
-    Some(ConfigFile { filename, value })
+    Some(ConfigFile {
+        filename,
+        value,
+        has_config_name,
+    })
 }
 
 fn parse_synonym(value: &V8Value) -> Option<String> {
@@ -1756,6 +1764,9 @@ fn build_configuration_from_files(
     let mut config_name = "Конфигурация".to_string();
     let mut config_synonym = None;
     for cf in files {
+        if !cf.has_config_name {
+            continue;
+        }
         let mut descs = Vec::new();
         collect_named_descs(&cf.value, &mut descs);
         for desc in descs {
@@ -1771,11 +1782,11 @@ fn build_configuration_from_files(
     // Modeled: version file is `{{216,0,{80327,0}}}`; use its largest integer.
     let version = extract_version_from_files(files).unwrap_or_else(|| "1.0".to_string());
 
-    struct ObjectDraft {
+    struct ObjectDraft<'a> {
         desc: NamedDesc,
         type_guid: Option<String>,
         header_code: Option<i64>,
-        value: V8Value,
+        value: &'a V8Value,
     }
     let mut drafts = Vec::new();
     for cf in files {
@@ -1784,7 +1795,7 @@ fn build_configuration_from_files(
                 desc,
                 type_guid,
                 header_code,
-                value: cf.value.clone(),
+                value: &cf.value,
             });
         }
     }
@@ -2742,14 +2753,17 @@ mod tests {
             ConfigFile {
                 filename: "object".into(),
                 value: parse_v8_json(&object_text).unwrap(),
+    has_config_name: true,
             },
             ConfigFile {
                 filename: "form".into(),
                 value: parse_v8_json(&form_text).unwrap(),
+    has_config_name: true,
             },
             ConfigFile {
                 filename: "mapping.si".into(),
                 value: parse_v8_json(&mapping_text).unwrap(),
+    has_config_name: true,
             },
         ];
         let mappings = parse_name_mapping("mapping.si", &files[2].value);
@@ -3108,22 +3122,27 @@ mod tests {
             ConfigFile {
                 filename: "catalog".into(),
                 value: parse_v8_json(catalog_text).unwrap(),
+    has_config_name: true,
             },
             ConfigFile {
                 filename: "document".into(),
                 value: parse_v8_json(document_text).unwrap(),
+    has_config_name: true,
             },
             ConfigFile {
                 filename: "form".into(),
                 value: parse_v8_json(form_text).unwrap(),
+    has_config_name: true,
             },
             ConfigFile {
                 filename: "version".into(),
                 value: parse_v8_json(version_text).unwrap(),
+    has_config_name: true,
             },
             ConfigFile {
                 filename: "mapping.si".into(),
                 value: parse_v8_json(mapping_text).unwrap(),
+    has_config_name: true,
             },
         ]
     }
