@@ -2024,10 +2024,16 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
     let started = std::time::Instant::now();
     let config_entries = folders.remove("Config").unwrap_or_default();
     let total_entries = config_entries.len();
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(8)
+    let workers = std::env::var("DT_WORKERS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(4)
+        })
         .min(total_entries.max(1));
     let files: Vec<ConfigFile> = if workers <= 1 {
         config_entries
