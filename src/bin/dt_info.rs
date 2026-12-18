@@ -5,10 +5,10 @@
 //!   dt_info <path-to-dt> <folder>     rows of a file store (`Config`, `Params`, ...)
 //!   dt_info <path-to-dt> rows [N]     row counts per data table (N shown, default 12)
 
-use clone1c_rust::meta::loader::{load_configuration_from_dt, load_dt_database};
+use clone1c_rust::meta::loader::{load_configuration_from_dt, load_dt_database, load_dt_plans};
 use clone1c_rust::meta::ObjectKind;
 use clone1c_rust::storage::dt::{read_dt_folder, DtReader, DtValue};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::BufReader;
 
@@ -109,6 +109,69 @@ fn main() {
                 }
             }
             println!("elapsed: {:.1}s", started.elapsed().as_secs_f64());
+            return;
+        }
+        if folder == "plans" {
+            let mut file = match File::open(path) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    std::process::exit(1);
+                }
+            };
+            match load_dt_plans(&mut file) {
+                Ok((config, schema, tables)) => {
+                    let planned: HashSet<&str> =
+                        tables.iter().map(|t| t.table.as_str()).collect();
+                    let owner = |name: &str| {
+                        tables
+                            .iter()
+                            .find(|t| t.table == name)
+                            .map(|t| t.object.clone())
+                            .unwrap_or_default()
+                    };
+                    let mut unplanned = 0usize;
+                    for table in &schema.tables {
+                        if !table.name.starts_with("Document") {
+                            continue;
+                        }
+                        let planned_here = planned.contains(table.name.as_str());
+                        if !planned_here {
+                            unplanned += 1;
+                        }
+                        println!(
+                            "{} {:14} {}",
+                            if planned_here { "planned  " } else { "UNPLANNED" },
+                            table.name,
+                            owner(&table.name)
+                        );
+                    }
+                    println!(
+                        "config_objects={} plans={} plan_tables={} unplanned={}",
+                        config.objects.len(),
+                        tables.len(),
+                        planned.len(),
+                        unplanned
+                    );
+                    let planned_objects: HashSet<&str> =
+                        tables.iter().map(|t| t.object.as_str()).collect();
+                    let missing: Vec<&str> = config
+                        .objects
+                        .iter()
+                        .filter(|o| o.kind == ObjectKind::Document)
+                        .map(|o| o.name.as_str())
+                        .filter(|name| !planned_objects.contains(name))
+                        .collect();
+                    println!("document objects without a plan: {}", missing.len());
+                    for name in missing {
+                        println!("  {}", name);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    std::process::exit(1);
+                }
+            }
             return;
         }
         if folder == "rows" {

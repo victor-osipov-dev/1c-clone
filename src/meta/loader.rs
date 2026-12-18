@@ -1945,6 +1945,19 @@ pub fn load_dt_database<R: std::io::Read + std::io::Seek>(
     src: &mut R,
 ) -> Result<(Configuration, crate::core::Db, Vec<crate::core::dt_load::DtObjectTable>), String>
 {
+    let (config, schema, tables) = load_dt_plans(&mut *src)?;
+    src.seek(std::io::SeekFrom::Start(0))
+        .map_err(|e| format!("rewind DT source: {}", e))?;
+    let db = crate::core::dt_load::load_dt_db(&mut *src, &config, &schema, &tables)?;
+    Ok((config, db, tables))
+}
+
+/// Reads only the metadata of a dump: the configuration, its `DBSchema` and
+/// the derived catalog/document plans (no table rows).
+pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
+    src: &mut R,
+) -> Result<(Configuration, DbSchema, Vec<crate::core::dt_load::DtObjectTable>), String>
+{
     let sections = crate::storage::dt::DtReader::new(&mut *src)?
         .read_folders_with_schema(&["Config", "Params"])?;
     let mut folders = sections.folders;
@@ -1988,10 +2001,7 @@ pub fn load_dt_database<R: std::io::Read + std::io::Seek>(
         &db_names,
         &config_guids,
     );
-    src.seek(std::io::SeekFrom::Start(0))
-        .map_err(|e| format!("rewind DT source: {}", e))?;
-    let db = crate::core::dt_load::load_dt_db(&mut *src, &config, &schema, &tables)?;
-    Ok((config, db, tables))
+    Ok((config, schema, tables))
 }
 
 // ---------------------------------------------------------------------------
