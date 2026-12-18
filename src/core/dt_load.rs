@@ -23,6 +23,23 @@ use crate::meta::loader::{
 use crate::meta::{Configuration, ObjectKind};
 use crate::storage::dt::{ticks_to_date, DtReader, DtValue};
 
+/// Appends a timing line to `DT_TIMING_LOG` (or `dt_timing.log`) when the
+/// `DT_TIMING` environment variable is set; no-op otherwise.
+pub fn timing_log(message: &str) {
+    if std::env::var_os("DT_TIMING").is_none() {
+        return;
+    }
+    let path = std::env::var("DT_TIMING_LOG").unwrap_or_else(|_| "dt_timing.log".to_string());
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        use std::io::Write;
+        let _ = writeln!(file, "{}", message);
+    }
+}
+
 /// Text of a DT value: UTF-16 strings as-is, byte strings as UTF-8.
 pub fn dt_text(value: &DtValue) -> String {
     match value {
@@ -127,6 +144,32 @@ pub fn derive_dt_tables(
     config_guids: &[ConfigObjectGuid],
 ) -> Vec<DtObjectTable> {
     let mut out = Vec::new();
+    let mapping_index: HashMap<(&str, &str), &MetaObjectMapping> = name_mappings
+        .iter()
+        .map(|m| ((m.kind.as_str(), m.name.as_str()), m))
+        .collect();
+    let config_guid_index: HashMap<&str, &ConfigObjectGuid> = config_guids
+        .iter()
+        .map(|g| (g.object_name.as_str(), g))
+        .collect();
+    let schema_index: HashMap<String, &crate::meta::loader::SchemaTable> = schema
+        .tables
+        .iter()
+        .map(|t| (t.name.to_ascii_lowercase(), t))
+        .collect();
+    // `DBNames` has ~40k entries and is probed for every attribute, so index
+    // it once by (kind, lowercase guid).
+    let mut db_name_index: HashMap<(String, String), u32> = HashMap::new();
+    for e in db_names {
+        db_name_index
+            .entry((e.name.to_ascii_lowercase(), e.guid.to_ascii_lowercase()))
+            .or_insert(e.id);
+    }
+    let db_id = |kind: &str, guid: &str| -> Option<u32> {
+        db_name_index
+            .get(&(kind.to_ascii_lowercase(), guid.to_ascii_lowercase()))
+            .copied()
+    };
     for object in &config.objects {
         let prefix = match object.kind {
             ObjectKind::Catalog => "Catalog",
@@ -134,12 +177,10 @@ pub fn derive_dt_tables(
             ObjectKind::InformationRegister => "InformationRegister",
             _ => continue,
         };
-        let mapping = name_mappings
-            .iter()
-            .find(|m| m.kind == prefix && m.name == object.name);
-        let config_guid = config_guids
-            .iter()
-            .find(|g| g.object_name == object.name);
+        let mapping = mapping_index
+            .get(&(prefix, object.name.as_str()))
+            .copied();
+        let config_guid = config_guid_index.get(object.name.as_str()).copied();
         // Table name: the `.si` name map when present, otherwise `DBNames`
         // (object GUID -> `Reference<id>` / `Document<id>`).
         let table_name = match mapping {
@@ -153,23 +194,16 @@ pub fn derive_dt_tables(
                 };
                 config_guid
                     .and_then(|g| {
-                        db_names.iter().find(|e| {
-                            e.name.eq_ignore_ascii_case(table_prefix)
-                                && (e.guid.eq_ignore_ascii_case(&g.object_guid)
-                                    || e.guid.eq_ignore_ascii_case(&g.type_guid))
-                        })
+                        db_id(table_prefix, &g.object_guid)
+                            .or_else(|| db_id(table_prefix, &g.type_guid))
                     })
-                    .map(|e| format!("{}{}", e.name, e.id))
+                    .map(|id| format!("{}{}", table_prefix, id))
             }
         };
         let Some(table_name) = table_name else {
             continue;
         };
-        let Some(table) = schema
-            .tables
-            .iter()
-            .find(|t| t.name.eq_ignore_ascii_case(&table_name))
-        else {
+        let Some(table) = schema_index.get(&table_name.to_ascii_lowercase()).copied() else {
             continue;
         };
         let field = |name: &str| {
@@ -186,9 +220,7 @@ pub fn derive_dt_tables(
                 None => continue,
             },
         };
-        let attribute_guids = config_guids
-            .iter()
-            .find(|g| g.object_name == object.name)
+        let attribute_guids = config_guid
             .map(|g| g.attributes.as_slice())
             .unwrap_or(&[]);
         let mut attributes = Vec::new();
@@ -201,12 +233,10 @@ pub fn derive_dt_tables(
             let Some(guid) = guid else {
                 continue;
             };
-            let Some(entry) = db_names.iter().find(|e| {
-                e.name.eq_ignore_ascii_case("Fld") && e.guid.eq_ignore_ascii_case(&guid)
-            }) else {
+            let Some(id) = db_id("Fld", &guid) else {
                 continue;
             };
-            let field_name = format!("Fld{}", entry.id);
+            let field_name = format!("Fld{}", id);
             if let Some(schema_field) = table
                 .fields
                 .iter()
@@ -217,9 +247,7 @@ pub fn derive_dt_tables(
         }
         let mut tabular = Vec::new();
         if object.kind == ObjectKind::Document {
-            let ts_guids = config_guids
-                .iter()
-                .find(|g| g.object_name == object.name)
+            let ts_guids = config_guid
                 .map(|g| g.tabular_sections.as_slice())
                 .unwrap_or(&[]);
             for (index, ts) in object.tabular_sections.iter().enumerate() {
@@ -230,13 +258,10 @@ pub fn derive_dt_tables(
                 else {
                     continue;
                 };
-                let Some(vt) = db_names.iter().find(|e| {
-                    e.name.eq_ignore_ascii_case("VT")
-                        && e.guid.eq_ignore_ascii_case(&ts_info.guid)
-                }) else {
+                let Some(vt_id) = db_id("VT", &ts_info.guid) else {
                     continue;
                 };
-                let sub_name = format!("VT{}", vt.id);
+                let sub_name = format!("VT{}", vt_id);
                 let Some(sub) = table
                     .sub_tables
                     .iter()
@@ -263,13 +288,10 @@ pub fn derive_dt_tables(
                     let Some(guid) = guid else {
                         continue;
                     };
-                    let Some(entry) = db_names.iter().find(|e| {
-                        e.name.eq_ignore_ascii_case("Fld")
-                            && e.guid.eq_ignore_ascii_case(&guid)
-                    }) else {
+                    let Some(id) = db_id("Fld", &guid) else {
                         continue;
                     };
-                    let field_name = format!("Fld{}", entry.id);
+                    let field_name = format!("Fld{}", id);
                     if let Some(schema_field) = sub
                         .fields
                         .iter()
@@ -393,6 +415,7 @@ pub fn load_dt_db<R: Read>(
             }
         }
     }
+    let started = std::time::Instant::now();
     let mut collected: Vec<DtRows> = vec![Vec::new(); tables.len()];
     let mut ts_collected: HashMap<(usize, usize), DtRows> = HashMap::new();
     DtReader::new(src)?.read_database(|index, values| {
@@ -403,6 +426,7 @@ pub fn load_dt_db<R: Read>(
         }
         Ok(())
     })?;
+    timing_log(&format!("timing read_database: {:.2}s ({} rows collected)", started.elapsed().as_secs_f64(), collected.iter().map(|r| r.len()).sum::<usize>()));
     build_dt_db(config, tables, collected, &ts_collected)
 }
 
@@ -416,7 +440,12 @@ pub fn build_dt_db(
     collected: Vec<DtRows>,
     ts_collected: &HashMap<(usize, usize), DtRows>,
 ) -> Result<Db, String> {
+    let timing = std::env::var_os("DT_TIMING").is_some();
+    let started = std::time::Instant::now();
     let mut db = Db::new(config.clone());
+    if timing {
+        timing_log(&format!("timing db_new: {:.2}s", started.elapsed().as_secs_f64()));
+    }
 
     // Pass 1: raw object id -> reference for catalogs and documents.
     let mut ref_maps: HashMap<String, HashMap<Vec<u8>, Ref>> = HashMap::new();
@@ -464,6 +493,7 @@ pub fn build_dt_db(
 
     // Pass 2: create catalog items and documents.
     for (plan, rows) in tables.iter().zip(collected.iter()) {
+        let plan_started = std::time::Instant::now();
         match plan.kind {
             ObjectKind::Catalog => {
                 for row in rows {
@@ -583,7 +613,6 @@ pub fn build_dt_db(
             }
             ObjectKind::InformationRegister => {
                 let meta = config.object(&plan.object);
-                let periodic = meta.map(|m| m.periodic).unwrap_or(false);
                 for row in rows {
                     let mut record = InformationRecord {
                         period: None,
@@ -620,23 +649,31 @@ pub fn build_dt_db(
                             record.dims.insert(attr_name.clone(), value);
                         }
                     }
-                    if periodic && period_pos.is_none() {
-                        // No period column mapped: keep every row instead of
-                        // collapsing rows that share dimensions.
-                        db.information_registers
-                            .entry(plan.object.clone())
-                            .or_default()
-                            .push(record);
-                    } else {
-                        let _ = db.write_information_record(&plan.object, record);
-                    }
+                    // Dump rows are the stored records themselves: append them
+                    // directly instead of the O(n) duplicate scan done by
+                    // `write_information_record` for every row.
+                    db.information_registers
+                        .entry(plan.object.clone())
+                        .or_default()
+                        .push(record);
                 }
             }
             _ => {}
         }
+        let elapsed = plan_started.elapsed().as_secs_f64();
+        if timing && elapsed > 0.2 {
+            timing_log(&format!(
+                "timing plan {:?} {} rows {}: {:.2}s",
+                plan.kind,
+                plan.object,
+                rows.len(),
+                elapsed
+            ));
+        }
     }
 
     // Pass 3: attach tabular section rows to their documents.
+    let pass3_started = std::time::Instant::now();
     for ((plan_index, ts_index), rows) in ts_collected {
         let plan = &tables[*plan_index];
         let ts = &plan.tabular[*ts_index];
@@ -681,6 +718,11 @@ pub fn build_dt_db(
                 .push(tabular_row);
         }
     }
+    timing_log(&format!(
+        "timing pass2+pass3 total: {:.2}s (pass3 {:.2}s)",
+        started.elapsed().as_secs_f64(),
+        pass3_started.elapsed().as_secs_f64()
+    ));
     Ok(db)
 }
 

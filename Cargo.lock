@@ -601,6 +601,7 @@ name = "clone1c-rust"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "flate2",
 ]
 
 [[package]]

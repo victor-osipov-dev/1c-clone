@@ -8,9 +8,9 @@
 //! [`encode`] keeps whichever is smaller.
 
 use std::io::Read;
+use flate2::{Decompress, FlushDecompress, Status};
 
 const MAX_OUTPUT: usize = 64 * 1024 * 1024;
-const MAX_BITS: usize = 15;
 /// Maximum payload of one stored block (LEN is a little-endian u16).
 const STORED_BLOCK_MAX: usize = 0xFFFF;
 
@@ -294,298 +294,34 @@ impl BitWriter {
 
 /// Inflate a raw DEFLATE stream (RFC 1951).
 pub fn inflate_raw(data: &[u8]) -> Result<Vec<u8>, String> {
-    let mut reader = BitReader { data, bit_pos: 0 };
-    let mut out = Vec::new();
+    let mut dec = Decompress::new(false);
+    let mut out: Vec<u8> = Vec::with_capacity((data.len().saturating_mul(3)).min(MAX_OUTPUT));
     loop {
-        let bfinal = reader.read_bits(1)? != 0;
-        let btype = reader.read_bits(2)?;
-        match btype {
-            0 => inflate_stored(&mut reader, &mut out)?,
-            1 => {
-                let lit = fixed_lit_tree()?;
-                let dist = fixed_dist_tree()?;
-                inflate_huffman(&mut reader, &mut out, &lit, &dist)?;
-            }
-            2 => {
-                let (lit, dist) = read_dynamic_trees(&mut reader)?;
-                inflate_huffman(&mut reader, &mut out, &lit, &dist)?;
-            }
-            _ => return Err("invalid DEFLATE block type 3".to_string()),
-        }
-        if bfinal {
-            break;
-        }
-    }
-    Ok(out)
-}
-
-struct BitReader<'a> {
-    data: &'a [u8],
-    bit_pos: usize,
-}
-
-impl<'a> BitReader<'a> {
-    fn read_bit(&mut self) -> Result<u32, String> {
-        let byte_idx = self.bit_pos >> 3;
-        if byte_idx >= self.data.len() {
-            return Err("unexpected end of DEFLATE stream".to_string());
-        }
-        let bit = (self.data[byte_idx] >> (self.bit_pos & 7)) & 1;
-        self.bit_pos += 1;
-        Ok(bit as u32)
-    }
-
-    fn read_bits(&mut self, count: u8) -> Result<u32, String> {
-        let mut value = 0u32;
-        for i in 0..count {
-            value |= self.read_bit()? << i;
-        }
-        Ok(value)
-    }
-
-    fn align_byte(&mut self) {
-        self.bit_pos = (self.bit_pos + 7) & !7;
-    }
-
-    fn read_u16_aligned(&mut self) -> Result<u16, String> {
-        let pos = self.bit_pos >> 3;
-        if pos + 2 > self.data.len() {
-            return Err("unexpected end of stored DEFLATE block".to_string());
-        }
-        let value = u16::from_le_bytes([self.data[pos], self.data[pos + 1]]);
-        self.bit_pos += 16;
-        Ok(value)
-    }
-
-    fn read_u8_aligned(&mut self) -> Result<u8, String> {
-        let pos = self.bit_pos >> 3;
-        if pos >= self.data.len() {
-            return Err("unexpected end of stored DEFLATE block".to_string());
-        }
-        let value = self.data[pos];
-        self.bit_pos += 8;
-        Ok(value)
-    }
-}
-
-/// Bit-level input shared by the in-memory and streaming inflaters.
-trait BitSource {
-    fn read_bit(&mut self) -> Result<u32, String>;
-    fn read_bits(&mut self, count: u8) -> Result<u32, String>;
-    fn align_byte(&mut self);
-    fn read_u16_aligned(&mut self) -> Result<u16, String>;
-    fn read_u8_aligned(&mut self) -> Result<u8, String>;
-}
-
-impl BitSource for BitReader<'_> {
-    fn read_bit(&mut self) -> Result<u32, String> {
-        BitReader::read_bit(self)
-    }
-    fn read_bits(&mut self, count: u8) -> Result<u32, String> {
-        BitReader::read_bits(self, count)
-    }
-    fn align_byte(&mut self) {
-        BitReader::align_byte(self)
-    }
-    fn read_u16_aligned(&mut self) -> Result<u16, String> {
-        BitReader::read_u16_aligned(self)
-    }
-    fn read_u8_aligned(&mut self) -> Result<u8, String> {
-        BitReader::read_u8_aligned(self)
-    }
-}
-
-/// Byte output shared by the in-memory and streaming inflaters.
-trait ByteSink {
-    /// Number of bytes written so far.
-    fn out_len(&self) -> u64;
-    /// Byte `distance` positions back from the end (1 = the last byte).
-    fn byte_at(&self, distance: usize) -> Option<u8>;
-    fn push(&mut self, byte: u8) -> Result<(), String>;
-}
-
-impl ByteSink for Vec<u8> {
-    fn out_len(&self) -> u64 {
-        self.len() as u64
-    }
-    fn byte_at(&self, distance: usize) -> Option<u8> {
-        if distance == 0 || distance > self.len() {
-            None
-        } else {
-            Some(self[self.len() - distance])
-        }
-    }
-    fn push(&mut self, byte: u8) -> Result<(), String> {
-        if self.len() >= MAX_OUTPUT {
+        let before_in = dec.total_in() as usize;
+        let before_out = dec.total_out();
+        if out.len() >= MAX_OUTPUT {
             return Err("DEFLATE output exceeds size limit".to_string());
         }
-        Vec::push(self, byte);
-        Ok(())
-    }
-}
-
-fn inflate_stored<S: BitSource, O: ByteSink>(reader: &mut S, out: &mut O) -> Result<(), String> {
-    reader.align_byte();
-    let len = reader.read_u16_aligned()?;
-    let nlen = reader.read_u16_aligned()?;
-    if len != !nlen {
-        return Err(format!(
-            "stored DEFLATE block length complement mismatch: {:04X}/{:04X} at output {}",
-            len,
-            nlen,
-            out.out_len()
-        ));
-    }
-    for _ in 0..len {
-        out.push(reader.read_u8_aligned()?)?;
-    }
-    Ok(())
-}
-
-#[derive(Debug)]
-struct Huffman {
-    count: [u16; MAX_BITS + 1],
-    symbol: Vec<u16>,
-}
-
-impl Huffman {
-    fn from_lengths(lengths: &[u8]) -> Result<Huffman, String> {
-        let mut count = [0u16; MAX_BITS + 1];
-        for &len in lengths {
-            if len as usize > MAX_BITS {
-                return Err(format!("Huffman code length {} exceeds 15", len));
-            }
-            count[len as usize] += 1;
+        // `decompress_vec` grows `out`; give it room so the loop usually
+        // finishes in one or two calls.
+        out.reserve((MAX_OUTPUT - out.len()).min(64 * 1024));
+        let status = dec
+            .decompress_vec(&data[before_in..], &mut out, FlushDecompress::None)
+            .map_err(|e| format!("DEFLATE error: {}", e))?;
+        if out.len() > MAX_OUTPUT {
+            return Err("DEFLATE output exceeds size limit".to_string());
         }
-        let mut left: i32 = 1;
-        for len in 1..=MAX_BITS {
-            left <<= 1;
-            left -= count[len] as i32;
-            if left < 0 {
-                return Err("oversubscribed Huffman tree".to_string());
-            }
-        }
-        let mut offsets = [0usize; MAX_BITS + 1];
-        let mut total = 0usize;
-        for len in 1..=MAX_BITS {
-            offsets[len] = total;
-            total += count[len] as usize;
-        }
-        let mut symbol = vec![0u16; total];
-        for (sym, &len) in lengths.iter().enumerate() {
-            if len != 0 {
-                let idx = offsets[len as usize];
-                symbol[idx] = sym as u16;
-                offsets[len as usize] += 1;
-            }
-        }
-        Ok(Huffman { count, symbol })
-    }
-
-    fn decode<S: BitSource>(&self, reader: &mut S) -> Result<u16, String> {
-        let mut code: i32 = 0;
-        let mut first: i32 = 0;
-        let mut index: i32 = 0;
-        for len in 1..=MAX_BITS {
-            code |= reader.read_bit()? as i32;
-            let count = self.count[len] as i32;
-            if code - count < first {
-                let idx = (index + (code - first)) as usize;
-                return self
-                    .symbol
-                    .get(idx)
-                    .copied()
-                    .ok_or_else(|| "invalid Huffman symbol index".to_string());
-            }
-            index += count;
-            first += count;
-            first <<= 1;
-            code <<= 1;
-        }
-        Err("invalid Huffman code".to_string())
-    }
-}
-
-fn fixed_lit_tree() -> Result<Huffman, String> {
-    let mut lengths = [0u8; 288];
-    for (i, len) in lengths.iter_mut().enumerate() {
-        *len = match i {
-            0..=143 => 8,
-            144..=255 => 9,
-            256..=279 => 7,
-            _ => 8,
-        };
-    }
-    Huffman::from_lengths(&lengths)
-}
-
-fn fixed_dist_tree() -> Result<Huffman, String> {
-    let lengths = [5u8; 32];
-    Huffman::from_lengths(&lengths)
-}
-
-fn read_dynamic_trees<S: BitSource>(reader: &mut S) -> Result<(Huffman, Huffman), String> {
-    let hlit = reader.read_bits(5)? as usize + 257;
-    let hdist = reader.read_bits(5)? as usize + 1;
-    let hclen = reader.read_bits(4)? as usize + 4;
-    if hlit > 288 {
-        return Err(format!("bad dynamic HLIT {}", hlit));
-    }
-    if hdist > 32 {
-        return Err(format!("bad dynamic HDIST {}", hdist));
-    }
-    const ORDER: [usize; 19] = [
-        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
-    ];
-    let mut code_lengths = [0u8; 19];
-    for &idx in ORDER.iter().take(hclen) {
-        code_lengths[idx] = reader.read_bits(3)? as u8;
-    }
-    let code_tree = Huffman::from_lengths(&code_lengths)?;
-    let total = hlit + hdist;
-    let mut lengths = vec![0u8; total];
-    let mut i = 0usize;
-    while i < total {
-        let sym = code_tree.decode(reader)?;
-        match sym {
-            0..=15 => {
-                lengths[i] = sym as u8;
-                i += 1;
-            }
-            16 => {
-                if i == 0 {
-                    return Err("dynamic DEFLATE repeat code 16 without previous length".to_string());
-                }
-                let prev = lengths[i - 1];
-                let repeat = 3 + reader.read_bits(2)? as usize;
-                if i + repeat > total {
-                    return Err("dynamic DEFLATE length repeat overflows tables".to_string());
-                }
-                for _ in 0..repeat {
-                    lengths[i] = prev;
-                    i += 1;
+        match status {
+            Status::StreamEnd => return Ok(out),
+            Status::Ok | Status::BufError => {
+                let consumed = dec.total_in() as usize - before_in;
+                let produced = dec.total_out() - before_out;
+                if consumed == 0 && produced == 0 {
+                    return Err("unexpected end of DEFLATE stream".to_string());
                 }
             }
-            17 => {
-                let repeat = 3 + reader.read_bits(3)? as usize;
-                if i + repeat > total {
-                    return Err("dynamic DEFLATE zero repeat overflows tables".to_string());
-                }
-                i += repeat;
-            }
-            18 => {
-                let repeat = 11 + reader.read_bits(7)? as usize;
-                if i + repeat > total {
-                    return Err("dynamic DEFLATE long zero repeat overflows tables".to_string());
-                }
-                i += repeat;
-            }
-            _ => return Err(format!("invalid code-length symbol {}", sym)),
         }
     }
-    let lit = Huffman::from_lengths(&lengths[..hlit])?;
-    let dist = Huffman::from_lengths(&lengths[hlit..])?;
-    Ok((lit, dist))
 }
 
 const LEN_BASE: [u16; 29] = [
@@ -604,214 +340,45 @@ const DIST_EXTRA: [u8; 30] = [
     13, 13,
 ];
 
-fn inflate_huffman<S: BitSource, O: ByteSink>(
-    reader: &mut S,
-    out: &mut O,
-    lit: &Huffman,
-    dist: &Huffman,
-) -> Result<(), String> {
-    loop {
-        let sym = lit.decode(reader)?;
-        match sym {
-            0..=255 => {
-                out.push(sym as u8)?;
-            }
-            256 => return Ok(()),
-            257..=285 => {
-                let li = (sym - 257) as usize;
-                let len = LEN_BASE[li] as usize + reader.read_bits(LEN_EXTRA[li])? as usize;
-                let dsym = dist.decode(reader)?;
-                if dsym > 29 {
-                    return Err(format!("invalid DEFLATE distance symbol {}", dsym));
-                }
-                let di = dsym as usize;
-                let distance =
-                    DIST_BASE[di] as usize + reader.read_bits(DIST_EXTRA[di])? as usize;
-                if distance == 0 || distance as u64 > out.out_len() {
-                    return Err(format!(
-                        "DEFLATE back-reference distance {} exceeds output {}",
-                        distance,
-                        out.out_len()
-                    ));
-                }
-                for _ in 0..len {
-                    let b = out
-                        .byte_at(distance)
-                        .ok_or_else(|| "DEFLATE back-reference out of window".to_string())?;
-                    out.push(b)?;
-                }
-            }
-            _ => return Err(format!("invalid DEFLATE length symbol {}", sym)),
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Streaming inflater
 // ---------------------------------------------------------------------------
 
-/// Compressed input is read in chunks of this size.
-const INPUT_CHUNK: usize = 64 * 1024;
-
-/// Incremental bit input over any [`Read`] source: pulls a chunk when fewer
-/// bits than requested are buffered and compacts consumed bytes.
-struct StreamInput<R: Read> {
-    src: R,
-    buf: Vec<u8>,
-    pos: usize,
-    bit: u8,
-    eof: bool,
-}
-
-impl<R: Read> StreamInput<R> {
-    fn new(src: R) -> Self {
-        StreamInput {
-            src,
-            buf: Vec::new(),
-            pos: 0,
-            bit: 0,
-            eof: false,
-        }
-    }
-
-    fn available_bits(&self) -> usize {
-        (self.buf.len() - self.pos) * 8 - self.bit as usize
-    }
-
-    fn ensure(&mut self, bits: usize) -> Result<(), String> {
-        while self.available_bits() < bits {
-            if self.eof {
-                return Err("unexpected end of DEFLATE stream".to_string());
-            }
-            if self.pos > INPUT_CHUNK {
-                self.buf.drain(..self.pos);
-                self.pos = 0;
-            }
-            let mut chunk = [0u8; INPUT_CHUNK];
-            let n = self.src.read(&mut chunk).map_err(|e| e.to_string())?;
-            if n == 0 {
-                self.eof = true;
-            } else {
-                self.buf.extend_from_slice(&chunk[..n]);
-            }
-        }
-        Ok(())
-    }
-}
-
-impl<R: Read> BitSource for StreamInput<R> {
-    fn read_bit(&mut self) -> Result<u32, String> {
-        self.ensure(1)?;
-        let bit = (self.buf[self.pos] >> self.bit) & 1;
-        self.bit += 1;
-        if self.bit == 8 {
-            self.bit = 0;
-            self.pos += 1;
-        }
-        Ok(bit as u32)
-    }
-
-    fn read_bits(&mut self, count: u8) -> Result<u32, String> {
-        let mut value = 0u32;
-        for i in 0..count {
-            value |= self.read_bit()? << i;
-        }
-        Ok(value)
-    }
-
-    fn align_byte(&mut self) {
-        if self.bit > 0 {
-            self.bit = 0;
-            self.pos += 1;
-        }
-    }
-
-    fn read_u16_aligned(&mut self) -> Result<u16, String> {
-        self.ensure(16)?;
-        let value = u16::from_le_bytes([self.buf[self.pos], self.buf[self.pos + 1]]);
-        self.pos += 2;
-        Ok(value)
-    }
-
-    fn read_u8_aligned(&mut self) -> Result<u8, String> {
-        self.ensure(8)?;
-        let value = self.buf[self.pos];
-        self.pos += 1;
-        Ok(value)
-    }
-}
-
-/// Output sink that keeps the last 32 KiB for back-references and buffers the
-/// freshly produced bytes until the caller drains them.
-struct OutputWindow {
-    window: Vec<u8>,
-    head: usize,
-    total: u64,
-    pending: Vec<u8>,
-    limit: Option<u64>,
-}
-
-impl OutputWindow {
-    fn new(limit: Option<u64>) -> Self {
-        OutputWindow {
-            window: Vec::new(),
-            head: 0,
-            total: 0,
-            pending: Vec::new(),
-            limit,
-        }
-    }
-}
-
-impl ByteSink for OutputWindow {
-    fn out_len(&self) -> u64 {
-        self.total
-    }
-
-    fn byte_at(&self, distance: usize) -> Option<u8> {
-        if distance == 0 || distance as u64 > self.total || distance > self.window.len() {
-            return None;
-        }
-        Some(self.window[(self.head + WINDOW_SIZE - distance) % WINDOW_SIZE])
-    }
-
-    fn push(&mut self, byte: u8) -> Result<(), String> {
-        if let Some(limit) = self.limit {
-            if self.total >= limit {
-                return Err("DEFLATE output exceeds size limit".to_string());
-            }
-        }
-        if self.window.len() < WINDOW_SIZE {
-            self.window.push(byte);
-            self.head = self.window.len() % WINDOW_SIZE;
-        } else {
-            self.window[self.head] = byte;
-            self.head = (self.head + 1) % WINDOW_SIZE;
-        }
-        self.total += 1;
-        self.pending.push(byte);
-        Ok(())
-    }
-}
+/// Compressed bytes are read from the source in chunks of this size.
+const STREAM_INPUT_CHUNK: usize = 64 * 1024;
+/// Inflated bytes are produced in chunks of this size.
+const STREAM_OUTPUT_CHUNK: usize = 64 * 1024;
 
 /// Streaming raw-DEFLATE decoder: implements [`Read`] over the inflated bytes
-/// while keeping only a 32 KiB history window and the undrained output in
-/// memory, so arbitrarily large streams (multi-GB `.dt` dumps) can be decoded.
+/// while keeping only fixed-size input and output buffers in memory, so
+/// arbitrarily large streams (multi-GB `.dt` dumps) can be decoded.
 pub struct Inflater<R: Read> {
-    input: StreamInput<R>,
-    out: OutputWindow,
-    block: Option<(Huffman, Huffman)>,
-    last_block: bool,
+    src: R,
+    dec: Decompress,
+    in_buf: Vec<u8>,
+    in_pos: usize,
+    in_len: usize,
+    out_buf: Vec<u8>,
+    out_pos: usize,
+    out_len: usize,
+    limit: Option<u64>,
+    src_eof: bool,
     done: bool,
 }
 
 impl<R: Read> Inflater<R> {
     pub fn new(src: R) -> Self {
         Inflater {
-            input: StreamInput::new(src),
-            out: OutputWindow::new(None),
-            block: None,
-            last_block: false,
+            src,
+            dec: Decompress::new(false),
+            in_buf: vec![0u8; STREAM_INPUT_CHUNK],
+            in_pos: 0,
+            in_len: 0,
+            out_buf: vec![0u8; STREAM_OUTPUT_CHUNK],
+            out_pos: 0,
+            out_len: 0,
+            limit: None,
+            src_eof: false,
             done: false,
         }
     }
@@ -819,92 +386,73 @@ impl<R: Read> Inflater<R> {
     /// Same as [`Inflater::new`] but stops with an error once more than
     /// `limit` bytes have been produced.
     pub fn with_limit(src: R, limit: u64) -> Self {
-        Inflater {
-            input: StreamInput::new(src),
-            out: OutputWindow::new(Some(limit)),
-            block: None,
-            last_block: false,
-            done: false,
-        }
+        let mut inflater = Inflater::new(src);
+        inflater.limit = Some(limit);
+        inflater
     }
 
-    fn next_block(&mut self) -> Result<(), String> {
-        let bfinal = self.input.read_bits(1)? != 0;
-        let btype = self.input.read_bits(2)?;
-        self.last_block = bfinal;
-        match btype {
-            0 => {
-                inflate_stored(&mut self.input, &mut self.out)?;
-                if bfinal {
-                    self.done = true;
+    fn refill(&mut self) -> std::io::Result<()> {
+        self.out_pos = 0;
+        self.out_len = 0;
+        while self.out_len == 0 {
+            if self.done {
+                return Ok(());
+            }
+            if self.in_pos == self.in_len && !self.src_eof {
+                let n = self.src.read(&mut self.in_buf)?;
+                if n == 0 {
+                    self.src_eof = true;
+                } else {
+                    self.in_pos = 0;
+                    self.in_len = n;
                 }
             }
-            1 => self.block = Some((fixed_lit_tree()?, fixed_dist_tree()?)),
-            2 => self.block = Some(read_dynamic_trees(&mut self.input)?),
-            _ => return Err("invalid DEFLATE block type 3".to_string()),
-        }
-        Ok(())
-    }
-
-    /// Decodes one symbol of the current block (or starts the next block).
-    fn step(&mut self) -> Result<(), String> {
-        loop {
-            match self.block.take() {
-                Some((lit, dist)) => {
-                    let ended = self.decode_symbol(&lit, &dist)?;
-                    if !ended {
-                        self.block = Some((lit, dist));
-                    } else if self.last_block {
-                        self.done = true;
-                    }
-                    return Ok(());
-                }
-                None => {
-                    if self.done {
-                        return Ok(());
-                    }
-                    self.next_block()?;
-                }
-            }
-        }
-    }
-
-    fn decode_symbol(&mut self, lit: &Huffman, dist: &Huffman) -> Result<bool, String> {
-        let sym = lit.decode(&mut self.input)?;
-        match sym {
-            0..=255 => {
-                self.out.push(sym as u8)?;
-                Ok(false)
-            }
-            256 => Ok(true),
-            257..=285 => {
-                let li = (sym - 257) as usize;
-                let len = LEN_BASE[li] as usize + self.input.read_bits(LEN_EXTRA[li])? as usize;
-                let dsym = dist.decode(&mut self.input)?;
-                if dsym > 29 {
-                    return Err(format!("invalid DEFLATE distance symbol {}", dsym));
-                }
-                let di = dsym as usize;
-                let distance =
-                    DIST_BASE[di] as usize + self.input.read_bits(DIST_EXTRA[di])? as usize;
-                if distance == 0 || distance as u64 > self.out.out_len() {
-                    return Err(format!(
-                        "DEFLATE back-reference distance {} exceeds output {}",
-                        distance,
-                        self.out.out_len()
+            let before_in = self.dec.total_in();
+            let before_out = self.dec.total_out();
+            let status = self
+                .dec
+                .decompress(
+                    &self.in_buf[self.in_pos..self.in_len],
+                    &mut self.out_buf,
+                    FlushDecompress::None,
+                )
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            let consumed = (self.dec.total_in() - before_in) as usize;
+            let produced = (self.dec.total_out() - before_out) as usize;
+            self.in_pos += consumed;
+            self.out_len = produced;
+            if let Some(limit) = self.limit {
+                if self.dec.total_out() > limit {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "DEFLATE output exceeds size limit",
                     ));
                 }
-                for _ in 0..len {
-                    let b = self
-                        .out
-                        .byte_at(distance)
-                        .ok_or_else(|| "DEFLATE back-reference out of window".to_string())?;
-                    self.out.push(b)?;
-                }
-                Ok(false)
             }
-            _ => Err(format!("invalid DEFLATE length symbol {}", sym)),
+            match status {
+                Status::StreamEnd => {
+                    self.done = true;
+                    return Ok(());
+                }
+                Status::Ok | Status::BufError => {
+                    if consumed == 0 && produced == 0 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "unexpected end of DEFLATE stream",
+                        ));
+                    }
+                    // No more compressed bytes: the next pass lets the
+                    // decompressor report `StreamEnd` or truncation.
+                    if self.src_eof && self.in_pos == self.in_len && produced == 0 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "unexpected end of DEFLATE stream",
+                        ));
+                    }
+                }
+            }
         }
+        Ok(())
     }
 }
 
@@ -913,12 +461,15 @@ impl<R: Read> Read for Inflater<R> {
         if buf.is_empty() {
             return Ok(0);
         }
-        while self.out.pending.len() < buf.len() && !self.done {
-            self.step().map_err(std::io::Error::other)?;
+        if self.out_pos == self.out_len {
+            self.refill()?;
+            if self.out_len == 0 {
+                return Ok(0);
+            }
         }
-        let n = buf.len().min(self.out.pending.len());
-        buf[..n].copy_from_slice(&self.out.pending[..n]);
-        self.out.pending.drain(..n);
+        let n = (self.out_len - self.out_pos).min(buf.len());
+        buf[..n].copy_from_slice(&self.out_buf[self.out_pos..self.out_pos + n]);
+        self.out_pos += n;
         Ok(n)
     }
 }
@@ -1022,6 +573,26 @@ mod tests {
                 assert_eq!(out, original.as_bytes(), "step {}", step);
             }
         }
+    }
+
+    #[test]
+    fn streaming_inflater_reads_byte_by_byte_past_the_last_block() {
+        let original = "final block boundary ".repeat(500);
+        let encoded = encode(original.as_bytes());
+        let mut stream = Inflater::new(ChunkedReader {
+            data: &encoded,
+            step: 5,
+        });
+        let mut out = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            let n = stream.read(&mut byte).unwrap();
+            if n == 0 {
+                break;
+            }
+            out.push(byte[0]);
+        }
+        assert_eq!(out, original.as_bytes());
     }
 
     #[test]

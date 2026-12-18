@@ -1972,8 +1972,14 @@ pub struct DtPlanSet {
 pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
     src: &mut R,
 ) -> Result<DtPlanSet, String> {
+    let started = std::time::Instant::now();
     let sections = crate::storage::dt::DtReader::new(&mut *src)?
         .read_folders_with_schema(&["Config", "Params"])?;
+    crate::core::dt_load::timing_log(&format!(
+        "timing plans.read_sections: {:.2}s",
+        started.elapsed().as_secs_f64()
+    ));
+    let started = std::time::Instant::now();
     let mut folders = sections.folders;
     let params: Vec<DbParamInfo> = folders
         .remove("Params")
@@ -1989,25 +1995,99 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
             payload: classify_param_payload(&entry.data),
         })
         .collect();
+    crate::core::dt_load::timing_log(&format!(
+        "timing plans.params_classify: {:.2}s ({} params)",
+        started.elapsed().as_secs_f64(),
+        params.len()
+    ));
+    let started = std::time::Instant::now();
     let mappings = extract_name_mappings(&params);
     let db_names = extract_db_names(&params).unwrap_or_default();
+    crate::core::dt_load::timing_log(&format!(
+        "timing plans.mappings+dbnames: {:.2}s ({} mappings, {} db names)",
+        started.elapsed().as_secs_f64(),
+        mappings.len(),
+        db_names.len()
+    ));
+    let started = std::time::Instant::now();
     let schema = sections
         .database_schema
         .as_ref()
         .map(db_schema_from_dt)
         .transpose()?
         .ok_or_else(|| "DataBase section has no DBSchema".to_string())?;
-    let files: Vec<ConfigFile> = folders
-        .remove("Config")
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|entry| decode_config_file(entry.name, &entry.data))
-        .collect();
+    crate::core::dt_load::timing_log(&format!(
+        "timing plans.schema: {:.2}s ({} tables)",
+        started.elapsed().as_secs_f64(),
+        schema.tables.len()
+    ));
+    let started = std::time::Instant::now();
+    let config_entries = folders.remove("Config").unwrap_or_default();
+    let total_entries = config_entries.len();
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8)
+        .min(total_entries.max(1));
+    let files: Vec<ConfigFile> = if workers <= 1 {
+        config_entries
+            .into_iter()
+            .filter_map(|entry| decode_config_file(entry.name, &entry.data))
+            .collect()
+    } else {
+        let mut buckets: Vec<Vec<(usize, crate::storage::dt::DtEntry)>> =
+            (0..workers).map(|_| Vec::new()).collect();
+        for (index, entry) in config_entries.into_iter().enumerate() {
+            buckets[index % workers].push((index, entry));
+        }
+        let mut decoded: Vec<(usize, ConfigFile)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = buckets
+                .into_iter()
+                .map(|bucket| {
+                    scope.spawn(move || {
+                        bucket
+                            .into_iter()
+                            .filter_map(|(index, entry)| {
+                                decode_config_file(entry.name, &entry.data)
+                                    .map(|file| (index, file))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let mut out = Vec::new();
+            for handle in handles {
+                out.extend(handle.join().unwrap_or_default());
+            }
+            out
+        });
+        decoded.sort_by_key(|(index, _)| *index);
+        decoded.into_iter().map(|(_, file)| file).collect()
+    };
     if files.is_empty() {
         return Err("Config file store has no metadata files".to_string());
     }
+    crate::core::dt_load::timing_log(&format!(
+        "timing plans.decode_config_files: {:.2}s ({} files of {}, workers {})",
+        started.elapsed().as_secs_f64(),
+        files.len(),
+        total_entries,
+        workers
+    ));
+    let started = std::time::Instant::now();
     let config = build_configuration_from_files(&files, &mappings, Some(&schema))?;
+    crate::core::dt_load::timing_log(&format!(
+        "timing plans.build_configuration: {:.2}s",
+        started.elapsed().as_secs_f64()
+    ));
+    let started = std::time::Instant::now();
     let config_guids = config_object_guids(&files);
+    crate::core::dt_load::timing_log(&format!(
+        "timing plans.config_guids: {:.2}s ({} objects)",
+        started.elapsed().as_secs_f64(),
+        config_guids.len()
+    ));
+    let started = std::time::Instant::now();
     let tables = crate::core::dt_load::derive_dt_tables(
         &config,
         &schema,
@@ -2015,6 +2095,11 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
         &db_names,
         &config_guids,
     );
+    crate::core::dt_load::timing_log(&format!(
+        "timing plans.derive_tables: {:.2}s ({} tables)",
+        started.elapsed().as_secs_f64(),
+        tables.len()
+    ));
     Ok(DtPlanSet {
         config,
         schema,
