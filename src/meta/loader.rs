@@ -1935,6 +1935,65 @@ pub fn load_configuration_from_dt<R: std::io::Read>(src: R) -> Result<Configurat
     build_configuration_from_files(&files, &mappings, schema.as_ref())
 }
 
+/// Loads a whole `.dt` dump into a [`crate::core::Db`]: the configuration (as
+/// in [`load_configuration_from_dt`]) plus catalog items and documents.
+///
+/// The source is streamed twice (metadata first, then table rows), so it must
+/// be seekable. Returns the configuration, the database and the derived
+/// object/table plans.
+pub fn load_dt_database<R: std::io::Read + std::io::Seek>(
+    src: &mut R,
+) -> Result<(Configuration, crate::core::Db, Vec<crate::core::dt_load::DtObjectTable>), String>
+{
+    let sections = crate::storage::dt::DtReader::new(&mut *src)?
+        .read_folders_with_schema(&["Config", "Params"])?;
+    let mut folders = sections.folders;
+    let params: Vec<DbParamInfo> = folders
+        .remove("Params")
+        .unwrap_or_default()
+        .into_iter()
+        .map(|entry| DbParamInfo {
+            filename: entry.name,
+            creation: None,
+            modified: None,
+            attributes: 0,
+            data_size: entry.data.len() as u64,
+            partno: 0,
+            payload: classify_param_payload(&entry.data),
+        })
+        .collect();
+    let mappings = extract_name_mappings(&params);
+    let db_names = extract_db_names(&params).unwrap_or_default();
+    let schema = sections
+        .database_schema
+        .as_ref()
+        .map(db_schema_from_dt)
+        .transpose()?
+        .ok_or_else(|| "DataBase section has no DBSchema".to_string())?;
+    let files: Vec<ConfigFile> = folders
+        .remove("Config")
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|entry| decode_config_file(entry.name, &entry.data))
+        .collect();
+    if files.is_empty() {
+        return Err("Config file store has no metadata files".to_string());
+    }
+    let config = build_configuration_from_files(&files, &mappings, Some(&schema))?;
+    let config_guids = config_object_guids(&files);
+    let tables = crate::core::dt_load::derive_dt_tables(
+        &config,
+        &schema,
+        &mappings,
+        &db_names,
+        &config_guids,
+    );
+    src.seek(std::io::SeekFrom::Start(0))
+        .map_err(|e| format!("rewind DT source: {}", e))?;
+    let db = crate::core::dt_load::load_dt_db(&mut *src, &config, &schema, &tables)?;
+    Ok((config, db, tables))
+}
+
 // ---------------------------------------------------------------------------
 // Data-driven physical mapping (CONFIG GUIDs + DBNames + DBSCHEMA)
 // ---------------------------------------------------------------------------
@@ -1994,8 +2053,13 @@ fn collect_attr_guids(value: &V8Value, out: &mut Vec<ConfigNamedGuid>) {
 /// confirmed metadata <-> physical column mapping.
 pub fn load_config_object_guids(file: &Cd1File) -> Result<Vec<ConfigObjectGuid>, String> {
     let files = load_config_files(file)?;
+    Ok(config_object_guids(&files))
+}
+
+/// [`load_config_object_guids`] over already decoded CONFIG files.
+pub(crate) fn config_object_guids(files: &[ConfigFile]) -> Vec<ConfigObjectGuid> {
     let mut out = Vec::new();
-    for cf in &files {
+    for cf in files {
         let Some((desc, _type_guid, _code)) = object_metadata_info(&cf.value) else {
             continue;
         };
@@ -2040,7 +2104,7 @@ pub fn load_config_object_guids(file: &Cd1File) -> Result<Vec<ConfigObjectGuid>,
             tabular_sections,
         });
     }
-    Ok(out)
+    out
 }
 
 #[derive(Debug, Clone, PartialEq)]

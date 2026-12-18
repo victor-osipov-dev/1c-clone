@@ -5,7 +5,8 @@
 //!   dt_info <path-to-dt> <folder>     rows of a file store (`Config`, `Params`, ...)
 //!   dt_info <path-to-dt> rows [N]     row counts per data table (N shown, default 12)
 
-use clone1c_rust::meta::loader::load_configuration_from_dt;
+use clone1c_rust::meta::loader::{load_configuration_from_dt, load_dt_database};
+use clone1c_rust::meta::ObjectKind;
 use clone1c_rust::storage::dt::{read_dt_folder, DtReader, DtValue};
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -56,6 +57,60 @@ fn main() {
     };
 
     if let Some(folder) = args.get(2) {
+        if folder == "import" {
+            let mut file = match File::open(path) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    std::process::exit(1);
+                }
+            };
+            let started = std::time::Instant::now();
+            match load_dt_database(&mut file) {
+                Ok((config, db, tables)) => {
+                    println!(
+                        "imported: objects={} mapped_tables={}",
+                        config.objects.len(),
+                        tables.len()
+                    );
+                    let mut catalogs: Vec<(usize, &str)> = Vec::new();
+                    let mut documents: Vec<(usize, &str)> = Vec::new();
+                    for plan in &tables {
+                        match plan.kind {
+                            ObjectKind::Catalog => catalogs.push((
+                                db.catalog_items(&plan.object).len(),
+                                plan.object.as_str(),
+                            )),
+                            ObjectKind::Document => documents.push((
+                                db.documents(&plan.object).len(),
+                                plan.object.as_str(),
+                            )),
+                            _ => {}
+                        }
+                    }
+                    let catalog_total: usize = catalogs.iter().map(|c| c.0).sum();
+                    let document_total: usize = documents.iter().map(|d| d.0).sum();
+                    println!(
+                        "db: catalog_items={} documents={}",
+                        catalog_total, document_total
+                    );
+                    catalogs.sort_by_key(|c| std::cmp::Reverse(c.0));
+                    for (count, name) in catalogs.iter().take(10) {
+                        println!("  {:>6} items  {}", count, name);
+                    }
+                    documents.sort_by_key(|d| std::cmp::Reverse(d.0));
+                    for (count, name) in documents.iter().take(5) {
+                        println!("  {:>6} docs   {}", count, name);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    std::process::exit(1);
+                }
+            }
+            println!("elapsed: {:.1}s", started.elapsed().as_secs_f64());
+            return;
+        }
         if folder == "rows" {
             let max_tables: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(12);
             let mut counts: Vec<usize> = Vec::new();

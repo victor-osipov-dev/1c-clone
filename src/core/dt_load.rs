@@ -12,12 +12,16 @@
 //! * `B`/`R`/`E` references - raw object id bytes have no resolvable key yet,
 //!   so they decode to `Неопределено` (resolved once reference maps exist).
 
-use super::value::Value;
+use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
+
+use super::db::{Db, DocumentObject};
+use super::value::{Ref, Value};
 use crate::meta::loader::{
     ConfigObjectGuid, DbNameEntry, DbSchema, MetaObjectMapping, SchemaField,
 };
-use crate::meta::{Attribute, AttributeRole, Configuration, MetadataObject, ObjectKind, TypeDef};
-use crate::storage::dt::{ticks_to_date, DtValue};
+use crate::meta::{Configuration, ObjectKind};
+use crate::storage::dt::{ticks_to_date, DtReader, DtValue};
 
 /// Text of a DT value: UTF-16 strings as-is, byte strings as UTF-8.
 pub fn dt_text(value: &DtValue) -> String {
@@ -71,12 +75,14 @@ pub fn field_value(field: &SchemaField, value: Option<&DtValue>) -> Value {
 
 /// Where one catalog/document lives in a `.dt` dump: the schema table and the
 /// field names of its standard columns and attributes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DtObjectTable {
     pub object: String,
     pub kind: ObjectKind,
     /// Schema table name (`Reference53`, `Document412`).
     pub table: String,
+    /// All schema field names of the table, in row order.
+    pub fields: Vec<String>,
     pub id_field: String,
     pub code_field: Option<String>,
     pub description_field: Option<String>,
@@ -84,8 +90,22 @@ pub struct DtObjectTable {
     pub number_field: Option<String>,
     pub date_field: Option<String>,
     pub posted_field: Option<String>,
-    /// Attribute name -> schema field name.
-    pub attributes: Vec<(String, String)>,
+    /// Attribute name -> schema field (type included).
+    pub attributes: Vec<(String, SchemaField)>,
+    /// Documents only: tabular sections (sub-tables `VT<id>`).
+    pub tabular: Vec<DtTabularTable>,
+}
+
+/// One tabular section of a document in a `.dt` dump.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DtTabularTable {
+    pub section: String,
+    /// Sub-table name (`VT1622`).
+    pub table: String,
+    /// Row-number field (`LineNo1623`).
+    pub line_no_field: String,
+    /// Section attribute name -> schema field.
+    pub attributes: Vec<(String, SchemaField)>,
 }
 
 /// Derives the `.dt` table/field mapping for every catalog and document from
@@ -151,18 +171,90 @@ pub fn derive_dt_tables(
                 continue;
             };
             let field_name = format!("Fld{}", entry.id);
-            if table
+            if let Some(schema_field) = table
                 .fields
                 .iter()
-                .any(|f| f.name.eq_ignore_ascii_case(&field_name))
+                .find(|f| f.name.eq_ignore_ascii_case(&field_name))
             {
-                attributes.push((attr.name.clone(), field_name));
+                attributes.push((attr.name.clone(), schema_field.clone()));
+            }
+        }
+        let mut tabular = Vec::new();
+        if object.kind == ObjectKind::Document {
+            let ts_guids = config_guids
+                .iter()
+                .find(|g| g.object_name == object.name)
+                .map(|g| g.tabular_sections.as_slice())
+                .unwrap_or(&[]);
+            for (index, ts) in object.tabular_sections.iter().enumerate() {
+                let Some(ts_info) = ts_guids
+                    .iter()
+                    .find(|g| g.name == ts.name)
+                    .or_else(|| ts_guids.get(index))
+                else {
+                    continue;
+                };
+                let Some(vt) = db_names.iter().find(|e| {
+                    e.name.eq_ignore_ascii_case("VT")
+                        && e.guid.eq_ignore_ascii_case(&ts_info.guid)
+                }) else {
+                    continue;
+                };
+                let sub_name = format!("VT{}", vt.id);
+                let Some(sub) = table
+                    .sub_tables
+                    .iter()
+                    .find(|s| s.name.eq_ignore_ascii_case(&sub_name))
+                else {
+                    continue;
+                };
+                let Some(line_no_field) = sub
+                    .fields
+                    .iter()
+                    .find(|f| f.name.to_ascii_lowercase().starts_with("lineno"))
+                    .map(|f| f.name.clone())
+                else {
+                    continue;
+                };
+                let mut ts_attributes = Vec::new();
+                for (attr_index, attr) in ts.attributes.iter().enumerate() {
+                    let guid = ts_info
+                        .attributes
+                        .iter()
+                        .find(|g| g.name == attr.name)
+                        .or_else(|| ts_info.attributes.get(attr_index))
+                        .map(|g| g.guid.clone());
+                    let Some(guid) = guid else {
+                        continue;
+                    };
+                    let Some(entry) = db_names.iter().find(|e| {
+                        e.name.eq_ignore_ascii_case("Fld")
+                            && e.guid.eq_ignore_ascii_case(&guid)
+                    }) else {
+                        continue;
+                    };
+                    let field_name = format!("Fld{}", entry.id);
+                    if let Some(schema_field) = sub
+                        .fields
+                        .iter()
+                        .find(|f| f.name.eq_ignore_ascii_case(&field_name))
+                    {
+                        ts_attributes.push((attr.name.clone(), schema_field.clone()));
+                    }
+                }
+                tabular.push(DtTabularTable {
+                    section: ts.name.clone(),
+                    table: sub.name.clone(),
+                    line_no_field,
+                    attributes: ts_attributes,
+                });
             }
         }
         out.push(DtObjectTable {
             object: object.name.clone(),
             kind: object.kind.clone(),
             table: table.name.clone(),
+            fields: table.fields.iter().map(|f| f.name.clone()).collect(),
             id_field,
             code_field: field("Code"),
             description_field: field("Description"),
@@ -171,15 +263,243 @@ pub fn derive_dt_tables(
             date_field: field("Date_Time"),
             posted_field: field("Posted"),
             attributes,
+            tabular,
         });
     }
     out
+}
+
+/// Rows collected for one planned table (field values in schema order).
+pub type DtRows = Vec<Vec<Option<DtValue>>>;
+
+/// Streams the `DataBase` section of a dump and builds a [`Db`] for the
+/// planned catalogs and documents (see [`derive_dt_tables`]).
+pub fn load_dt_db<R: Read>(
+    src: R,
+    config: &Configuration,
+    schema: &DbSchema,
+    tables: &[DtObjectTable],
+) -> Result<Db, String> {
+    let index_of: HashMap<&str, usize> = schema
+        .tables
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.name.as_str(), i))
+        .collect();
+    let mut plan_by_index: HashMap<usize, usize> = HashMap::new();
+    for (plan_index, plan) in tables.iter().enumerate() {
+        if let Some(index) = index_of.get(plan.table.as_str()) {
+            plan_by_index.insert(*index, plan_index);
+        }
+    }
+    let mut collected: Vec<DtRows> = vec![Vec::new(); tables.len()];
+    DtReader::new(src)?.read_database(|index, values| {
+        if let Some(plan_index) = plan_by_index.get(&index) {
+            collected[*plan_index].push(values);
+        }
+        Ok(())
+    })?;
+    build_dt_db(config, tables, collected)
+}
+
+/// Builds a [`Db`] from already collected rows: catalogs become items keyed by
+/// code (an id-based fallback when the code is empty), documents are saved by
+/// number, and reference attributes are resolved through the id -> object key
+/// maps of the same dump pass.
+pub fn build_dt_db(
+    config: &Configuration,
+    tables: &[DtObjectTable],
+    collected: Vec<DtRows>,
+) -> Result<Db, String> {
+    let mut db = Db::new(config.clone());
+
+    // Pass 1: raw object id -> reference for catalogs and documents.
+    let mut ref_maps: HashMap<String, HashMap<Vec<u8>, Ref>> = HashMap::new();
+    for (plan, rows) in tables.iter().zip(collected.iter()) {
+        let Some(id_pos) = position(plan, &plan.id_field) else { continue };
+        let key_field = match plan.kind {
+            ObjectKind::Catalog => plan.code_field.as_ref(),
+            ObjectKind::Document => plan.number_field.as_ref(),
+            _ => None,
+        };
+        let key_pos = key_field.and_then(|f| position(plan, f));
+        let mut map = HashMap::new();
+        for row in rows {
+            let Some(id) = at(row, id_pos).and_then(binary_key) else { continue };
+            let key = key_pos
+                .and_then(|p| at(row, p))
+                .and_then(text_value)
+                .filter(|k| !k.is_empty())
+                .unwrap_or_else(|| format!("#{}", hex(&id)));
+            map.insert(id, Ref::new(&plan.object, &key));
+        }
+        ref_maps.insert(plan.table.clone(), map);
+    }
+
+    // Pass 2: create catalog items and documents.
+    for (plan, rows) in tables.iter().zip(collected.iter()) {
+        match plan.kind {
+            ObjectKind::Catalog => {
+                let code_pos = plan.code_field.as_ref().and_then(|f| position(plan, f));
+                let description_pos = plan
+                    .description_field
+                    .as_ref()
+                    .and_then(|f| position(plan, f));
+                let marked_pos = plan.marked_field.as_ref().and_then(|f| position(plan, f));
+                for row in rows {
+                    let code = code_pos
+                        .and_then(|p| at(row, p))
+                        .and_then(text_value)
+                        .unwrap_or_default();
+                    let code = if code.is_empty() {
+                        let id = position(plan, &plan.id_field)
+                            .and_then(|p| at(row, p))
+                            .and_then(binary_key)
+                            .unwrap_or_default();
+                        format!("#{}", hex(&id))
+                    } else {
+                        code
+                    };
+                    let description = description_pos
+                        .and_then(|p| at(row, p))
+                        .and_then(text_value)
+                        .unwrap_or_default();
+                    if db.create_catalog_item(&plan.object, &code, &description).is_err() {
+                        continue;
+                    }
+                    if let Some(item) = db.catalog_item_mut(&plan.object, &code) {
+                        item.marked = marked_pos
+                            .and_then(|p| at(row, p))
+                            .map(|v| dt_number(v) != 0.0)
+                            .unwrap_or(false);
+                        for (attr_name, field) in &plan.attributes {
+                            let value = position(plan, &field.name)
+                                .and_then(|p| at(row, p))
+                                .map(|v| decode_with_refs(v, field, &ref_maps))
+                                .unwrap_or(Value::Null);
+                            item.attrs.insert(attr_name.clone(), value);
+                        }
+                    }
+                }
+            }
+            ObjectKind::Document => {
+                let number_pos = plan.number_field.as_ref().and_then(|f| position(plan, f));
+                let date_pos = plan.date_field.as_ref().and_then(|f| position(plan, f));
+                let posted_pos = plan.posted_field.as_ref().and_then(|f| position(plan, f));
+                let marked_pos = plan.marked_field.as_ref().and_then(|f| position(plan, f));
+                for row in rows {
+                    let number = number_pos
+                        .and_then(|p| at(row, p))
+                        .map(|v| text_value(v).unwrap_or_else(|| dt_text(v)))
+                        .unwrap_or_default();
+                    if number.is_empty() {
+                        continue;
+                    }
+                    let date = date_pos
+                        .and_then(|p| at(row, p))
+                        .map(|v| ticks_to_date(dt_number(v) as i64))
+                        .unwrap_or_default();
+                    let mut attrs = BTreeMap::new();
+                    for (attr_name, field) in &plan.attributes {
+                        let value = position(plan, &field.name)
+                            .and_then(|p| at(row, p))
+                            .map(|v| decode_with_refs(v, field, &ref_maps))
+                            .unwrap_or(Value::Null);
+                        attrs.insert(attr_name.clone(), value);
+                    }
+                    let document = DocumentObject {
+                        number,
+                        date,
+                        posted: posted_pos
+                            .and_then(|p| at(row, p))
+                            .map(|v| dt_number(v) != 0.0)
+                            .unwrap_or(false),
+                        marked: marked_pos
+                            .and_then(|p| at(row, p))
+                            .map(|v| dt_number(v) != 0.0)
+                            .unwrap_or(false),
+                        written: true,
+                        attrs,
+                        tabular: BTreeMap::new(),
+                    };
+                    let _ = db.save_document(&plan.object, document);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(db)
+}
+
+fn position(plan: &DtObjectTable, field: &str) -> Option<usize> {
+    plan.fields.iter().position(|f| f.eq_ignore_ascii_case(field))
+}
+
+/// Non-null value at a row position.
+fn at(row: &[Option<DtValue>], pos: usize) -> Option<&DtValue> {
+    row.get(pos).and_then(|v| v.as_ref())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+/// Raw identity bytes of a value: GUIDs, byte strings or concatenated chunks.
+fn binary_key(value: &DtValue) -> Option<Vec<u8>> {
+    match value {
+        DtValue::Guid(g) => Some(g.to_vec()),
+        DtValue::Bin(b) if !b.is_empty() => Some(b.clone()),
+        DtValue::List(items) => {
+            let mut out = Vec::new();
+            for item in items {
+                if let DtValue::Bin(b) = item {
+                    out.extend_from_slice(b);
+                }
+            }
+            if out.is_empty() {
+                None
+            } else {
+                Some(out)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn text_value(value: &DtValue) -> Option<String> {
+    match value {
+        DtValue::Str(s) => Some(s.clone()),
+        DtValue::Bin(_) => Some(dt_text(value)),
+        _ => None,
+    }
+}
+
+/// Decodes an attribute value, resolving reference types through the id maps.
+fn decode_with_refs(
+    value: &DtValue,
+    field: &SchemaField,
+    ref_maps: &HashMap<String, HashMap<Vec<u8>, Ref>>,
+) -> Value {
+    if let Some(id) = binary_key(value) {
+        for ty in &field.types {
+            if matches!(ty.code.as_str(), "R" | "B" | "E") {
+                if let Some(found) = ref_maps
+                    .get(&ty.ref_table)
+                    .and_then(|map| map.get(&id))
+                {
+                    return Value::Ref(found.clone());
+                }
+            }
+        }
+    }
+    field_value(field, Some(value))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::meta::loader::SchemaType;
+    use crate::meta::{Attribute, AttributeRole, MetadataObject, TypeDef};
 
     fn field(code: &str) -> SchemaField {
         SchemaField {
@@ -279,7 +599,20 @@ mod tests {
                     synonym: "Заказ".into(),
                     kind: ObjectKind::Document,
                     attributes: Vec::new(),
-                    tabular_sections: Vec::new(),
+                    tabular_sections: vec![crate::meta::TabularSection {
+                        name: "Услуги".into(),
+                        synonym: "Услуги".into(),
+                        attributes: vec![Attribute {
+                            name: "Сумма".into(),
+                            synonym: "Сумма".into(),
+                            ty: TypeDef::Number {
+                                length: 15,
+                                precision: 2,
+                            },
+                            required: false,
+                            role: AttributeRole::Attribute,
+                        }],
+                    }],
                     forms: Vec::new(),
                     module: String::new(),
                     posting: true,
@@ -316,7 +649,215 @@ mod tests {
                         .iter()
                         .map(|f| schema_field(f))
                         .collect(),
+                    sub_tables: vec![crate::meta::loader::SchemaTable {
+                        name: "VT100".into(),
+                        kind: "I".into(),
+                        id: 0,
+                        owner: "Document412".into(),
+                        fields: ["LineNo101", "Fld102"]
+                            .iter()
+                            .map(|f| schema_field(f))
+                            .collect(),
+                        sub_tables: Vec::new(),
+                        indexes: Vec::new(),
+                        category: "R".into(),
+                        flags: 1,
+                    }],
+                    indexes: Vec::new(),
+                    category: "R".into(),
+                    flags: 1,
+                },
+            ],
+        };
+        let mapping = |kind: &str, name: &str, table: &str, id: u32| MetaObjectMapping {
+            source_file: "a.si".into(),
+            canonical_name: format!("{}.{}", kind, name),
+            display_name: name.into(),
+            kind: kind.into(),
+            name: name.into(),
+            table_name: table.into(),
+            table_id: id,
+            object_guid: "g".into(),
+            type_guid: "t".into(),
+        };
+        let name_mappings = vec![
+            mapping("Catalog", "Товары", "Reference53", 53),
+            mapping("Document", "Заказ", "Document412", 412),
+        ];
+        let db_names = vec![
+            DbNameEntry {
+                guid: "attr-guid".into(),
+                name: "Fld".into(),
+                id: 59,
+            },
+            DbNameEntry {
+                guid: "ts-guid".into(),
+                name: "VT".into(),
+                id: 100,
+            },
+            DbNameEntry {
+                guid: "sum-guid".into(),
+                name: "Fld".into(),
+                id: 102,
+            },
+        ];
+        let config_guids = vec![
+            ConfigObjectGuid {
+                object_name: "Товары".into(),
+                object_guid: "obj-guid".into(),
+                attributes: vec![crate::meta::loader::ConfigNamedGuid {
+                    name: "Артикул".into(),
+                    guid: "attr-guid".into(),
+                }],
+                tabular_sections: Vec::new(),
+            },
+            ConfigObjectGuid {
+                object_name: "Заказ".into(),
+                object_guid: "doc-guid".into(),
+                attributes: Vec::new(),
+                tabular_sections: vec![crate::meta::loader::ConfigTabularGuid {
+                    name: "Услуги".into(),
+                    guid: "ts-guid".into(),
+                    attributes: vec![crate::meta::loader::ConfigNamedGuid {
+                        name: "Сумма".into(),
+                        guid: "sum-guid".into(),
+                    }],
+                }],
+            },
+        ];
+
+        let tables = derive_dt_tables(&config, &schema, &name_mappings, &db_names, &config_guids);
+        assert_eq!(tables.len(), 2);
+
+        let catalog = &tables[0];
+        assert_eq!(catalog.object, "Товары");
+        assert_eq!(catalog.table, "Reference53");
+        assert_eq!(catalog.id_field, "ID");
+        assert_eq!(catalog.code_field.as_deref(), Some("Code"));
+        assert_eq!(catalog.description_field.as_deref(), Some("Description"));
+        assert_eq!(catalog.marked_field.as_deref(), Some("Marked"));
+        assert_eq!(catalog.number_field, None);
+        assert_eq!(catalog.fields.len(), 5);
+        assert_eq!(catalog.attributes.len(), 1);
+        assert_eq!(catalog.attributes[0].0, "Артикул");
+        assert_eq!(catalog.attributes[0].1.name, "Fld59");
+
+        let document = &tables[1];
+        assert_eq!(document.kind, ObjectKind::Document);
+        assert_eq!(document.table, "Document412");
+        assert_eq!(document.number_field.as_deref(), Some("Number"));
+        assert_eq!(document.date_field.as_deref(), Some("Date_Time"));
+        assert_eq!(document.posted_field.as_deref(), Some("Posted"));
+        assert_eq!(document.code_field, None);
+        assert_eq!(document.tabular.len(), 1);
+        let ts = &document.tabular[0];
+        assert_eq!(ts.section, "Услуги");
+        assert_eq!(ts.table, "VT100");
+        assert_eq!(ts.line_no_field, "LineNo101");
+        assert_eq!(ts.attributes.len(), 1);
+        assert_eq!(ts.attributes[0].0, "Сумма");
+        assert_eq!(ts.attributes[0].1.name, "Fld102");
+    }
+
+    #[test]
+    fn builds_a_db_from_collected_dt_rows() {
+        let config = Configuration {
+            name: "Тест".into(),
+            synonym: "Тест".into(),
+            version: "1".into(),
+            objects: vec![
+                MetadataObject {
+                    name: "Товары".into(),
+                    synonym: "Товары".into(),
+                    kind: ObjectKind::Catalog,
+                    attributes: vec![Attribute {
+                        name: "Артикул".into(),
+                        synonym: "Артикул".into(),
+                        ty: TypeDef::String { length: 20 },
+                        required: false,
+                        role: AttributeRole::Attribute,
+                    }],
+                    tabular_sections: Vec::new(),
+                    forms: Vec::new(),
+                    module: String::new(),
+                    posting: false,
+                    number_length: 0,
+                    number_auto: true,
+                    periodic: false,
+                },
+                MetadataObject {
+                    name: "Заказ".into(),
+                    synonym: "Заказ".into(),
+                    kind: ObjectKind::Document,
+                    attributes: Vec::new(),
+                    tabular_sections: vec![crate::meta::TabularSection {
+                        name: "Услуги".into(),
+                        synonym: "Услуги".into(),
+                        attributes: vec![Attribute {
+                            name: "Сумма".into(),
+                            synonym: "Сумма".into(),
+                            ty: TypeDef::Number {
+                                length: 15,
+                                precision: 2,
+                            },
+                            required: false,
+                            role: AttributeRole::Attribute,
+                        }],
+                    }],
+                    forms: Vec::new(),
+                    module: String::new(),
+                    posting: true,
+                    number_length: 9,
+                    number_auto: true,
+                    periodic: false,
+                },
+            ],
+            subsystems: Vec::new(),
+        };
+        let mut ref_field = schema_field("Fld59");
+        ref_field.types[0].code = "R".into();
+        ref_field.types[0].ref_table = "Reference53".into();
+        let schema = DbSchema {
+            version: 0,
+            tables: vec![
+                crate::meta::loader::SchemaTable {
+                    name: "Reference53".into(),
+                    kind: "N".into(),
+                    id: 53,
+                    owner: String::new(),
+                    fields: ["ID", "Code", "Description", "Marked"]
+                        .iter()
+                        .map(|f| schema_field(f))
+                        .chain(std::iter::once(ref_field.clone()))
+                        .collect(),
                     sub_tables: Vec::new(),
+                    indexes: Vec::new(),
+                    category: "R".into(),
+                    flags: 1,
+                },
+                crate::meta::loader::SchemaTable {
+                    name: "Document412".into(),
+                    kind: "N".into(),
+                    id: 412,
+                    owner: String::new(),
+                    fields: ["ID", "Number", "Date_Time", "Posted", "Marked"]
+                        .iter()
+                        .map(|f| schema_field(f))
+                        .collect(),
+                    sub_tables: vec![crate::meta::loader::SchemaTable {
+                        name: "VT100".into(),
+                        kind: "I".into(),
+                        id: 0,
+                        owner: "Document412".into(),
+                        fields: ["LineNo101", "Fld102"]
+                            .iter()
+                            .map(|f| schema_field(f))
+                            .collect(),
+                        sub_tables: Vec::new(),
+                        indexes: Vec::new(),
+                        category: "R".into(),
+                        flags: 1,
+                    }],
                     indexes: Vec::new(),
                     category: "R".into(),
                     flags: 1,
@@ -352,29 +893,56 @@ mod tests {
             }],
             tabular_sections: Vec::new(),
         }];
-
         let tables = derive_dt_tables(&config, &schema, &name_mappings, &db_names, &config_guids);
-        assert_eq!(tables.len(), 2);
 
-        let catalog = &tables[0];
-        assert_eq!(catalog.object, "Товары");
-        assert_eq!(catalog.table, "Reference53");
-        assert_eq!(catalog.id_field, "ID");
-        assert_eq!(catalog.code_field.as_deref(), Some("Code"));
-        assert_eq!(catalog.description_field.as_deref(), Some("Description"));
-        assert_eq!(catalog.marked_field.as_deref(), Some("Marked"));
-        assert_eq!(catalog.number_field, None);
+        let item_id = DtValue::Guid([1u8; 16]);
+        let catalog_rows = vec![
+            vec![
+                Some(item_id.clone()),
+                Some(DtValue::Str("001".into())),
+                Some(DtValue::Str("Товар 1".into())),
+                Some(DtValue::Num(0)),
+                Some(item_id.clone()),
+            ],
+            vec![
+                Some(DtValue::Guid([2u8; 16])),
+                Some(DtValue::Str(String::new())),
+                Some(DtValue::Str("Без кода".into())),
+                Some(DtValue::Num(1)),
+                None,
+            ],
+        ];
+        let document_rows = vec![vec![
+            Some(DtValue::Guid([3u8; 16])),
+            Some(DtValue::Str("0001".into())),
+            Some(DtValue::Num(719_162 * 86_400 * 10_000)),
+            Some(DtValue::Num(1)),
+            Some(DtValue::Num(0)),
+        ]];
+        let db = build_dt_db(
+            &config,
+            &tables,
+            vec![catalog_rows, document_rows],
+        )
+        .expect("build db");
+
+        let items = db.catalog_items("Товары");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].code, "001");
+        assert_eq!(items[0].description, "Товар 1");
         assert_eq!(
-            catalog.attributes,
-            vec![("Артикул".to_string(), "Fld59".to_string())]
+            items[0].attrs.get("Артикул"),
+            Some(&Value::Ref(Ref::new("Товары", "001")))
         );
+        assert!(items[1].code.starts_with('#'));
+        assert_eq!(items[1].description, "Без кода");
+        assert!(items[1].marked);
 
-        let document = &tables[1];
-        assert_eq!(document.kind, ObjectKind::Document);
-        assert_eq!(document.table, "Document412");
-        assert_eq!(document.number_field.as_deref(), Some("Number"));
-        assert_eq!(document.date_field.as_deref(), Some("Date_Time"));
-        assert_eq!(document.posted_field.as_deref(), Some("Posted"));
-        assert_eq!(document.code_field, None);
+        let documents = db.documents("Заказ");
+        assert_eq!(documents.len(), 1);
+        assert_eq!(documents[0].number, "0001");
+        assert_eq!(documents[0].date, "01.01.1970 00:00:00");
+        assert!(documents[0].posted);
+        assert!(!documents[0].marked);
     }
 }
