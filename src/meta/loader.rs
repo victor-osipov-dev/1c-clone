@@ -2033,7 +2033,15 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
         schema.tables.len()
     ));
     let started = std::time::Instant::now();
-    let config_entries = folders.remove("Config").unwrap_or_default();
+    // Only plain `<guid>`, `root`, `version`... files are metadata; the
+    // `<guid>.0`, `<guid>.1`, `<guid>.1c` entries are resources (form layouts,
+    // MOXCEL templates, help) that `Configuration` does not read.
+    let config_entries: Vec<crate::storage::dt::DtEntry> = folders
+        .remove("Config")
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|entry| !entry.name.contains('.'))
+        .collect();
     let total_entries = config_entries.len();
     let workers = std::env::var("DT_WORKERS")
         .ok()
