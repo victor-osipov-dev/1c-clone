@@ -26,7 +26,7 @@
 
 ## История задач (влечено в main)
 
-- [~] `src/storage/deflate.rs`, `src/storage/dt.rs` (новый файл), `src/meta/loader.rs`, `src/bin/dt_info.rs` + CHECKLIST «storage»/«meta»: потоковый raw-DEFLATE (`Inflater`), чтение `.dt`-выгрузок базы (сигнатура, файловые хранилища `Config`/`Params`, пропуск `Database`) и загрузка конфигурации из `.dt` (`load_configuration_from_dt`). `[claimed by victor]`
+- [~] `src/storage/deflate.rs`, `src/storage/dt.rs` (новый файл), `src/meta/loader.rs`, `src/bin/dt_info.rs` + CHECKLIST «storage»/«meta»: потоковый raw-DEFLATE (`Inflater`), чтение `.dt`-выгрузок базы (сигнатура, файловые хранилища `Config`/`Params`, `DBSchema` из секции `DataBase`, пропуск данных) и загрузка конфигурации из `.dt` (`load_configuration_from_dt`). `[claimed by victor]`
 
 - `victor`: модель конфигурации, роли/сеансы/расширения/миграция/СКД/журнал/блокировки/проверка синтаксиса. Альтернативная модель конфигурации заменена нашей (`src/designer/model.rs`).
 - [~] `src/core/migration.rs` (новый файл) + backlog п.5 «Обновить конфигурацию базы данных»: план и применение миграции схемы `core::Db` к целевой конфигурации (подтверждение/отказ при потере данных). `[claimed by victor]` (движок готов; кнопка и диалог в GUI — зона agent-b)

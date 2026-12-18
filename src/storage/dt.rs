@@ -53,6 +53,15 @@ enum Token {
     Value(DtValue),
 }
 
+/// Everything read from one pass over a `.dt` dump.
+#[derive(Debug, Default)]
+pub struct DtSections {
+    /// Rows of the requested file stores, keyed by store name.
+    pub folders: HashMap<String, Vec<DtEntry>>,
+    /// `DBSchema` value from the `DataBase` section (`[version, [count, table...]]`).
+    pub database_schema: Option<DtValue>,
+}
+
 /// Streaming token reader over a `.dt` dump.
 pub struct DtReader<R: Read> {
     src: BufReader<Inflater<R>>,
@@ -255,13 +264,39 @@ impl<R: Read> DtReader<R> {
     /// store (`Config`, `Params`, `Files`, ...). Every other top-level
     /// section, including the `Database` data, is skipped without being kept
     /// in memory.
-    pub fn read_folders(mut self, tables: &[&str]) -> Result<HashMap<String, Vec<DtEntry>>, String> {
-        let mut folders: HashMap<String, Vec<DtEntry>> = HashMap::new();
+    pub fn read_folders(self, tables: &[&str]) -> Result<HashMap<String, Vec<DtEntry>>, String> {
+        Ok(self.read_sections(tables, false)?.folders)
+    }
+
+    /// Like [`DtReader::read_folders`], but also captures the `DBSchema`
+    /// value that opens the `DataBase` section. Since `DataBase` is the last
+    /// section of a dump, reading returns as soon as the schema is captured.
+    pub fn read_folders_with_schema(
+        self,
+        tables: &[&str],
+    ) -> Result<DtSections, String> {
+        self.read_sections(tables, true)
+    }
+
+    fn read_sections(mut self, tables: &[&str], want_schema: bool) -> Result<DtSections, String> {
+        let mut result = DtSections::default();
         loop {
             match self.next_token()? {
-                None => return Ok(folders),
+                None => return Ok(result),
                 Some(Token::Open) => {
                     let first = self.next_element()?;
+                    if want_schema
+                        && matches!(&first, Some(DtValue::Bin(b)) if b == b"DataBase")
+                    {
+                        // `[DataBase, [DBSchema, table data...]]`: keep the
+                        // schema and stop - the table data is not needed.
+                        if self.next_token()? == Some(Token::Open)
+                            && self.next_token()? == Some(Token::Open)
+                        {
+                            result.database_schema = Some(self.collect_list()?);
+                        }
+                        return Ok(result);
+                    }
                     let second = self.next_element()?;
                     let is_folder = matches!(&first, Some(DtValue::Bin(b)) if b == b"Folder");
                     let folder_name = match &second {
@@ -273,7 +308,7 @@ impl<R: Read> DtReader<R> {
                         .as_deref()
                         .filter(|name| is_folder && tables.contains(name));
                     if let Some(name) = wanted {
-                        let entries = folders.entry(name.to_string()).or_default();
+                        let entries = result.folders.entry(name.to_string()).or_default();
                         // Rows are wrapped in one list: `[0, row, row, ...]`.
                         if self.next_token()? != Some(Token::Open) {
                             return Err("DT folder has no row list".to_string());
@@ -297,6 +332,15 @@ impl<R: Read> DtReader<R> {
                         if self.next_token()? != Some(Token::Close) {
                             return Err("unterminated DT folder".to_string());
                         }
+                    } else if want_schema
+                        && matches!(&first, Some(DtValue::Bin(b)) if b == b"DataBase")
+                    {
+                        // `[DataBase, DBSchema, table data...]`: keep the schema
+                        // and stop - the table data is not needed.
+                        if let Some(schema) = second {
+                            result.database_schema = Some(schema);
+                        }
+                        return Ok(result);
                     } else {
                         self.skip_list()?;
                     }
@@ -427,22 +471,47 @@ mod tests {
         folder(&mut tokens, "Params", |out| {
             row(out, "DBNames", &[b"not-a-config-row"]);
         });
-        // The database section must be skipped, not collected.
+        // The database section must be skipped, not collected; its first
+        // element is the DBSchema.
         open(&mut tokens);
-        bin(&mut tokens, b"Database");
+        bin(&mut tokens, b"DataBase");
         open(&mut tokens);
+        open(&mut tokens); // DBSchema: version 0, 0 tables
         num(&mut tokens, 0);
         open(&mut tokens);
-        for i in 0..50 {
-            open(&mut tokens);
-            num(&mut tokens, i);
-            bin(&mut tokens, b"payload");
-            close(&mut tokens);
-        }
+        num(&mut tokens, 0);
+        close(&mut tokens);
+        close(&mut tokens);
+        open(&mut tokens); // a table's data
+        num(&mut tokens, 0);
         close(&mut tokens);
         close(&mut tokens);
         close(&mut tokens);
         [b"1CIBDmpF3".as_slice(), encode(&tokens).as_slice()].concat()
+    }
+
+    #[test]
+    fn reads_the_database_schema_from_a_streamed_dump() {
+        let dump = sample_dump();
+        let sections = DtReader::new(dump.as_slice())
+            .unwrap()
+            .read_folders_with_schema(&["Config"])
+            .expect("read sections");
+        assert_eq!(sections.folders["Config"].len(), 2);
+        assert_eq!(
+            sections.database_schema,
+            Some(DtValue::List(vec![
+                DtValue::Num(0),
+                DtValue::List(vec![DtValue::Num(0)])
+            ]))
+        );
+
+        // Without the schema request the database section is skipped whole.
+        let folders = DtReader::new(dump.as_slice())
+            .unwrap()
+            .read_folders(&["Config"])
+            .expect("read folders");
+        assert_eq!(folders["Config"].len(), 2);
     }
 
     #[test]

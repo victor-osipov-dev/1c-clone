@@ -64,6 +64,7 @@ use crate::meta::{
     TabularSection, TypeDef,
 };
 use crate::storage::deflate::inflate_raw;
+use crate::storage::dt::DtValue;
 use crate::storage::{Cd1File, Cd1Table, Cd1Value, DateTime};
 
 const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
@@ -611,6 +612,119 @@ fn parse_schema_index(value: &V8Value) -> Result<SchemaIndex, String> {
         unique,
         fields,
     })
+}
+
+/// Converts the `DBSchema` value of a `.dt` dump into the same [`V8Value`]
+/// tree that the `DBSCHEMA` text of a `1Cv8.1CD` parses into, so
+/// [`DbSchema::from_value`] can be reused.
+///
+/// The DT stream stores single-character codes as their ASCII numbers
+/// (`78` for `"N"`, `83` for `"S"`, ...) and uses `0` instead of `""` for
+/// absent owner/default/reference-table strings; those positions are
+/// normalized here.
+pub fn db_schema_from_dt(value: &DtValue) -> Result<DbSchema, String> {
+    let converted = dt_to_v8(value);
+    DbSchema::from_value(&normalize_schema_value(&converted))
+}
+
+fn dt_to_v8(value: &DtValue) -> V8Value {
+    match value {
+        DtValue::Num(n) => V8Value::Num(*n as f64),
+        DtValue::Str(s) => V8Value::Str(s.clone()),
+        DtValue::Bin(b) => V8Value::Str(String::from_utf8_lossy(b).into_owned()),
+        DtValue::Guid(g) => V8Value::Atom(format!(
+            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{}",
+            g[3], g[2], g[1], g[0], g[5], g[4], g[7], g[6], g[8], g[9],
+            g[10..].iter().map(|b| format!("{:02x}", b)).collect::<String>()
+        )),
+        DtValue::List(items) => V8Value::List(items.iter().map(dt_to_v8).collect()),
+    }
+}
+
+/// Turns an ASCII code number into the one-character string used by V8 text.
+fn schema_code(v: &V8Value) -> V8Value {
+    match v {
+        V8Value::Num(n) if (32.0..=126.0).contains(n) => {
+            V8Value::Str((( *n as u8) as char).to_string())
+        }
+        other => other.clone(),
+    }
+}
+
+/// Keeps strings, maps numbers to their text (absent values are `0` -> `""`).
+fn schema_text(v: &V8Value) -> V8Value {
+    match v {
+        V8Value::Str(s) => V8Value::Str(s.clone()),
+        V8Value::Num(n) if *n == 0.0 => V8Value::Str(String::new()),
+        V8Value::Num(n) => V8Value::Str(n.to_string()),
+        other => other.clone(),
+    }
+}
+
+fn map_counted(v: &V8Value, f: impl Fn(&V8Value) -> V8Value) -> V8Value {
+    let Some(items) = v.as_list() else {
+        return v.clone();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    if let Some(first) = items.first() {
+        out.push(first.clone());
+    }
+    for item in items.iter().skip(1) {
+        out.push(f(item));
+    }
+    V8Value::List(out)
+}
+
+fn normalize_schema_value(value: &V8Value) -> V8Value {
+    let Some(top) = value.as_list() else {
+        return value.clone();
+    };
+    if top.len() < 2 {
+        return value.clone();
+    }
+    V8Value::List(vec![
+        top[0].clone(),
+        map_counted(&top[1], normalize_schema_table),
+    ])
+}
+
+fn normalize_schema_table(value: &V8Value) -> V8Value {
+    let Some(items) = value.as_list() else {
+        return value.clone();
+    };
+    let mut out = items.to_vec();
+    if out.len() > 8 {
+        out[1] = schema_code(&items[1]);
+        out[3] = schema_text(&items[3]);
+        out[4] = map_counted(&items[4], normalize_schema_field);
+        out[5] = map_counted(&items[5], normalize_schema_table);
+        out[8] = schema_code(&items[8]);
+    }
+    V8Value::List(out)
+}
+
+fn normalize_schema_field(value: &V8Value) -> V8Value {
+    let Some(items) = value.as_list() else {
+        return value.clone();
+    };
+    let mut out = items.to_vec();
+    if out.len() > 3 {
+        out[2] = map_counted(&items[2], normalize_schema_type);
+        out[3] = schema_text(&items[3]);
+    }
+    V8Value::List(out)
+}
+
+fn normalize_schema_type(value: &V8Value) -> V8Value {
+    let Some(items) = value.as_list() else {
+        return value.clone();
+    };
+    let mut out = items.to_vec();
+    if out.len() > 3 {
+        out[0] = schema_code(&items[0]);
+        out[3] = schema_text(&items[3]);
+    }
+    V8Value::List(out)
 }
 
 /// Read and decode the `DBSCHEMA` row blob into text (UTF-8 BOM stripped).
@@ -1782,14 +1896,13 @@ pub fn load_configuration(file: &Cd1File) -> Result<Configuration, String> {
 
 /// Loads the configuration from a `.dt` infobase dump (see
 /// [`crate::storage::dt`]): streams the dump once, keeps the `Config` and
-/// `Params` file stores, decodes the V8 metadata payloads and uses the
-/// `Params` `.si` name mappings to classify objects.
-///
-/// The dump's `DBSchema` lives in the `Database` section; physical table
-/// mappings are not applied in this slice (modeled limitation), so objects
-/// come from the configuration metadata and the `.si` name maps.
+/// `Params` file stores and the `DBSchema`, decodes the V8 metadata payloads
+/// and uses the `Params` `.si` name mappings plus the schema for object
+/// classification and physical table names.
 pub fn load_configuration_from_dt<R: std::io::Read>(src: R) -> Result<Configuration, String> {
-    let mut folders = crate::storage::dt::DtReader::new(src)?.read_folders(&["Config", "Params"])?;
+    let sections = crate::storage::dt::DtReader::new(src)?
+        .read_folders_with_schema(&["Config", "Params"])?;
+    let mut folders = sections.folders;
     let params: Vec<DbParamInfo> = folders
         .remove("Params")
         .unwrap_or_default()
@@ -1805,6 +1918,11 @@ pub fn load_configuration_from_dt<R: std::io::Read>(src: R) -> Result<Configurat
         })
         .collect();
     let mappings = extract_name_mappings(&params);
+    let schema = sections
+        .database_schema
+        .as_ref()
+        .map(db_schema_from_dt)
+        .transpose()?;
     let files: Vec<ConfigFile> = folders
         .remove("Config")
         .unwrap_or_default()
@@ -1814,7 +1932,7 @@ pub fn load_configuration_from_dt<R: std::io::Read>(src: R) -> Result<Configurat
     if files.is_empty() {
         return Err("Config file store has no metadata files".to_string());
     }
-    build_configuration_from_files(&files, &mappings, None)
+    build_configuration_from_files(&files, &mappings, schema.as_ref())
 }
 
 // ---------------------------------------------------------------------------
@@ -2579,6 +2697,60 @@ mod tests {
     }
 
     const SAMPLE_SCHEMA: &str = "{0,\r\n{2,\r\n{\"Reference53\",\"N\",53,\"\",\r\n{2,\r\n{\"ID\",0,\r\n{1,\r\n{\"R\",0,0,\"Reference53\",2}\r\n},\"\",0},\r\n{\"Code\",0,\r\n{1,\r\n{\"S\",2147483657,0,\"\",0}\r\n},\"\",0}\r\n},\r\n{0},\r\n{1,\r\n{\"Code\",1,\r\n{1,\"Code\"},0,0,0,\r\n{0},0,0}\r\n},1,\"R\",\r\n{0},\r\n{0},\"\",0,0},\r\n{\"Document56\",\"N\",56,\"\",\r\n{1,\r\n{\"Fld59\",1,\r\n{1,\r\n{\"R\",0,0,\"Reference53\",3}\r\n},\"\",0}\r\n},\r\n{1,\r\n{\"VT57\",\"I\",0,\"Document56\",\r\n{1,\r\n{\"Qty\",0,\r\n{1,\r\n{\"N\",10,1,\"\",0}\r\n},\"\",0}\r\n},\r\n{0},\r\n{0},1,\"S\",\r\n{0},\r\n{0},\"\",0,0}\r\n},\r\n{1,\r\n{\"ByDocNum\",1,\r\n{2,\"Fld59\",\"ID\"},0,0,0,\r\n{0},0,0}\r\n},1,\"R\",\r\n{0},\r\n{0},\"\",0,0}\r\n}\r\n}";
+
+    #[test]
+    fn parses_dt_database_schema_with_numeric_codes() {
+        // Same shape as the DT `DataBase` schema: ASCII codes as numbers,
+        // `0` instead of "" for the owner, field default and reference table.
+        let field = DtValue::List(vec![
+            DtValue::Str("ID".into()),
+            DtValue::Num(0),
+            DtValue::List(vec![
+                DtValue::Num(1),
+                DtValue::List(vec![
+                    DtValue::Num(82), // 'R'
+                    DtValue::Num(0),
+                    DtValue::Num(0),
+                    DtValue::Str("Reference53".into()),
+                    DtValue::Num(2),
+                ]),
+            ]),
+            DtValue::Num(0),
+            DtValue::Num(0),
+        ]);
+        let table = DtValue::List(vec![
+            DtValue::Str("Reference53".into()),
+            DtValue::Num(78), // 'N'
+            DtValue::Num(53),
+            DtValue::Num(0), // absent owner
+            DtValue::List(vec![DtValue::Num(1), field]),
+            DtValue::List(vec![DtValue::Num(0)]),
+            DtValue::List(vec![DtValue::Num(0)]),
+            DtValue::Num(1),
+            DtValue::Num(83), // 'S'
+            DtValue::List(vec![DtValue::Num(0)]),
+            DtValue::List(vec![DtValue::Num(0)]),
+            DtValue::Num(0),
+            DtValue::Num(0),
+        ]);
+        let value = DtValue::List(vec![
+            DtValue::Num(0),
+            DtValue::List(vec![DtValue::Num(1), table]),
+        ]);
+
+        let schema = db_schema_from_dt(&value).unwrap();
+        assert_eq!(schema.tables.len(), 1);
+        let parsed = schema.table("Reference53").unwrap();
+        assert_eq!(parsed.kind, "N");
+        assert_eq!(parsed.category, "S");
+        assert_eq!(parsed.owner, "");
+        assert_eq!(parsed.id, 53);
+        assert_eq!(parsed.fields.len(), 1);
+        assert_eq!(parsed.fields[0].name, "ID");
+        assert_eq!(parsed.fields[0].default_value, "");
+        assert_eq!(parsed.fields[0].types[0].code, "R");
+        assert_eq!(parsed.fields[0].types[0].ref_table, "Reference53");
+    }
 
     #[test]
     fn parses_v8_values_and_atoms() {
