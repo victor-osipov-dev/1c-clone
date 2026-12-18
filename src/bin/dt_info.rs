@@ -75,6 +75,7 @@ fn main() {
                     );
                     let mut catalogs: Vec<(usize, &str)> = Vec::new();
                     let mut documents: Vec<(usize, &str)> = Vec::new();
+                    let mut infos: Vec<(usize, &str)> = Vec::new();
                     for plan in &tables {
                         match plan.kind {
                             ObjectKind::Catalog => catalogs.push((
@@ -85,14 +86,19 @@ fn main() {
                                 db.documents(&plan.object).len(),
                                 plan.object.as_str(),
                             )),
+                            ObjectKind::InformationRegister => infos.push((
+                                db.information_records(&plan.object).len(),
+                                plan.object.as_str(),
+                            )),
                             _ => {}
                         }
                     }
                     let catalog_total: usize = catalogs.iter().map(|c| c.0).sum();
                     let document_total: usize = documents.iter().map(|d| d.0).sum();
+                    let info_total: usize = infos.iter().map(|i| i.0).sum();
                     println!(
-                        "db: catalog_items={} documents={}",
-                        catalog_total, document_total
+                        "db: catalog_items={} documents={} information_records={}",
+                        catalog_total, document_total, info_total
                     );
                     catalogs.sort_by_key(|c| std::cmp::Reverse(c.0));
                     for (count, name) in catalogs.iter().take(10) {
@@ -101,6 +107,10 @@ fn main() {
                     documents.sort_by_key(|d| std::cmp::Reverse(d.0));
                     for (count, name) in documents.iter() {
                         println!("  {:>6} docs   {}", count, name);
+                    }
+                    infos.sort_by_key(|i| std::cmp::Reverse(i.0));
+                    for (count, name) in infos.iter().take(5) {
+                        println!("  {:>6} infos  {}", count, name);
                     }
                 }
                 Err(e) => {

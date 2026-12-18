@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 
-use super::db::{Db, DocumentObject, TabularRow};
+use super::db::{Db, DocumentObject, InformationRecord, TabularRow};
 use super::value::{Ref, Value};
 use crate::meta::loader::{
     ConfigObjectGuid, DbNameEntry, DbSchema, MetaObjectMapping, SchemaField,
@@ -129,6 +129,7 @@ pub fn derive_dt_tables(
         let prefix = match object.kind {
             ObjectKind::Catalog => "Catalog",
             ObjectKind::Document => "Document",
+            ObjectKind::InformationRegister => "InformationRegister",
             _ => continue,
         };
         let mapping = name_mappings
@@ -145,6 +146,7 @@ pub fn derive_dt_tables(
                 let table_prefix = match object.kind {
                     ObjectKind::Catalog => "Reference",
                     ObjectKind::Document => "Document",
+                    ObjectKind::InformationRegister => "InfoRg",
                     _ => continue,
                 };
                 config_guid
@@ -175,8 +177,12 @@ pub fn derive_dt_tables(
                 .find(|f| f.name.eq_ignore_ascii_case(name))
                 .map(|f| f.name.clone())
         };
-        let Some(id_field) = field("ID") else {
-            continue;
+        let id_field = match object.kind {
+            ObjectKind::InformationRegister => field("ID").unwrap_or_default(),
+            _ => match field("ID") {
+                Some(f) => f,
+                None => continue,
+            },
         };
         let attribute_guids = config_guids
             .iter()
@@ -539,6 +545,42 @@ pub fn build_dt_db(
                         tabular: BTreeMap::new(),
                     };
                     let _ = db.save_document(&plan.object, document);
+                }
+            }
+            ObjectKind::InformationRegister => {
+                let meta = config.object(&plan.object);
+                let periodic = meta.map(|m| m.periodic).unwrap_or(false);
+                for row in rows {
+                    let mut record = InformationRecord {
+                        period: None,
+                        dims: BTreeMap::new(),
+                        resources: BTreeMap::new(),
+                    };
+                    for (attr_name, field) in &plan.attributes {
+                        let value = row_position(&plan.fields, &field.name, row.len())
+                            .and_then(|p| at(row, p))
+                            .map(|v| decode_with_refs(v, field, &ref_maps))
+                            .unwrap_or(Value::Null);
+                        let numeric = meta
+                            .and_then(|m| m.attributes.iter().find(|a| &a.name == attr_name))
+                            .map(|a| matches!(a.ty, crate::meta::TypeDef::Number { .. }))
+                            .unwrap_or(false);
+                        if numeric {
+                            record.resources.insert(attr_name.clone(), value);
+                        } else {
+                            record.dims.insert(attr_name.clone(), value);
+                        }
+                    }
+                    if periodic {
+                        // The period column is not mapped yet: keep every row
+                        // instead of collapsing rows that share dimensions.
+                        db.information_registers
+                            .entry(plan.object.clone())
+                            .or_default()
+                            .push(record);
+                    } else {
+                        let _ = db.write_information_record(&plan.object, record);
+                    }
                 }
             }
             _ => {}
@@ -1017,6 +1059,58 @@ mod tests {
         // A full row keeps every field in place.
         assert_eq!(row_position(&fields, "Marked", 6), Some(2));
         assert_eq!(row_position(&fields, "Number", 6), Some(4));
+    }
+
+    #[test]
+    fn loads_information_register_records() {
+        let config = Configuration {
+            name: "Тест".into(),
+            synonym: "Тест".into(),
+            version: "1".into(),
+            objects: vec![MetadataObject {
+                name: "Цены".into(),
+                synonym: "Цены".into(),
+                kind: ObjectKind::InformationRegister,
+                attributes: vec![Attribute {
+                    name: "Скидка".into(),
+                    synonym: "Скидка".into(),
+                    ty: TypeDef::Number {
+                        length: 10,
+                        precision: 2,
+                    },
+                    required: false,
+                    role: AttributeRole::Attribute,
+                }],
+                tabular_sections: Vec::new(),
+                forms: Vec::new(),
+                module: String::new(),
+                posting: false,
+                number_length: 0,
+                number_auto: false,
+                periodic: false,
+            }],
+            subsystems: Vec::new(),
+        };
+        let tables = vec![DtObjectTable {
+            object: "Цены".into(),
+            kind: ObjectKind::InformationRegister,
+            table: "InfoRg100".into(),
+            fields: ["Fld1", "Fld2"].iter().map(|f| f.to_string()).collect(),
+            id_field: String::new(),
+            code_field: None,
+            description_field: None,
+            marked_field: None,
+            number_field: None,
+            date_field: None,
+            posted_field: None,
+            attributes: vec![("Скидка".into(), schema_field("Fld1"))],
+            tabular: Vec::new(),
+        }];
+        let rows = vec![vec![Some(DtValue::Num(5)), Some(DtValue::Str("x".into()))]];
+        let db = build_dt_db(&config, &tables, vec![rows], &HashMap::new()).expect("build db");
+        let records = db.information_records("Цены");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].resources.get("Скидка"), Some(&Value::Number(5.0)));
     }
 
     #[test]
