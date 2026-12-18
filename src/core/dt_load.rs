@@ -269,7 +269,7 @@ pub fn derive_dt_tables(
             }
         }
         let mut tabular = Vec::new();
-        if object.kind == ObjectKind::Document {
+        if matches!(object.kind, ObjectKind::Document | ObjectKind::Catalog) {
             let ts_guids = config_guid
                 .map(|g| g.tabular_sections.as_slice())
                 .unwrap_or(&[]);
@@ -830,9 +830,6 @@ pub fn build_dt_db(
             let Some(parent) = id_map.get(&parent_id) else {
                 continue;
             };
-            let Some(document) = db.document_mut(&plan.object, &parent.key) else {
-                continue;
-            };
             let mut tabular_row = TabularRow::new();
             if let Some(p) = line_pos {
                 if let Some(v) = at(row, p) {
@@ -846,11 +843,26 @@ pub fn build_dt_db(
                     .unwrap_or(Value::Null);
                 tabular_row.insert(attr_name.clone(), value);
             }
-            document
-                .tabular
-                .entry(ts.section.clone())
-                .or_default()
-                .push(tabular_row);
+            match plan.kind {
+                ObjectKind::Document => {
+                    if let Some(document) = db.document_mut(&plan.object, &parent.key) {
+                        document
+                            .tabular
+                            .entry(ts.section.clone())
+                            .or_default()
+                            .push(tabular_row);
+                    }
+                }
+                ObjectKind::Catalog => {
+                    if let Some(item) = db.catalog_item_mut(&plan.object, &parent.key) {
+                        item.tabular
+                            .entry(ts.section.clone())
+                            .or_default()
+                            .push(tabular_row);
+                    }
+                }
+                _ => {}
+            }
         }
     }
     timing_log(&format!(
@@ -1587,6 +1599,92 @@ mod tests {
         assert_eq!(
             values[0],
             Value::Ref(Ref::new("Статус", &hex(&[2u8; 16])))
+        );
+    }
+
+    #[test]
+    fn loads_catalog_tabular_sections() {
+        let config = Configuration {
+            name: "Тест".into(),
+            synonym: "Тест".into(),
+            version: "1".into(),
+            objects: vec![MetadataObject {
+                name: "Товары".into(),
+                synonym: "Товары".into(),
+                kind: ObjectKind::Catalog,
+                attributes: Vec::new(),
+                tabular_sections: vec![crate::meta::TabularSection {
+                    name: "Штрихкоды".into(),
+                    synonym: "Штрихкоды".into(),
+                    attributes: vec![Attribute {
+                        name: "Штрих".into(),
+                        synonym: "Штрих".into(),
+                        ty: TypeDef::String { length: 20 },
+                        required: false,
+                        role: AttributeRole::Attribute,
+                    }],
+                }],
+                forms: Vec::new(),
+                module: String::new(),
+                posting: false,
+                number_length: 0,
+                number_auto: false,
+                periodic: false,
+            }],
+            subsystems: Vec::new(),
+        };
+        let mut text_field = schema_field("Fld2");
+        text_field.types[0].code = "S".into();
+        let tables = vec![DtObjectTable {
+            object: "Товары".into(),
+            kind: ObjectKind::Catalog,
+            table: "Reference53".into(),
+            fields: ["ID", "Code", "Description", "Marked"]
+                .iter()
+                .map(|f| f.to_string())
+                .collect(),
+            id_field: "ID".into(),
+            code_field: Some("Code".into()),
+            description_field: Some("Description".into()),
+            marked_field: Some("Marked".into()),
+            number_field: None,
+            date_field: None,
+            posted_field: None,
+            period_field: None,
+            attributes: Vec::new(),
+            tabular: vec![DtTabularTable {
+                section: "Штрихкоды".into(),
+                table: "VT90".into(),
+                fields: ["LineNo1", "ID", "Fld2"]
+                    .iter()
+                    .map(|f| f.to_string())
+                    .collect(),
+                line_no_field: "LineNo1".into(),
+                parent_field: Some("ID".into()),
+                attributes: vec![("Штрих".into(), text_field)],
+            }],
+        }];
+        let item_id = DtValue::Guid([5u8; 16]);
+        let item_rows = vec![vec![
+            Some(item_id.clone()),
+            Some(DtValue::Str("001".into())),
+            Some(DtValue::Str("Товар".into())),
+            Some(DtValue::Num(0)),
+        ]];
+        let ts_rows = vec![vec![
+            Some(DtValue::Num(1)),
+            Some(item_id),
+            Some(DtValue::Str("460000000001".into())),
+        ]];
+        let mut ts_collected = HashMap::new();
+        ts_collected.insert((0usize, 0usize), ts_rows);
+        let db = build_dt_db(&config, &tables, vec![item_rows], &ts_collected).unwrap();
+        let item = db.catalog_item("Товары", "001").unwrap();
+        let rows = item.tabular_rows("Штрихкоды");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].get("Штрих"),
+            Some(&Value::String("460000000001".into()))
         );
     }
 

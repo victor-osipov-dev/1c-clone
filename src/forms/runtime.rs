@@ -580,6 +580,7 @@ impl ItemForm {
                         description,
                         attrs,
                         marked: self.marked,
+                        tabular: Default::default(),
                     }),
                 )
             }

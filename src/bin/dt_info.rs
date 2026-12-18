@@ -120,15 +120,32 @@ fn main() {
                         .count();
                     let enumeration_values: usize =
                         db.enumerations.values().map(|v| v.len()).sum();
+                    let catalog_tabular_rows: usize = db
+                        .catalogs
+                        .values()
+                        .flat_map(|items| items.iter())
+                        .map(|item| item.tabular.values().map(Vec::len).sum::<usize>())
+                        .sum();
+                    let document_tabular_rows: usize = db
+                        .documents
+                        .values()
+                        .flat_map(|docs| docs.iter())
+                        .map(|doc| doc.tabular.values().map(Vec::len).sum::<usize>())
+                        .sum();
+                    let plan_tabular_sections: usize =
+                        tables.iter().map(|t| t.tabular.len()).sum();
                     println!(
-                        "db: catalog_items={} documents={} information_records={} periods={} movements={} constants={} enumeration_values={}",
+                        "db: catalog_items={} documents={} information_records={} periods={} movements={} constants={} enumeration_values={} catalog_tabular_rows={} document_tabular_rows={} plan_tabular_sections={}",
                         catalog_total,
                         document_total,
                         info_total,
                         period_total,
                         movement_total,
                         constant_total,
-                        enumeration_values
+                        enumeration_values,
+                        catalog_tabular_rows,
+                        document_tabular_rows,
+                        plan_tabular_sections
                     );
                     catalogs.sort_by_key(|c| std::cmp::Reverse(c.0));
                     for (count, name) in catalogs.iter().take(10) {

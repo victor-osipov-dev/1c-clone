@@ -59,6 +59,17 @@ pub struct CatalogItem {
     pub description: String,
     pub attrs: BTreeMap<String, Value>,
     pub marked: bool,
+    /// Tabular section rows keyed by tabular section name.
+    pub tabular: BTreeMap<String, Vec<TabularRow>>,
+}
+
+impl CatalogItem {
+    pub fn tabular_rows(&self, section: &str) -> &[TabularRow] {
+        self.tabular.get(section).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+    pub fn tabular_rows_mut(&mut self, section: &str) -> &mut Vec<TabularRow> {
+        self.tabular.entry(section.to_string()).or_default()
+    }
 }
 
 pub type TabularRow = BTreeMap<String, Value>;
@@ -340,6 +351,7 @@ impl Db {
             description: description.to_string(),
             attrs: BTreeMap::new(),
             marked: false,
+            tabular: BTreeMap::new(),
         });
         let reference = Ref::new(catalog, &code);
         self.log(

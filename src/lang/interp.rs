@@ -602,6 +602,7 @@ impl Interp {
                     description: String::new(),
                     attrs: BTreeMap::new(),
                     marked: false,
+                    tabular: BTreeMap::new(),
                 });
                 let id = self.register_catalog_state(&meta, &item);
                 (Value::CatalogObject(id), id)
@@ -2066,6 +2067,7 @@ impl Interp {
             description: obj.description.clone(),
             attrs: obj.attrs.clone(),
             marked: obj.marked,
+            tabular: Default::default(),
         })
     }
 
