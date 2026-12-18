@@ -120,7 +120,9 @@ fn main() {
                 }
             };
             match load_dt_plans(&mut file) {
-                Ok((config, schema, tables)) => {
+                Ok(plans) => {
+                    let (config, schema, tables) =
+                        (&plans.config, &plans.schema, &plans.tables);
                     let planned: HashSet<&str> =
                         tables.iter().map(|t| t.table.as_str()).collect();
                     let owner = |name: &str| {
@@ -165,6 +167,52 @@ fn main() {
                     println!("document objects without a plan: {}", missing.len());
                     for name in missing {
                         println!("  {}", name);
+                        match plans
+                            .mappings
+                            .iter()
+                            .find(|m| m.kind == "Document" && m.name == name)
+                        {
+                            Some(m) => println!(
+                                "    mapping: {} -> {} guid {} ({})",
+                                m.canonical_name, m.table_name, m.object_guid, m.source_file
+                            ),
+                            None => println!("    mapping: none"),
+                        }
+                        match plans.config_guids.iter().find(|g| g.object_name == name) {
+                            Some(g) => {
+                                println!(
+                                    "    config guid: {} (type {})",
+                                    g.object_guid, g.type_guid
+                                );
+                                let db = plans.db_names.iter().find(|e| {
+                                    e.guid.eq_ignore_ascii_case(&g.object_guid)
+                                        && e.name.eq_ignore_ascii_case("Document")
+                                });
+                                match db {
+                                    Some(e) => println!("    DBNames: {}{}", e.name, e.id),
+                                    None => println!("    DBNames: none"),
+                                }
+                            }
+                            None => println!("    config guid: none"),
+                        }
+                    }
+                    // GUID formats: compare the DBNames entries of the tables
+                    // that have no plan with the CONFIG object GUIDs above.
+                    let unplanned_ids: HashSet<u32> = schema
+                        .tables
+                        .iter()
+                        .filter(|t| {
+                            t.name.starts_with("Document")
+                                && t.name[8..].chars().all(|c| c.is_ascii_digit())
+                                && !planned.contains(t.name.as_str())
+                        })
+                        .filter_map(|t| t.name[8..].parse().ok())
+                        .collect();
+                    println!("DBNames Document entries for unplanned tables:");
+                    for e in plans.db_names.iter().filter(|e| {
+                        e.name.eq_ignore_ascii_case("Document") && unplanned_ids.contains(&e.id)
+                    }) {
+                        println!("  {}{} guid {}", e.name, e.id, e.guid);
                     }
                 }
                 Err(e) => {

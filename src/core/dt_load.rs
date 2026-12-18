@@ -1,4 +1,4 @@
-//! Decoding of `.dt` table rows into 1C runtime values.
+﻿//! Decoding of `.dt` table rows into 1C runtime values.
 //!
 //! A `.dt` row is a flat list of field values in `DBSchema` field order (see
 //! [`crate::storage::dt::DtReader::read_database`]). This module turns one
@@ -148,11 +148,11 @@ pub fn derive_dt_tables(
                     _ => continue,
                 };
                 config_guid
-                    .map(|g| g.object_guid.as_str())
-                    .and_then(|guid| {
+                    .and_then(|g| {
                         db_names.iter().find(|e| {
-                            e.guid.eq_ignore_ascii_case(guid)
-                                && e.name.eq_ignore_ascii_case(table_prefix)
+                            e.name.eq_ignore_ascii_case(table_prefix)
+                                && (e.guid.eq_ignore_ascii_case(&g.object_guid)
+                                    || e.guid.eq_ignore_ascii_case(&g.type_guid))
                         })
                     })
                     .map(|e| format!("{}{}", e.name, e.id))
@@ -885,6 +885,7 @@ mod tests {
             ConfigObjectGuid {
                 object_name: "Товары".into(),
                 object_guid: "obj-guid".into(),
+                type_guid: "obj-type-guid".into(),
                 attributes: vec![crate::meta::loader::ConfigNamedGuid {
                     name: "Артикул".into(),
                     guid: "attr-guid".into(),
@@ -894,6 +895,7 @@ mod tests {
             ConfigObjectGuid {
                 object_name: "Заказ".into(),
                 object_guid: "doc-guid".into(),
+                type_guid: "doc-type-guid".into(),
                 attributes: Vec::new(),
                 tabular_sections: vec![crate::meta::loader::ConfigTabularGuid {
                     name: "Услуги".into(),
@@ -988,6 +990,7 @@ mod tests {
         let config_guids = vec![ConfigObjectGuid {
             object_name: "Товары".into(),
             object_guid: "obj-guid".into(),
+            type_guid: "obj-type-guid".into(),
             attributes: Vec::new(),
             tabular_sections: Vec::new(),
         }];
@@ -1164,10 +1167,7 @@ mod tests {
             object_guid: "g".into(),
             type_guid: "t".into(),
         };
-        let name_mappings = vec![
-            mapping("Catalog", "Товары", "Reference53", 53),
-            mapping("Document", "Заказ", "Document412", 412),
-        ];
+        let name_mappings = vec![mapping("Catalog", "Товары", "Reference53", 53)];
         let db_names = vec![
             DbNameEntry {
                 guid: "attr-guid".into(),
@@ -1179,11 +1179,19 @@ mod tests {
                 name: "VT".into(),
                 id: 100,
             },
+            // The document has no `.si` mapping: its table is found through
+            // the CONFIG type GUID in DBNames.
+            DbNameEntry {
+                guid: "doc-type-guid".into(),
+                name: "Document".into(),
+                id: 412,
+            },
         ];
         let config_guids = vec![
             ConfigObjectGuid {
                 object_name: "Товары".into(),
                 object_guid: "obj-guid".into(),
+                type_guid: "obj-type-guid".into(),
                 attributes: vec![crate::meta::loader::ConfigNamedGuid {
                     name: "Артикул".into(),
                     guid: "attr-guid".into(),
@@ -1193,6 +1201,7 @@ mod tests {
             ConfigObjectGuid {
                 object_name: "Заказ".into(),
                 object_guid: "doc-guid".into(),
+                type_guid: "doc-type-guid".into(),
                 attributes: Vec::new(),
                 tabular_sections: vec![crate::meta::loader::ConfigTabularGuid {
                     name: "Услуги".into(),

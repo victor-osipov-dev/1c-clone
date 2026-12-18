@@ -1945,19 +1945,33 @@ pub fn load_dt_database<R: std::io::Read + std::io::Seek>(
     src: &mut R,
 ) -> Result<(Configuration, crate::core::Db, Vec<crate::core::dt_load::DtObjectTable>), String>
 {
-    let (config, schema, tables) = load_dt_plans(&mut *src)?;
+    let plans = load_dt_plans(&mut *src)?;
     src.seek(std::io::SeekFrom::Start(0))
         .map_err(|e| format!("rewind DT source: {}", e))?;
-    let db = crate::core::dt_load::load_dt_db(&mut *src, &config, &schema, &tables)?;
-    Ok((config, db, tables))
+    let db = crate::core::dt_load::load_dt_db(
+        &mut *src,
+        &plans.config,
+        &plans.schema,
+        &plans.tables,
+    )?;
+    Ok((plans.config, db, plans.tables))
 }
 
-/// Reads only the metadata of a dump: the configuration, its `DBSchema` and
-/// the derived catalog/document plans (no table rows).
+/// Metadata read from a dump plus the inputs used to derive table plans.
+pub struct DtPlanSet {
+    pub config: Configuration,
+    pub schema: DbSchema,
+    pub tables: Vec<crate::core::dt_load::DtObjectTable>,
+    pub mappings: Vec<MetaObjectMapping>,
+    pub db_names: Vec<DbNameEntry>,
+    pub config_guids: Vec<ConfigObjectGuid>,
+}
+
+/// Reads only the metadata of a dump: the configuration, its `DBSchema`, the
+/// derived catalog/document plans and the raw mapping inputs (no table rows).
 pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
     src: &mut R,
-) -> Result<(Configuration, DbSchema, Vec<crate::core::dt_load::DtObjectTable>), String>
-{
+) -> Result<DtPlanSet, String> {
     let sections = crate::storage::dt::DtReader::new(&mut *src)?
         .read_folders_with_schema(&["Config", "Params"])?;
     let mut folders = sections.folders;
@@ -2001,7 +2015,14 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
         &db_names,
         &config_guids,
     );
-    Ok((config, schema, tables))
+    Ok(DtPlanSet {
+        config,
+        schema,
+        tables,
+        mappings,
+        db_names,
+        config_guids,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2026,6 +2047,8 @@ pub struct ConfigTabularGuid {
 pub struct ConfigObjectGuid {
     pub object_name: String,
     pub object_guid: String,
+    /// GUID of the object's type (the one `DBNames` uses for its tables).
+    pub type_guid: String,
     pub attributes: Vec<ConfigNamedGuid>,
     pub tabular_sections: Vec<ConfigTabularGuid>,
 }
@@ -2070,7 +2093,7 @@ pub fn load_config_object_guids(file: &Cd1File) -> Result<Vec<ConfigObjectGuid>,
 pub(crate) fn config_object_guids(files: &[ConfigFile]) -> Vec<ConfigObjectGuid> {
     let mut out = Vec::new();
     for cf in files {
-        let Some((desc, _type_guid, _code)) = object_metadata_info(&cf.value) else {
+        let Some((desc, type_guid, _code)) = object_metadata_info(&cf.value) else {
             continue;
         };
         let mut attributes = Vec::new();
@@ -2110,6 +2133,7 @@ pub(crate) fn config_object_guids(files: &[ConfigFile]) -> Vec<ConfigObjectGuid>
         out.push(ConfigObjectGuid {
             object_name: desc.name,
             object_guid: desc.guid,
+            type_guid: type_guid.unwrap_or_default(),
             attributes,
             tabular_sections,
         });
