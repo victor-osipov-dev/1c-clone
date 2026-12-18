@@ -99,7 +99,7 @@ fn main() {
                         println!("  {:>6} items  {}", count, name);
                     }
                     documents.sort_by_key(|d| std::cmp::Reverse(d.0));
-                    for (count, name) in documents.iter().take(5) {
+                    for (count, name) in documents.iter() {
                         println!("  {:>6} docs   {}", count, name);
                     }
                 }
