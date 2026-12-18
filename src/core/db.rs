@@ -122,6 +122,12 @@ pub struct Db {
     pub registers: BTreeMap<String, Vec<Movement>>,
     /// Records of information registers (`РегистрыСведений`).
     pub information_registers: BTreeMap<String, Vec<InformationRecord>>,
+    /// Values of constants (`Константы`). A non-periodic constant has a single
+    /// value; the map is keyed by the constant name.
+    pub constants: BTreeMap<String, Value>,
+    /// Values of enumerations (`Перечисления`) in `EnumOrder` order. Each
+    /// value is stored as `Value::Ref` to the enumeration object.
+    pub enumerations: BTreeMap<String, Vec<Value>>,
     pub posting_rules: Vec<PostingRule>,
     /// Journal of data events (writes, postings, deletions).
     pub event_log: EventLog,
@@ -147,6 +153,8 @@ impl Db {
             documents: BTreeMap::new(),
             registers: BTreeMap::new(),
             information_registers: BTreeMap::new(),
+            constants: BTreeMap::new(),
+            enumerations: BTreeMap::new(),
             posting_rules: Vec::new(),
             event_log: EventLog::new(1000),
             session_user: String::new(),
@@ -171,6 +179,14 @@ impl Db {
                 }
                 ObjectKind::InformationRegister => {
                     db.information_registers.insert(o.name.clone(), Vec::new());
+                }
+                ObjectKind::Constant => {
+                    db.constants
+                        .entry(o.name.clone())
+                        .or_insert(Value::Undefined);
+                }
+                ObjectKind::Enumeration => {
+                    db.enumerations.insert(o.name.clone(), Vec::new());
                 }
                 _ => {}
             }

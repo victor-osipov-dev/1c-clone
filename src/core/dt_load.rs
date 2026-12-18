@@ -191,6 +191,8 @@ pub fn derive_dt_tables(
             ObjectKind::Document => "Document",
             ObjectKind::InformationRegister => "InformationRegister",
             ObjectKind::AccumulationRegister => "AccumulationRegister",
+            ObjectKind::Constant => "Constant",
+            ObjectKind::Enumeration => "Enumeration",
             _ => continue,
         };
         let mapping = mapping_index
@@ -207,6 +209,8 @@ pub fn derive_dt_tables(
                     ObjectKind::Document => "Document",
                     ObjectKind::InformationRegister => "InfoRg",
                     ObjectKind::AccumulationRegister => "AccumRg",
+                    ObjectKind::Constant => "Const",
+                    ObjectKind::Enumeration => "Enum",
                     _ => continue,
                 };
                 config_guid
@@ -231,9 +235,9 @@ pub fn derive_dt_tables(
                 .map(|f| f.name.clone())
         };
         let id_field = match object.kind {
-            ObjectKind::InformationRegister | ObjectKind::AccumulationRegister => {
-                field("ID").unwrap_or_default()
-            }
+            ObjectKind::InformationRegister
+            | ObjectKind::AccumulationRegister
+            | ObjectKind::Constant => field("ID").unwrap_or_default(),
             _ => match field("ID") {
                 Some(f) => f,
                 None => continue,
@@ -729,6 +733,65 @@ pub fn build_dt_db(
                             resources,
                         });
                 }
+            }
+            ObjectKind::Constant => {
+                let value_pos = plan
+                    .attributes
+                    .first()
+                    .and_then(|(_, f)| row_position(&plan.fields, &f.name, rows.first().map(|r| r.len()).unwrap_or(0)));
+                let value_pos = match value_pos {
+                    Some(p) => Some(p),
+                    None => plan
+                        .fields
+                        .iter()
+                        .position(|f| !f.eq_ignore_ascii_case("RecordKey")),
+                };
+                if let Some(pos) = value_pos {
+                    if let Some(row) = rows.last() {
+                        let value = match (at(row, pos), plan.attributes.first()) {
+                            (Some(v), Some((_, field))) => {
+                                decode_with_refs(v, field, &ref_maps)
+                            }
+                            (Some(v), None) => Value::String(dt_text(v)),
+                            _ => Value::Null,
+                        };
+                        db.constants.insert(plan.object.clone(), value);
+                    }
+                }
+            }
+            ObjectKind::Enumeration => {
+                let id_pos = plan
+                    .fields
+                    .iter()
+                    .position(|f| f.eq_ignore_ascii_case("ID"));
+                let order_pos = plan
+                    .fields
+                    .iter()
+                    .position(|f| f.eq_ignore_ascii_case("EnumOrder"));
+                let mut items: Vec<(f64, String)> = Vec::new();
+                if let Some(id_pos) = id_pos {
+                    for row in rows {
+                        let Some(id) = at(row, id_pos).and_then(binary_key) else {
+                            continue;
+                        };
+                        let order = order_pos
+                            .and_then(|p| at(row, p))
+                            .map(dt_number)
+                            .unwrap_or(0.0);
+                        items.push((order, hex(&id)));
+                    }
+                }
+                items.sort_by(|a, b| {
+                    a.0.partial_cmp(&b.0)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                db.enumerations.insert(
+                    plan.object.clone(),
+                    items
+                        .into_iter()
+                        .map(|(_, id)| Value::Ref(Ref::new(&plan.object, &id)))
+                        .collect(),
+                );
             }
             _ => {}
         }
@@ -1419,6 +1482,112 @@ mod tests {
             Some(&Value::String("Основной".into()))
         );
         assert_eq!(movements[0].resources.get("Количество"), Some(&7.0));
+    }
+
+    #[test]
+    fn loads_constants_and_enumeration_values() {
+        let config = Configuration {
+            name: "Тест".into(),
+            synonym: "Тест".into(),
+            version: "1".into(),
+            objects: vec![
+                MetadataObject {
+                    name: "Курс".into(),
+                    synonym: "Курс".into(),
+                    kind: ObjectKind::Constant,
+                    attributes: vec![Attribute {
+                        name: "Значение".into(),
+                        synonym: "Значение".into(),
+                        ty: TypeDef::Number {
+                            length: 10,
+                            precision: 2,
+                        },
+                        required: false,
+                        role: AttributeRole::Attribute,
+                    }],
+                    tabular_sections: Vec::new(),
+                    forms: Vec::new(),
+                    module: String::new(),
+                    posting: false,
+                    number_length: 0,
+                    number_auto: false,
+                    periodic: false,
+                },
+                MetadataObject {
+                    name: "Статус".into(),
+                    synonym: "Статус".into(),
+                    kind: ObjectKind::Enumeration,
+                    attributes: Vec::new(),
+                    tabular_sections: Vec::new(),
+                    forms: Vec::new(),
+                    module: String::new(),
+                    posting: false,
+                    number_length: 0,
+                    number_auto: false,
+                    periodic: false,
+                },
+            ],
+            subsystems: Vec::new(),
+        };
+        let tables = vec![
+            DtObjectTable {
+                object: "Курс".into(),
+                kind: ObjectKind::Constant,
+                table: "Const100".into(),
+                fields: ["Fld101", "RecordKey"].iter().map(|f| f.to_string()).collect(),
+                id_field: String::new(),
+                code_field: None,
+                description_field: None,
+                marked_field: None,
+                number_field: None,
+                date_field: None,
+                posted_field: None,
+                period_field: None,
+                attributes: vec![("Значение".into(), schema_field("Fld101"))],
+                tabular: Vec::new(),
+            },
+            DtObjectTable {
+                object: "Статус".into(),
+                kind: ObjectKind::Enumeration,
+                table: "Enum200".into(),
+                fields: ["ID", "EnumOrder"]
+                    .iter()
+                    .map(|f| f.to_string())
+                    .collect(),
+                id_field: "ID".into(),
+                code_field: None,
+                description_field: None,
+                marked_field: None,
+                number_field: None,
+                date_field: None,
+                posted_field: None,
+                period_field: None,
+                attributes: Vec::new(),
+                tabular: Vec::new(),
+            },
+        ];
+        let const_rows = vec![vec![
+            Some(DtValue::Num(42)),
+            Some(DtValue::Guid([9u8; 16])),
+        ]];
+        let enum_rows = vec![
+            vec![Some(DtValue::Guid([1u8; 16])), Some(DtValue::Num(2))],
+            vec![Some(DtValue::Guid([2u8; 16])), Some(DtValue::Num(1))],
+        ];
+        let db = build_dt_db(
+            &config,
+            &tables,
+            vec![const_rows, enum_rows],
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(db.constants.get("Курс"), Some(&Value::Number(42.0)));
+        let values = db.enumerations.get("Статус").unwrap();
+        assert_eq!(values.len(), 2);
+        assert_eq!(
+            values[0],
+            Value::Ref(Ref::new("Статус", &hex(&[2u8; 16])))
+        );
     }
 
     #[test]

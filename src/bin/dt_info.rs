@@ -5,6 +5,7 @@
 //!   dt_info <path-to-dt> <folder>     rows of a file store (`Config`, `Params`, ...)
 //!   dt_info <path-to-dt> rows [N]     row counts per data table (N shown, default 12)
 
+use clone1c_rust::core::Value;
 use clone1c_rust::meta::loader::{load_configuration_from_dt, load_dt_database, load_dt_plans};
 use clone1c_rust::meta::ObjectKind;
 use clone1c_rust::storage::dt::{read_dt_folder, DtReader, DtValue};
@@ -112,9 +113,22 @@ fn main() {
                                 .count()
                         })
                         .sum();
+                    let constant_total = db
+                        .constants
+                        .values()
+                        .filter(|v| !matches!(v, Value::Undefined))
+                        .count();
+                    let enumeration_values: usize =
+                        db.enumerations.values().map(|v| v.len()).sum();
                     println!(
-                        "db: catalog_items={} documents={} information_records={} periods={} movements={}",
-                        catalog_total, document_total, info_total, period_total, movement_total
+                        "db: catalog_items={} documents={} information_records={} periods={} movements={} constants={} enumeration_values={}",
+                        catalog_total,
+                        document_total,
+                        info_total,
+                        period_total,
+                        movement_total,
+                        constant_total,
+                        enumeration_values
                     );
                     catalogs.sort_by_key(|c| std::cmp::Reverse(c.0));
                     for (count, name) in catalogs.iter().take(10) {
