@@ -102,6 +102,8 @@ pub struct DtTabularTable {
     pub section: String,
     /// Sub-table name (`VT1622`).
     pub table: String,
+    /// All schema field names of the sub-table, in row order.
+    pub fields: Vec<String>,
     /// Row-number field (`LineNo1623`).
     pub line_no_field: String,
     /// Field referencing the owning document (`ID` when present).
@@ -271,6 +273,7 @@ pub fn derive_dt_tables(
                 tabular.push(DtTabularTable {
                     section: ts.name.clone(),
                     table: sub.name.clone(),
+                    fields: sub.fields.iter().map(|f| f.name.clone()).collect(),
                     line_no_field,
                     parent_field: sub
                         .fields
@@ -786,6 +789,7 @@ mod tests {
         assert_eq!(ts.table, "VT100");
         assert_eq!(ts.line_no_field, "LineNo101");
         assert_eq!(ts.parent_field.as_deref(), Some("ID"));
+        assert_eq!(ts.fields, vec!["LineNo101", "ID", "Fld102"]);
         assert_eq!(ts.attributes.len(), 1);
         assert_eq!(ts.attributes[0].0, "Сумма");
         assert_eq!(ts.attributes[0].1.name, "Fld102");
