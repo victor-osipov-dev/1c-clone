@@ -76,6 +76,7 @@ fn main() {
                     let mut catalogs: Vec<(usize, &str)> = Vec::new();
                     let mut documents: Vec<(usize, &str)> = Vec::new();
                     let mut infos: Vec<(usize, &str)> = Vec::new();
+                    let mut movements: Vec<(usize, &str)> = Vec::new();
                     for plan in &tables {
                         match plan.kind {
                             ObjectKind::Catalog => catalogs.push((
@@ -90,12 +91,17 @@ fn main() {
                                 db.information_records(&plan.object).len(),
                                 plan.object.as_str(),
                             )),
+                            ObjectKind::AccumulationRegister => movements.push((
+                                db.register_movements(&plan.object).len(),
+                                plan.object.as_str(),
+                            )),
                             _ => {}
                         }
                     }
                     let catalog_total: usize = catalogs.iter().map(|c| c.0).sum();
                     let document_total: usize = documents.iter().map(|d| d.0).sum();
                     let info_total: usize = infos.iter().map(|i| i.0).sum();
+                    let movement_total: usize = movements.iter().map(|m| m.0).sum();
                     let period_total: usize = tables
                         .iter()
                         .filter(|p| p.kind == ObjectKind::InformationRegister)
@@ -107,8 +113,8 @@ fn main() {
                         })
                         .sum();
                     println!(
-                        "db: catalog_items={} documents={} information_records={} periods={}",
-                        catalog_total, document_total, info_total, period_total
+                        "db: catalog_items={} documents={} information_records={} periods={} movements={}",
+                        catalog_total, document_total, info_total, period_total, movement_total
                     );
                     catalogs.sort_by_key(|c| std::cmp::Reverse(c.0));
                     for (count, name) in catalogs.iter().take(10) {
@@ -121,6 +127,10 @@ fn main() {
                     infos.sort_by_key(|i| std::cmp::Reverse(i.0));
                     for (count, name) in infos.iter().take(5) {
                         println!("  {:>6} infos  {}", count, name);
+                    }
+                    movements.sort_by_key(|m| std::cmp::Reverse(m.0));
+                    for (count, name) in movements.iter().take(5) {
+                        println!("  {:>6} moves  {}", count, name);
                     }
                 }
                 Err(e) => {
@@ -168,6 +178,8 @@ fn main() {
                             owner(&table.name)
                         );
                     }
+                    let planned_objects: HashSet<&str> =
+                        tables.iter().map(|t| t.object.as_str()).collect();
                     println!(
                         "config_objects={} plans={} plan_tables={} unplanned={}",
                         config.objects.len(),
@@ -175,8 +187,6 @@ fn main() {
                         planned.len(),
                         unplanned
                     );
-                    let planned_objects: HashSet<&str> =
-                        tables.iter().map(|t| t.object.as_str()).collect();
                     let missing: Vec<&str> = config
                         .objects
                         .iter()

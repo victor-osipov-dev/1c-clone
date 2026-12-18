@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 
-use super::db::{Db, DocumentObject, InformationRecord, TabularRow};
+use super::db::{Db, DocumentObject, InformationRecord, Movement, TabularRow};
 use super::value::{Ref, Value};
 use crate::meta::loader::{
     ConfigObjectGuid, DbNameEntry, DbSchema, MetaObjectMapping, SchemaField,
@@ -59,6 +59,21 @@ pub fn dt_number(value: &DtValue) -> f64 {
     match value {
         DtValue::Num(n) => *n as f64,
         DtValue::Str(s) => s.trim().replace(',', ".").parse().unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
+
+/// Numeric view of a decoded value (resources of accumulation registers).
+pub fn value_number(value: &Value) -> f64 {
+    match value {
+        Value::Number(n) => *n,
+        Value::Bool(b) => {
+            if *b {
+                1.0
+            } else {
+                0.0
+            }
+        }
         _ => 0.0,
     }
 }
@@ -175,6 +190,7 @@ pub fn derive_dt_tables(
             ObjectKind::Catalog => "Catalog",
             ObjectKind::Document => "Document",
             ObjectKind::InformationRegister => "InformationRegister",
+            ObjectKind::AccumulationRegister => "AccumulationRegister",
             _ => continue,
         };
         let mapping = mapping_index
@@ -190,6 +206,7 @@ pub fn derive_dt_tables(
                     ObjectKind::Catalog => "Reference",
                     ObjectKind::Document => "Document",
                     ObjectKind::InformationRegister => "InfoRg",
+                    ObjectKind::AccumulationRegister => "AccumRg",
                     _ => continue,
                 };
                 config_guid
@@ -214,7 +231,9 @@ pub fn derive_dt_tables(
                 .map(|f| f.name.clone())
         };
         let id_field = match object.kind {
-            ObjectKind::InformationRegister => field("ID").unwrap_or_default(),
+            ObjectKind::InformationRegister | ObjectKind::AccumulationRegister => {
+                field("ID").unwrap_or_default()
+            }
             _ => match field("ID") {
                 Some(f) => f,
                 None => continue,
@@ -449,6 +468,7 @@ pub fn build_dt_db(
 
     // Pass 1: raw object id -> reference for catalogs and documents.
     let mut ref_maps: HashMap<String, HashMap<Vec<u8>, Ref>> = HashMap::new();
+    let mut ref_by_id: HashMap<Vec<u8>, Ref> = HashMap::new();
     for (plan, rows) in tables.iter().zip(collected.iter()) {
         let key_field = match plan.kind {
             ObjectKind::Catalog => plan.code_field.as_ref(),
@@ -487,6 +507,9 @@ pub fn build_dt_db(
                 key = candidate;
             }
             map.insert(id, Ref::new(&plan.object, &key));
+        }
+        for (id, reference) in &map {
+            ref_by_id.entry(id.clone()).or_insert_with(|| reference.clone());
         }
         ref_maps.insert(plan.table.clone(), map);
     }
@@ -656,6 +679,55 @@ pub fn build_dt_db(
                         .entry(plan.object.clone())
                         .or_default()
                         .push(record);
+                }
+            }
+            ObjectKind::AccumulationRegister => {
+                let meta = config.object(&plan.object);
+                let recorder_pos = plan.fields.iter().position(|f| {
+                    let lower = f.to_ascii_lowercase();
+                    matches!(
+                        lower.as_str(),
+                        "recorder" | "registrar" | "recorder_rref" | "registrar_rref"
+                    ) || lower.starts_with("recorder")
+                        || lower.starts_with("registrar")
+                });
+                for row in rows {
+                    let registrar = recorder_pos
+                        .and_then(|p| at(row, p))
+                        .and_then(binary_key)
+                        .and_then(|id| ref_by_id.get(&id).cloned())
+                        .unwrap_or_else(|| {
+                            let id = recorder_pos
+                                .and_then(|p| at(row, p))
+                                .and_then(binary_key)
+                                .unwrap_or_default();
+                            Ref::new(&plan.object, &hex(&id))
+                        });
+                    let mut dims = BTreeMap::new();
+                    let mut resources = BTreeMap::new();
+                    for (attr_name, field) in &plan.attributes {
+                        let value = row_position(&plan.fields, &field.name, row.len())
+                            .and_then(|p| at(row, p))
+                            .map(|v| decode_with_refs(v, field, &ref_maps))
+                            .unwrap_or(Value::Null);
+                        let numeric = meta
+                            .and_then(|m| m.attributes.iter().find(|a| &a.name == attr_name))
+                            .map(|a| matches!(a.ty, crate::meta::TypeDef::Number { .. }))
+                            .unwrap_or(false);
+                        if numeric {
+                            resources.insert(attr_name.clone(), value_number(&value));
+                        } else {
+                            dims.insert(attr_name.clone(), value);
+                        }
+                    }
+                    db.registers
+                        .entry(plan.object.clone())
+                        .or_default()
+                        .push(Movement {
+                            registrar,
+                            dims,
+                            resources,
+                        });
                 }
             }
             _ => {}
@@ -1220,6 +1292,133 @@ mod tests {
         assert_eq!(records[0].period.as_deref(), Some("01.01.1970 00:00:00"));
         assert_eq!(records[0].resources.get("Скидка"), Some(&Value::Number(5.0)));
         assert!(!records[0].dims.contains_key("Период"));
+    }
+
+    #[test]
+    fn loads_accumulation_register_movements_with_recorder() {
+        let config = Configuration {
+            name: "Тест".into(),
+            synonym: "Тест".into(),
+            version: "1".into(),
+            objects: vec![
+                MetadataObject {
+                    name: "Заказ".into(),
+                    synonym: "Заказ".into(),
+                    kind: ObjectKind::Document,
+                    attributes: Vec::new(),
+                    tabular_sections: Vec::new(),
+                    forms: Vec::new(),
+                    module: String::new(),
+                    posting: true,
+                    number_length: 4,
+                    number_auto: false,
+                    periodic: false,
+                },
+                MetadataObject {
+                    name: "Остатки".into(),
+                    synonym: "Остатки".into(),
+                    kind: ObjectKind::AccumulationRegister,
+                    attributes: vec![
+                        Attribute {
+                            name: "Склад".into(),
+                            synonym: "Склад".into(),
+                            ty: TypeDef::String { length: 20 },
+                            required: false,
+                            role: AttributeRole::Attribute,
+                        },
+                        Attribute {
+                            name: "Количество".into(),
+                            synonym: "Количество".into(),
+                            ty: TypeDef::Number {
+                                length: 10,
+                                precision: 2,
+                            },
+                            required: false,
+                            role: AttributeRole::Attribute,
+                        },
+                    ],
+                    tabular_sections: Vec::new(),
+                    forms: Vec::new(),
+                    module: String::new(),
+                    posting: false,
+                    number_length: 0,
+                    number_auto: false,
+                    periodic: false,
+                },
+            ],
+            subsystems: Vec::new(),
+        };
+        let text_field = |name: &str| {
+            let mut field = schema_field(name);
+            field.types[0].code = "S".into();
+            field
+        };
+        let doc_id = DtValue::Guid([3u8; 16]);
+        let tables = vec![
+            DtObjectTable {
+                object: "Заказ".into(),
+                kind: ObjectKind::Document,
+                table: "Document412".into(),
+                fields: ["ID", "Number", "Date_Time", "Posted", "Marked"]
+                    .iter()
+                    .map(|f| f.to_string())
+                    .collect(),
+                id_field: "ID".into(),
+                code_field: None,
+                description_field: None,
+                marked_field: Some("Marked".into()),
+                number_field: Some("Number".into()),
+                date_field: Some("Date_Time".into()),
+                posted_field: Some("Posted".into()),
+                period_field: None,
+                attributes: Vec::new(),
+                tabular: Vec::new(),
+            },
+            DtObjectTable {
+                object: "Остатки".into(),
+                kind: ObjectKind::AccumulationRegister,
+                table: "AccRg200".into(),
+                fields: ["Recorder", "Fld1", "Fld2"]
+                    .iter()
+                    .map(|f| f.to_string())
+                    .collect(),
+                id_field: String::new(),
+                code_field: None,
+                description_field: None,
+                marked_field: None,
+                number_field: None,
+                date_field: None,
+                posted_field: None,
+                period_field: None,
+                attributes: vec![
+                    ("Склад".into(), text_field("Fld1")),
+                    ("Количество".into(), schema_field("Fld2")),
+                ],
+                tabular: Vec::new(),
+            },
+        ];
+        let doc_rows = vec![vec![
+            Some(doc_id.clone()),
+            Some(DtValue::Str("0001".into())),
+            Some(DtValue::Num(719_162 * 86_400 * 10_000)),
+            Some(DtValue::Num(1)),
+            Some(DtValue::Num(0)),
+        ]];
+        let reg_rows = vec![vec![
+            Some(doc_id.clone()),
+            Some(DtValue::Str("Основной".into())),
+            Some(DtValue::Num(7)),
+        ]];
+        let db =
+            build_dt_db(&config, &tables, vec![doc_rows, reg_rows], &HashMap::new()).unwrap();
+        let movements = db.register_movements("Остатки");
+        assert_eq!(movements.len(), 1);
+        assert_eq!(movements[0].registrar, Ref::new("Заказ", "0001"));
+        assert_eq!(
+            movements[0].dims.get("Склад"),
+            Some(&Value::String("Основной".into()))
+        );
+        assert_eq!(movements[0].resources.get("Количество"), Some(&7.0));
     }
 
     #[test]
