@@ -104,6 +104,8 @@ pub struct DtTabularTable {
     pub table: String,
     /// Row-number field (`LineNo1623`).
     pub line_no_field: String,
+    /// Field referencing the owning document (`ID` when present).
+    pub parent_field: Option<String>,
     /// Section attribute name -> schema field.
     pub attributes: Vec<(String, SchemaField)>,
 }
@@ -270,6 +272,11 @@ pub fn derive_dt_tables(
                     section: ts.name.clone(),
                     table: sub.name.clone(),
                     line_no_field,
+                    parent_field: sub
+                        .fields
+                        .iter()
+                        .find(|f| f.name.eq_ignore_ascii_case("ID"))
+                        .map(|f| f.name.clone()),
                     attributes: ts_attributes,
                 });
             }
@@ -678,7 +685,7 @@ mod tests {
                         kind: "I".into(),
                         id: 0,
                         owner: "Document412".into(),
-                        fields: ["LineNo101", "Fld102"]
+                        fields: ["LineNo101", "ID", "Fld102"]
                             .iter()
                             .map(|f| schema_field(f))
                             .collect(),
@@ -778,6 +785,7 @@ mod tests {
         assert_eq!(ts.section, "Услуги");
         assert_eq!(ts.table, "VT100");
         assert_eq!(ts.line_no_field, "LineNo101");
+        assert_eq!(ts.parent_field.as_deref(), Some("ID"));
         assert_eq!(ts.attributes.len(), 1);
         assert_eq!(ts.attributes[0].0, "Сумма");
         assert_eq!(ts.attributes[0].1.name, "Fld102");
@@ -930,7 +938,7 @@ mod tests {
                         kind: "I".into(),
                         id: 0,
                         owner: "Document412".into(),
-                        fields: ["LineNo101", "Fld102"]
+                        fields: ["LineNo101", "ID", "Fld102"]
                             .iter()
                             .map(|f| schema_field(f))
                             .collect(),
