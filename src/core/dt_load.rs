@@ -12,7 +12,7 @@
 //! * `B`/`R`/`E` references - raw object id bytes have no resolvable key yet,
 //!   so they decode to `Неопределено` (resolved once reference maps exist).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 
 use super::db::{Db, DocumentObject, TabularRow};
@@ -387,17 +387,36 @@ pub fn build_dt_db(
             _ => None,
         };
         let mut map = HashMap::new();
+        let mut used: HashSet<String> = HashSet::new();
         for row in rows {
             let Some(id_pos) = row_position(&plan.fields, &plan.id_field, row.len()) else {
                 continue;
             };
             let key_pos = key_field.and_then(|f| row_position(&plan.fields, f, row.len()));
             let Some(id) = at(row, id_pos).and_then(binary_key) else { continue };
-            let key = key_pos
+            let mut key = key_pos
                 .and_then(|p| at(row, p))
-                .and_then(text_value)
+                .map(|v| text_value(v).unwrap_or_else(|| dt_text(v)))
                 .filter(|k| !k.is_empty())
                 .unwrap_or_else(|| format!("#{}", hex(&id)));
+            // A document number is only unique within its date, so documents
+            // sharing a number are kept under a disambiguated key.
+            if plan.kind == ObjectKind::Document && !used.insert(key.clone()) {
+                let date = plan
+                    .date_field
+                    .as_ref()
+                    .and_then(|f| row_position(&plan.fields, f, row.len()))
+                    .and_then(|p| at(row, p))
+                    .map(|v| ticks_to_date(dt_number(v) as i64))
+                    .unwrap_or_default();
+                let mut candidate = format!("{} от {}", key, date);
+                let mut n = 2usize;
+                while !used.insert(candidate.clone()) {
+                    candidate = format!("{} от {} №{}", key, date, n);
+                    n += 1;
+                }
+                key = candidate;
+            }
             map.insert(id, Ref::new(&plan.object, &key));
         }
         ref_maps.insert(plan.table.clone(), map);
@@ -473,17 +492,29 @@ pub fn build_dt_db(
                         .marked_field
                         .as_ref()
                         .and_then(|f| row_position(&plan.fields, f, row.len()));
-                    let number = number_pos
+                    let base_number = number_pos
                         .and_then(|p| at(row, p))
                         .map(|v| text_value(v).unwrap_or_else(|| dt_text(v)))
                         .unwrap_or_default();
-                    if number.is_empty() {
+                    if base_number.is_empty() {
                         continue;
                     }
                     let date = date_pos
                         .and_then(|p| at(row, p))
                         .map(|v| ticks_to_date(dt_number(v) as i64))
                         .unwrap_or_default();
+                    // Keep the same key pass 1 gave the reference, so a
+                    // duplicated number is stored under its disambiguated key.
+                    let number = row_position(&plan.fields, &plan.id_field, row.len())
+                        .and_then(|p| at(row, p))
+                        .and_then(binary_key)
+                        .and_then(|id| {
+                            ref_maps
+                                .get(&plan.table)
+                                .and_then(|m| m.get(&id))
+                                .map(|r| r.key.clone())
+                        })
+                        .unwrap_or(base_number);
                     let mut attrs = BTreeMap::new();
                     for (attr_name, field) in &plan.attributes {
                         let value = row_position(&plan.fields, &field.name, row.len())
@@ -1137,20 +1168,39 @@ mod tests {
             mapping("Catalog", "Товары", "Reference53", 53),
             mapping("Document", "Заказ", "Document412", 412),
         ];
-        let db_names = vec![DbNameEntry {
-            guid: "attr-guid".into(),
-            name: "Fld".into(),
-            id: 59,
-        }];
-        let config_guids = vec![ConfigObjectGuid {
-            object_name: "Товары".into(),
-            object_guid: "obj-guid".into(),
-            attributes: vec![crate::meta::loader::ConfigNamedGuid {
-                name: "Артикул".into(),
+        let db_names = vec![
+            DbNameEntry {
                 guid: "attr-guid".into(),
-            }],
-            tabular_sections: Vec::new(),
-        }];
+                name: "Fld".into(),
+                id: 59,
+            },
+            DbNameEntry {
+                guid: "vt-guid".into(),
+                name: "VT".into(),
+                id: 100,
+            },
+        ];
+        let config_guids = vec![
+            ConfigObjectGuid {
+                object_name: "Товары".into(),
+                object_guid: "obj-guid".into(),
+                attributes: vec![crate::meta::loader::ConfigNamedGuid {
+                    name: "Артикул".into(),
+                    guid: "attr-guid".into(),
+                }],
+                tabular_sections: Vec::new(),
+            },
+            ConfigObjectGuid {
+                object_name: "Заказ".into(),
+                object_guid: "doc-guid".into(),
+                attributes: Vec::new(),
+                tabular_sections: vec![crate::meta::loader::ConfigTabularGuid {
+                    name: "Услуги".into(),
+                    guid: "vt-guid".into(),
+                    attributes: Vec::new(),
+                }],
+            },
+        ];
         let tables = derive_dt_tables(&config, &schema, &name_mappings, &db_names, &config_guids);
 
         let item_id = DtValue::Guid([1u8; 16]);
@@ -1170,18 +1220,44 @@ mod tests {
                 None,
             ],
         ];
-        let document_rows = vec![vec![
-            Some(DtValue::Guid([3u8; 16])),
-            Some(DtValue::Str("0001".into())),
-            Some(DtValue::Num(719_162 * 86_400 * 10_000)),
-            Some(DtValue::Num(1)),
-            Some(DtValue::Num(0)),
-        ]];
+        let document_rows = vec![
+            vec![
+                Some(DtValue::Guid([3u8; 16])),
+                Some(DtValue::Str("0001".into())),
+                Some(DtValue::Num(719_162 * 86_400 * 10_000)),
+                Some(DtValue::Num(1)),
+                Some(DtValue::Num(0)),
+            ],
+            // Same number, other date: both documents must survive.
+            vec![
+                Some(DtValue::Guid([4u8; 16])),
+                Some(DtValue::Str("0001".into())),
+                Some(DtValue::Num(719_163 * 86_400 * 10_000)),
+                Some(DtValue::Num(0)),
+                Some(DtValue::Num(0)),
+            ],
+        ];
+        let mut ts_rows = HashMap::new();
+        ts_rows.insert(
+            (1usize, 0usize),
+            vec![
+                vec![
+                    Some(DtValue::Num(1)),
+                    Some(DtValue::Guid([3u8; 16])),
+                    Some(DtValue::Num(10)),
+                ],
+                vec![
+                    Some(DtValue::Num(1)),
+                    Some(DtValue::Guid([4u8; 16])),
+                    Some(DtValue::Num(20)),
+                ],
+            ],
+        );
         let db = build_dt_db(
             &config,
             &tables,
             vec![catalog_rows, document_rows],
-            &HashMap::new(),
+            &ts_rows,
         )
         .expect("build db");
 
@@ -1198,10 +1274,16 @@ mod tests {
         assert!(items[1].marked);
 
         let documents = db.documents("Заказ");
-        assert_eq!(documents.len(), 1);
+        assert_eq!(documents.len(), 2);
         assert_eq!(documents[0].number, "0001");
         assert_eq!(documents[0].date, "01.01.1970 00:00:00");
         assert!(documents[0].posted);
         assert!(!documents[0].marked);
+        assert_eq!(documents[1].number, "0001 от 02.01.1970 00:00:00");
+        assert_eq!(documents[1].date, "02.01.1970 00:00:00");
+        assert!(!documents[1].posted);
+        // Each tabular row follows the parent id, not the shared number.
+        assert_eq!(documents[0].tabular_rows("Услуги").len(), 1);
+        assert_eq!(documents[1].tabular_rows("Услуги").len(), 1);
     }
 }
