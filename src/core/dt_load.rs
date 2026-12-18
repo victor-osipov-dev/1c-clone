@@ -90,6 +90,8 @@ pub struct DtObjectTable {
     pub number_field: Option<String>,
     pub date_field: Option<String>,
     pub posted_field: Option<String>,
+    /// Information registers only: schema field holding the record period.
+    pub period_field: Option<String>,
     /// Attribute name -> schema field (type included).
     pub attributes: Vec<(String, SchemaField)>,
     /// Documents only: tabular sections (sub-tables `VT<id>`).
@@ -290,6 +292,37 @@ pub fn derive_dt_tables(
                 });
             }
         }
+        let period_field = if object.kind == ObjectKind::InformationRegister && object.periodic {
+            attributes
+                .iter()
+                .find(|(name, _)| {
+                    name.eq_ignore_ascii_case("Период") || name.eq_ignore_ascii_case("Period")
+                })
+                .map(|(_, f)| f.name.clone())
+                .or_else(|| {
+                    table
+                        .fields
+                        .iter()
+                        .find(|f| f.name.eq_ignore_ascii_case("Period"))
+                        .map(|f| f.name.clone())
+                })
+                .or_else(|| {
+                    // The period is a date column that no configuration
+                    // attribute maps to.
+                    let mapped: HashSet<&str> =
+                        attributes.iter().map(|(_, f)| f.name.as_str()).collect();
+                    table
+                        .fields
+                        .iter()
+                        .find(|f| {
+                            !mapped.contains(f.name.as_str())
+                                && f.types.iter().any(|t| t.code == "T")
+                        })
+                        .map(|f| f.name.clone())
+                })
+        } else {
+            None
+        };
         out.push(DtObjectTable {
             object: object.name.clone(),
             kind: object.kind.clone(),
@@ -302,6 +335,7 @@ pub fn derive_dt_tables(
             number_field: field("Number"),
             date_field: field("Date_Time"),
             posted_field: field("Posted"),
+            period_field,
             attributes,
             tabular,
         });
@@ -556,7 +590,22 @@ pub fn build_dt_db(
                         dims: BTreeMap::new(),
                         resources: BTreeMap::new(),
                     };
+                    let period_pos = plan
+                        .period_field
+                        .as_ref()
+                        .and_then(|f| row_position(&plan.fields, f, row.len()));
+                    if let Some(p) = period_pos {
+                        record.period = at(row, p).map(|v| ticks_to_date(dt_number(v) as i64));
+                    }
                     for (attr_name, field) in &plan.attributes {
+                        if plan
+                            .period_field
+                            .as_ref()
+                            .map(|p| p.eq_ignore_ascii_case(&field.name))
+                            .unwrap_or(false)
+                        {
+                            continue;
+                        }
                         let value = row_position(&plan.fields, &field.name, row.len())
                             .and_then(|p| at(row, p))
                             .map(|v| decode_with_refs(v, field, &ref_maps))
@@ -571,9 +620,9 @@ pub fn build_dt_db(
                             record.dims.insert(attr_name.clone(), value);
                         }
                     }
-                    if periodic {
-                        // The period column is not mapped yet: keep every row
-                        // instead of collapsing rows that share dimensions.
+                    if periodic && period_pos.is_none() {
+                        // No period column mapped: keep every row instead of
+                        // collapsing rows that share dimensions.
                         db.information_registers
                             .entry(plan.object.clone())
                             .or_default()
@@ -1071,23 +1120,32 @@ mod tests {
                 name: "Цены".into(),
                 synonym: "Цены".into(),
                 kind: ObjectKind::InformationRegister,
-                attributes: vec![Attribute {
-                    name: "Скидка".into(),
-                    synonym: "Скидка".into(),
-                    ty: TypeDef::Number {
-                        length: 10,
-                        precision: 2,
+                attributes: vec![
+                    Attribute {
+                        name: "Период".into(),
+                        synonym: "Период".into(),
+                        ty: TypeDef::Date,
+                        required: false,
+                        role: AttributeRole::Attribute,
                     },
-                    required: false,
-                    role: AttributeRole::Attribute,
-                }],
+                    Attribute {
+                        name: "Скидка".into(),
+                        synonym: "Скидка".into(),
+                        ty: TypeDef::Number {
+                            length: 10,
+                            precision: 2,
+                        },
+                        required: false,
+                        role: AttributeRole::Attribute,
+                    },
+                ],
                 tabular_sections: Vec::new(),
                 forms: Vec::new(),
                 module: String::new(),
                 posting: false,
                 number_length: 0,
                 number_auto: false,
-                periodic: false,
+                periodic: true,
             }],
             subsystems: Vec::new(),
         };
@@ -1103,14 +1161,23 @@ mod tests {
             number_field: None,
             date_field: None,
             posted_field: None,
-            attributes: vec![("Скидка".into(), schema_field("Fld1"))],
+            period_field: Some("Fld1".into()),
+            attributes: vec![
+                ("Период".into(), schema_field("Fld1")),
+                ("Скидка".into(), schema_field("Fld2")),
+            ],
             tabular: Vec::new(),
         }];
-        let rows = vec![vec![Some(DtValue::Num(5)), Some(DtValue::Str("x".into()))]];
+        let rows = vec![vec![
+            Some(DtValue::Num(719_162 * 86_400 * 10_000)),
+            Some(DtValue::Num(5)),
+        ]];
         let db = build_dt_db(&config, &tables, vec![rows], &HashMap::new()).expect("build db");
         let records = db.information_records("Цены");
         assert_eq!(records.len(), 1);
+        assert_eq!(records[0].period.as_deref(), Some("01.01.1970 00:00:00"));
         assert_eq!(records[0].resources.get("Скидка"), Some(&Value::Number(5.0)));
+        assert!(!records[0].dims.contains_key("Период"));
     }
 
     #[test]

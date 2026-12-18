@@ -96,9 +96,19 @@ fn main() {
                     let catalog_total: usize = catalogs.iter().map(|c| c.0).sum();
                     let document_total: usize = documents.iter().map(|d| d.0).sum();
                     let info_total: usize = infos.iter().map(|i| i.0).sum();
+                    let period_total: usize = tables
+                        .iter()
+                        .filter(|p| p.kind == ObjectKind::InformationRegister)
+                        .map(|p| {
+                            db.information_records(&p.object)
+                                .iter()
+                                .filter(|r| r.period.is_some())
+                                .count()
+                        })
+                        .sum();
                     println!(
-                        "db: catalog_items={} documents={} information_records={}",
-                        catalog_total, document_total, info_total
+                        "db: catalog_items={} documents={} information_records={} periods={}",
+                        catalog_total, document_total, info_total, period_total
                     );
                     catalogs.sort_by_key(|c| std::cmp::Reverse(c.0));
                     for (count, name) in catalogs.iter().take(10) {
