@@ -381,15 +381,17 @@ pub fn build_dt_db(
     // Pass 1: raw object id -> reference for catalogs and documents.
     let mut ref_maps: HashMap<String, HashMap<Vec<u8>, Ref>> = HashMap::new();
     for (plan, rows) in tables.iter().zip(collected.iter()) {
-        let Some(id_pos) = position(plan, &plan.id_field) else { continue };
         let key_field = match plan.kind {
             ObjectKind::Catalog => plan.code_field.as_ref(),
             ObjectKind::Document => plan.number_field.as_ref(),
             _ => None,
         };
-        let key_pos = key_field.and_then(|f| position(plan, f));
         let mut map = HashMap::new();
         for row in rows {
+            let Some(id_pos) = row_position(&plan.fields, &plan.id_field, row.len()) else {
+                continue;
+            };
+            let key_pos = key_field.and_then(|f| row_position(&plan.fields, f, row.len()));
             let Some(id) = at(row, id_pos).and_then(binary_key) else { continue };
             let key = key_pos
                 .and_then(|p| at(row, p))
@@ -405,19 +407,25 @@ pub fn build_dt_db(
     for (plan, rows) in tables.iter().zip(collected.iter()) {
         match plan.kind {
             ObjectKind::Catalog => {
-                let code_pos = plan.code_field.as_ref().and_then(|f| position(plan, f));
-                let description_pos = plan
-                    .description_field
-                    .as_ref()
-                    .and_then(|f| position(plan, f));
-                let marked_pos = plan.marked_field.as_ref().and_then(|f| position(plan, f));
                 for row in rows {
+                    let code_pos = plan
+                        .code_field
+                        .as_ref()
+                        .and_then(|f| row_position(&plan.fields, f, row.len()));
+                    let description_pos = plan
+                        .description_field
+                        .as_ref()
+                        .and_then(|f| row_position(&plan.fields, f, row.len()));
+                    let marked_pos = plan
+                        .marked_field
+                        .as_ref()
+                        .and_then(|f| row_position(&plan.fields, f, row.len()));
                     let code = code_pos
                         .and_then(|p| at(row, p))
                         .and_then(text_value)
                         .unwrap_or_default();
                     let code = if code.is_empty() {
-                        let id = position(plan, &plan.id_field)
+                        let id = row_position(&plan.fields, &plan.id_field, row.len())
                             .and_then(|p| at(row, p))
                             .and_then(binary_key)
                             .unwrap_or_default();
@@ -438,7 +446,7 @@ pub fn build_dt_db(
                             .map(|v| dt_number(v) != 0.0)
                             .unwrap_or(false);
                         for (attr_name, field) in &plan.attributes {
-                            let value = position(plan, &field.name)
+                            let value = row_position(&plan.fields, &field.name, row.len())
                                 .and_then(|p| at(row, p))
                                 .map(|v| decode_with_refs(v, field, &ref_maps))
                                 .unwrap_or(Value::Null);
@@ -448,11 +456,23 @@ pub fn build_dt_db(
                 }
             }
             ObjectKind::Document => {
-                let number_pos = plan.number_field.as_ref().and_then(|f| position(plan, f));
-                let date_pos = plan.date_field.as_ref().and_then(|f| position(plan, f));
-                let posted_pos = plan.posted_field.as_ref().and_then(|f| position(plan, f));
-                let marked_pos = plan.marked_field.as_ref().and_then(|f| position(plan, f));
                 for row in rows {
+                    let number_pos = plan
+                        .number_field
+                        .as_ref()
+                        .and_then(|f| row_position(&plan.fields, f, row.len()));
+                    let date_pos = plan
+                        .date_field
+                        .as_ref()
+                        .and_then(|f| row_position(&plan.fields, f, row.len()));
+                    let posted_pos = plan
+                        .posted_field
+                        .as_ref()
+                        .and_then(|f| row_position(&plan.fields, f, row.len()));
+                    let marked_pos = plan
+                        .marked_field
+                        .as_ref()
+                        .and_then(|f| row_position(&plan.fields, f, row.len()));
                     let number = number_pos
                         .and_then(|p| at(row, p))
                         .map(|v| text_value(v).unwrap_or_else(|| dt_text(v)))
@@ -466,7 +486,7 @@ pub fn build_dt_db(
                         .unwrap_or_default();
                     let mut attrs = BTreeMap::new();
                     for (attr_name, field) in &plan.attributes {
-                        let value = position(plan, &field.name)
+                        let value = row_position(&plan.fields, &field.name, row.len())
                             .and_then(|p| at(row, p))
                             .map(|v| decode_with_refs(v, field, &ref_maps))
                             .unwrap_or(Value::Null);
@@ -498,21 +518,18 @@ pub fn build_dt_db(
     for ((plan_index, ts_index), rows) in ts_collected {
         let plan = &tables[*plan_index];
         let ts = &plan.tabular[*ts_index];
-        let Some(parent_pos) = ts
-            .parent_field
-            .as_ref()
-            .and_then(|f| ts.fields.iter().position(|x| x.eq_ignore_ascii_case(f)))
-        else {
-            continue;
-        };
-        let line_pos = ts
-            .fields
-            .iter()
-            .position(|x| x.eq_ignore_ascii_case(&ts.line_no_field));
         let Some(id_map) = ref_maps.get(&plan.table) else {
             continue;
         };
         for row in rows {
+            let Some(parent_pos) = ts
+                .parent_field
+                .as_ref()
+                .and_then(|f| row_position(&ts.fields, f, row.len()))
+            else {
+                continue;
+            };
+            let line_pos = row_position(&ts.fields, &ts.line_no_field, row.len());
             let Some(parent_id) = at(row, parent_pos).and_then(binary_key) else {
                 continue;
             };
@@ -529,10 +546,7 @@ pub fn build_dt_db(
                 }
             }
             for (attr_name, field) in &ts.attributes {
-                let value = ts
-                    .fields
-                    .iter()
-                    .position(|x| x.eq_ignore_ascii_case(&field.name))
+                let value = row_position(&ts.fields, &field.name, row.len())
                     .and_then(|p| at(row, p))
                     .map(|v| decode_with_refs(v, field, &ref_maps))
                     .unwrap_or(Value::Null);
@@ -548,8 +562,26 @@ pub fn build_dt_db(
     Ok(db)
 }
 
-fn position(plan: &DtObjectTable, field: &str) -> Option<usize> {
-    plan.fields.iter().position(|f| f.eq_ignore_ascii_case(field))
+/// Row position of a schema field.
+///
+/// Object rows do not carry the `Marked` column (it is stored elsewhere), so
+/// when a row is one value short every field after `Marked` is shifted by one.
+/// Confirmed on the accounting 3.0.111 dump: `Reference371` has 7 fields and 6
+/// row values (`ID, Version, PredefinedID, Code, Description, Fld1348`), and
+/// `Document477` has 25 fields and 24 values.
+pub fn row_position(fields: &[String], field: &str, row_len: usize) -> Option<usize> {
+    let skip_marked = row_len < fields.len() && fields.iter().any(|f| f.eq_ignore_ascii_case("Marked"));
+    let mut pos = 0usize;
+    for f in fields {
+        let present = !(skip_marked && f.eq_ignore_ascii_case("Marked"));
+        if f.eq_ignore_ascii_case(field) {
+            return if present && pos < row_len { Some(pos) } else { None };
+        }
+        if present {
+            pos += 1;
+        }
+    }
+    None
 }
 
 /// Non-null value at a row position.
@@ -933,6 +965,24 @@ mod tests {
         assert_eq!(tables.len(), 1);
         assert_eq!(tables[0].table, "Reference53");
         assert_eq!(tables[0].code_field.as_deref(), Some("Code"));
+    }
+
+    #[test]
+    fn row_position_skips_the_missing_marked_column() {
+        let fields: Vec<String> = ["ID", "Version", "Marked", "Date_Time", "Number", "Posted"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        // Object rows carry no Marked value: 5 values for 6 fields.
+        assert_eq!(row_position(&fields, "ID", 5), Some(0));
+        assert_eq!(row_position(&fields, "Version", 5), Some(1));
+        assert_eq!(row_position(&fields, "Marked", 5), None);
+        assert_eq!(row_position(&fields, "Date_Time", 5), Some(2));
+        assert_eq!(row_position(&fields, "Number", 5), Some(3));
+        assert_eq!(row_position(&fields, "Posted", 5), Some(4));
+        // A full row keeps every field in place.
+        assert_eq!(row_position(&fields, "Marked", 6), Some(2));
+        assert_eq!(row_position(&fields, "Number", 6), Some(4));
     }
 
     #[test]
