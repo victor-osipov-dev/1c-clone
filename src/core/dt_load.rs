@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 
-use super::db::{Db, DocumentObject};
+use super::db::{Db, DocumentObject, TabularRow};
 use super::value::{Ref, Value};
 use crate::meta::loader::{
     ConfigObjectGuid, DbNameEntry, DbSchema, MetaObjectMapping, SchemaField,
@@ -332,11 +332,12 @@ pub fn load_dt_db<R: Read>(
     schema: &DbSchema,
     tables: &[DtObjectTable],
 ) -> Result<Db, String> {
-    let index_of: HashMap<&str, usize> = schema
-        .tables
+    // The DataBase section lists tables depth-first (see flatten_schema_tables).
+    let flat = flatten_schema_tables(schema);
+    let index_of: HashMap<&str, usize> = flat
         .iter()
         .enumerate()
-        .map(|(i, t)| (t.name.as_str(), i))
+        .map(|(i, name)| (*name, i))
         .collect();
     let mut plan_by_index: HashMap<usize, usize> = HashMap::new();
     for (plan_index, plan) in tables.iter().enumerate() {
@@ -344,14 +345,25 @@ pub fn load_dt_db<R: Read>(
             plan_by_index.insert(*index, plan_index);
         }
     }
+    let mut ts_by_index: HashMap<usize, (usize, usize)> = HashMap::new();
+    for (plan_index, plan) in tables.iter().enumerate() {
+        for (ts_index, ts) in plan.tabular.iter().enumerate() {
+            if let Some(index) = index_of.get(ts.table.as_str()) {
+                ts_by_index.insert(*index, (plan_index, ts_index));
+            }
+        }
+    }
     let mut collected: Vec<DtRows> = vec![Vec::new(); tables.len()];
+    let mut ts_collected: HashMap<(usize, usize), DtRows> = HashMap::new();
     DtReader::new(src)?.read_database(|index, values| {
         if let Some(plan_index) = plan_by_index.get(&index) {
             collected[*plan_index].push(values);
+        } else if let Some(key) = ts_by_index.get(&index) {
+            ts_collected.entry(*key).or_default().push(values);
         }
         Ok(())
     })?;
-    build_dt_db(config, tables, collected)
+    build_dt_db(config, tables, collected, &ts_collected)
 }
 
 /// Builds a [`Db`] from already collected rows: catalogs become items keyed by
@@ -362,6 +374,7 @@ pub fn build_dt_db(
     config: &Configuration,
     tables: &[DtObjectTable],
     collected: Vec<DtRows>,
+    ts_collected: &HashMap<(usize, usize), DtRows>,
 ) -> Result<Db, String> {
     let mut db = Db::new(config.clone());
 
@@ -478,6 +491,58 @@ pub fn build_dt_db(
                 }
             }
             _ => {}
+        }
+    }
+
+    // Pass 3: attach tabular section rows to their documents.
+    for ((plan_index, ts_index), rows) in ts_collected {
+        let plan = &tables[*plan_index];
+        let ts = &plan.tabular[*ts_index];
+        let Some(parent_pos) = ts
+            .parent_field
+            .as_ref()
+            .and_then(|f| ts.fields.iter().position(|x| x.eq_ignore_ascii_case(f)))
+        else {
+            continue;
+        };
+        let line_pos = ts
+            .fields
+            .iter()
+            .position(|x| x.eq_ignore_ascii_case(&ts.line_no_field));
+        let Some(id_map) = ref_maps.get(&plan.table) else {
+            continue;
+        };
+        for row in rows {
+            let Some(parent_id) = at(row, parent_pos).and_then(binary_key) else {
+                continue;
+            };
+            let Some(parent) = id_map.get(&parent_id) else {
+                continue;
+            };
+            let Some(document) = db.document_mut(&plan.object, &parent.key) else {
+                continue;
+            };
+            let mut tabular_row = TabularRow::new();
+            if let Some(p) = line_pos {
+                if let Some(v) = at(row, p) {
+                    tabular_row.insert(ts.line_no_field.clone(), Value::Number(dt_number(v)));
+                }
+            }
+            for (attr_name, field) in &ts.attributes {
+                let value = ts
+                    .fields
+                    .iter()
+                    .position(|x| x.eq_ignore_ascii_case(&field.name))
+                    .and_then(|p| at(row, p))
+                    .map(|v| decode_with_refs(v, field, &ref_maps))
+                    .unwrap_or(Value::Null);
+                tabular_row.insert(attr_name.clone(), value);
+            }
+            document
+                .tabular
+                .entry(ts.section.clone())
+                .or_default()
+                .push(tabular_row);
         }
     }
     Ok(db)
@@ -1066,6 +1131,7 @@ mod tests {
             &config,
             &tables,
             vec![catalog_rows, document_rows],
+            &HashMap::new(),
         )
         .expect("build db");
 
