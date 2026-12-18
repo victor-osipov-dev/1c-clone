@@ -37,11 +37,25 @@
 //!   section headers `{11,guids...,<name desc>,...}`. Form metadata files are
 //!   `{1,{0,{13,<name desc>,...}}}`.
 //!
+//! Real accounting configuration (`AccBase/1Cv8.1CD`): CONFIG holds 35 864+
+//! V8 files. Plain `<guid>` streams are metadata elements; `<guid>.0` is the
+//! element's main resource (form layout for forms, a `MOXCEL` spreadsheet
+//! template for many objects), `<guid>.1` help/HTML, `<guid>.1c` a value-table
+//! descriptor. Form metadata is `{1,{0,{12,{1,{0,0,guid},"Имя",{1,"ru","Синоним"},
+//! ...}},0,...},0}` (tag 12 instead of the demo's 13). Managed-form layouts start
+//! with tag 3: `{3,[root item],"#Область ...",[attributes],...}` where the root
+//! item is a single nested record (tag 49) rather than a list of items.
+//!
 //! Modeled/unresolved decisions: module text, posting, `number_auto` and
-//! subsystems are not parsed yet and stay empty/default; form kind is inferred
-//! from the form name (`ФормаСписка` -> List, `Выбора` -> Choice, else Item);
-//! configuration version uses the numeric value from the CONFIG `version` file;
-//! document number length is taken from DBSCHEMA's `Number` field when present.
+//! subsystems are not parsed yet and stay empty/default. No 1C module source was
+//! found in CONFIG: every decoded text payload is a `MOXCEL` template and no
+//! payload contains the language keywords `Процедура`/`Функция`, so
+//! [`MetadataObject::module`] stays empty. Form kind is inferred from the form
+//! name (`ФормаСписка` -> List, `Выбора` -> Choice, else Item); configuration
+//! version uses the numeric value from the CONFIG `version` file; document
+//! number length is taken from DBSCHEMA's `Number` field when present. Kinds
+//! without an [`ObjectKind`] variant are reported by [`unmodeled_object_kinds`]
+//! and [`db_name_prefixes`] instead of being forced into the model.
 
 use std::collections::HashMap;
 
@@ -791,6 +805,68 @@ fn object_kind_from_prefix(prefix: &str) -> Option<ObjectKind> {
     }
 }
 
+/// A metadata kind seen in a real infobase that [`ObjectKind`] cannot model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnmodeledKind {
+    pub kind: String,
+    pub count: usize,
+}
+
+/// Count `.si` mapping kinds that have no [`ObjectKind`] variant.
+///
+/// On the accounting infobase this reports (mapping records, change tables
+/// included): `ChartOfCharacteristicTypes` 8, `Sequence` 5,
+/// `ChartOfCalculationTypes` 3, `ChartOfAccounts` 1, `AccountingRegister` 1.
+/// They are reported rather than forced into the model; their objects are
+/// therefore absent from [`Configuration::objects`].
+pub fn unmodeled_object_kinds(mappings: &[MetaObjectMapping]) -> Vec<UnmodeledKind> {
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for mapping in mappings {
+        if mapping.object_kind().is_some() {
+            continue;
+        }
+        match counts.iter_mut().find(|(kind, _)| kind == &mapping.kind) {
+            Some((_, count)) => *count += 1,
+            None => counts.push((mapping.kind.clone(), 1)),
+        }
+    }
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    counts
+        .into_iter()
+        .map(|(kind, count)| UnmodeledKind { kind, count })
+        .collect()
+}
+
+/// Group `DBNames` entries by the alphabetic prefix of the table name
+/// (`Reference`, `Document`, `DocumentJournal`, `AccRg`, ...), ignoring the
+/// zero GUID placeholder entries. Sorted by count descending, then name.
+///
+/// This is the raw physical view used to report kinds the metadata model does
+/// not cover; auxiliary tables (`Fld`, `ByField`, `VT`, `LineNo`) are included.
+pub fn db_name_prefixes(db_names: &[DbNameEntry]) -> Vec<(String, usize)> {
+    const ZERO_GUID: &str = "00000000-0000-0000-0000-000000000000";
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for entry in db_names {
+        if entry.guid == ZERO_GUID {
+            continue;
+        }
+        let prefix: String = entry
+            .name
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .collect();
+        if prefix.is_empty() {
+            continue;
+        }
+        match counts.iter_mut().find(|(p, _)| p == &prefix) {
+            Some((_, count)) => *count += 1,
+            None => counts.push((prefix, 1)),
+        }
+    }
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    counts
+}
+
 fn parse_mapping_record(record: &[V8Value], source: &str) -> Option<MetaObjectMapping> {
     if record.len() != 8 {
         return None;
@@ -1095,9 +1171,9 @@ pub fn inspect_database(file: &Cd1File) -> Result<DatabaseInfo, String> {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-struct ConfigFile {
-    filename: String,
-    value: V8Value,
+pub(crate) struct ConfigFile {
+    pub(crate) filename: String,
+    pub(crate) value: V8Value,
 }
 
 #[derive(Debug, Clone)]
@@ -1107,7 +1183,23 @@ struct NamedDesc {
     synonym: String,
 }
 
-fn load_config_files(file: &Cd1File) -> Result<Vec<ConfigFile>, String> {
+/// Offset where a CONFIG payload's V8 text starts, if the payload is V8 text.
+///
+/// Most metadata files are a UTF-8 BOM followed by the V8 value. Spreadsheet
+/// templates (`.mxl`) are wrapped in a `MOXCEL` container whose header precedes
+/// the same BOM + V8 text. XML forms, module sources and other binary resources
+/// are not V8 text and are skipped by the caller.
+fn v8_payload_offset(bytes: &[u8]) -> Option<usize> {
+    if bytes.starts_with(UTF8_BOM) || bytes.starts_with(b"{") {
+        return Some(0);
+    }
+    if bytes.starts_with(b"MOXCEL") {
+        return bytes.windows(3).position(|w| w == UTF8_BOM);
+    }
+    None
+}
+
+pub(crate) fn load_config_files(file: &Cd1File) -> Result<Vec<ConfigFile>, String> {
     let table = match file.table("CONFIG") {
         Some(t) => t,
         None => return Ok(Vec::new()),
@@ -1146,21 +1238,28 @@ fn load_config_files(file: &Cd1File) -> Result<Vec<ConfigFile>, String> {
         let decoded = match inflate_raw(&raw) {
             Ok(inflated) => inflated,
             Err(_) if raw.starts_with(UTF8_BOM) => raw,
-            Err(e) => {
-                return Err(format!(
-                    "CONFIG row {} ({}): raw DEFLATE: {}",
-                    i, filename, e
-                ))
-            }
+            // A few real payloads use a DEFLATE variant we cannot inflate;
+            // they are binary resources, not metadata, so skip them.
+            Err(_) => continue,
         };
-        let text = String::from_utf8(decoded).map_err(|e| {
-            format!(
-                "CONFIG row {} ({}): inflated payload is not UTF-8: {}",
-                i, filename, e
-            )
-        })?;
-        let value = parse_v8_json(&text)
-            .map_err(|e| format!("CONFIG row {} ({}): V8 parse: {}", i, filename, e))?;
+        // CONFIG mixes V8 metadata with XML forms, module sources and other
+        // binary resources in the same table. Only decode the V8 text ones.
+        let Some(start) = v8_payload_offset(&decoded) else {
+            continue;
+        };
+        let Ok(text) = std::str::from_utf8(&decoded[start..]) else {
+            continue;
+        };
+        if !text
+            .trim_start_matches('\u{feff}')
+            .trim_start()
+            .starts_with('{')
+        {
+            continue;
+        }
+        let Ok(value) = parse_v8_json(text) else {
+            continue;
+        };
         out.push(ConfigFile { filename, value });
     }
     Ok(out)
@@ -1177,18 +1276,38 @@ fn parse_synonym(value: &V8Value) -> Option<String> {
     None
 }
 
+fn is_guid_token(s: &str) -> bool {
+    s.len() == 36
+        && s.as_bytes().iter().enumerate().all(|(i, &b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
 fn named_desc(value: &V8Value) -> Option<NamedDesc> {
+    // Two descriptor shapes occur in real bases:
+    //   {3,{1,0,<guid>},"Name",{1,"ru","Synonym"},...}   (demo/older)
+    //   {1,{0,0,<guid>},"Name",{1,"ru","Synonym"},"",0,0} (8.3 accounting)
+    // Both carry the GUID as the last item of a small id list.
     let list = value.as_list()?;
-    if list.len() < 4 || list[0].as_f64() != Some(3.0) {
+    if list.len() < 4 {
         return None;
     }
     let id_list = list[1].as_list()?;
-    if id_list.len() < 3 || id_list[0].as_f64() != Some(1.0) || id_list[1].as_f64() != Some(0.0) {
+    if id_list.len() < 3 {
         return None;
     }
-    let guid = value_token(&id_list[2])?.to_string();
+    let guid = value_token(id_list.last()?)?.to_string();
+    if !is_guid_token(&guid) {
+        return None;
+    }
     let name = list[2].as_str()?.to_string();
-    let synonym = parse_synonym(&list[3]).unwrap_or_else(|| name.clone());
+    if name.is_empty() {
+        return None;
+    }
+    let synonym = parse_synonym(&list[3])
+        .or_else(|| list[3].as_str().map(str::to_string))
+        .unwrap_or_else(|| name.clone());
     Some(NamedDesc {
         guid,
         name,
@@ -1216,7 +1335,9 @@ fn form_metadata_desc(value: &V8Value) -> Option<NamedDesc> {
         return None;
     }
     let inner = header[1].as_list()?;
-    if inner.len() < 2 || inner[0].as_f64() != Some(13.0) {
+    // Demo/older bases use tag 13, the 8.3 accounting configuration tag 12;
+    // both wrap the same named descriptor at index 1.
+    if inner.len() < 2 || !matches!(inner[0].as_f64(), Some(12.0) | Some(13.0)) {
         return None;
     }
     named_desc(&inner[1])
@@ -1228,13 +1349,30 @@ fn object_metadata_info(value: &V8Value) -> Option<(NamedDesc, Option<String>, O
         return None;
     }
     let header = top[1].as_list()?;
-    if header.len() < 10 {
+    if header.len() < 2 {
         return None;
     }
-    let desc = header.iter().find_map(name_container_desc)?;
+    // The main descriptor is nested inside the header payload in real 8.3
+    // metadata (e.g. header = [14, {27,{2,{1,{0,0,guid},"Name",...},...},...}]),
+    // so search the header recursively for the first named descriptor.
+    let desc = header[1..].iter().find_map(find_named_desc)?;
     let type_guid = header.get(3).and_then(value_token).map(str::to_string);
     let header_code = header[0].as_f64().map(|n| n as i64);
     Some((desc, type_guid, header_code))
+}
+
+fn find_named_desc(value: &V8Value) -> Option<NamedDesc> {
+    if let Some(desc) = named_desc(value) {
+        return Some(desc);
+    }
+    if let V8Value::List(items) = value {
+        for item in items {
+            if let Some(desc) = find_named_desc(item) {
+                return Some(desc);
+            }
+        }
+    }
+    None
 }
 
 fn collect_named_descs(value: &V8Value, out: &mut Vec<NamedDesc>) {
@@ -1432,10 +1570,19 @@ fn infer_form_kind(name: &str) -> FormKind {
     }
 }
 
-fn kind_from_header_code(code: Option<i64>) -> Option<ObjectKind> {
-    // Modeled fallback for metadata files not present in the PARAMS .si mapping:
-    // observed object header codes 57 (Catalog) and 40 (Document).
+pub(crate) fn kind_from_header_code(code: Option<i64>) -> Option<ObjectKind> {
+    // Modeled fallback for metadata files not present in the PARAMS .si
+    // mapping. Codes observed on the accounting configuration (joined against
+    // DBNames table-name prefixes): 14 Const, 20 Enum, 26 AccumRg,
+    // 30 InfoRg, 38 Document, 54 Reference (catalog).
     match code {
+        Some(14) => Some(ObjectKind::Constant),
+        Some(20) => Some(ObjectKind::Enumeration),
+        Some(26) => Some(ObjectKind::AccumulationRegister),
+        Some(30) => Some(ObjectKind::InformationRegister),
+        Some(38) => Some(ObjectKind::Document),
+        Some(54) => Some(ObjectKind::Catalog),
+        // Older bases used 57 (Catalog) and 40 (Document).
         Some(57) => Some(ObjectKind::Catalog),
         Some(40) => Some(ObjectKind::Document),
         _ => None,
@@ -2220,6 +2367,176 @@ pub fn load_database(file: &Cd1File) -> Result<(Configuration, crate::core::Db),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_accounting_form_metadata_descriptor() {
+        let text = r#"{1,{0,{12,{1,{0,0,000c05d9-cbd7-4ce7-9afc-b4e4378acf16},"ФормаРасширенныйПоиск",{1,"ru","Расширенный поиск"},"",0,1,32e087ab-1491-49b6-aba7-43571b41ac2b,3},0,1,{2,{1},0}}},0}"#;
+        let desc = form_metadata_desc(&parse_v8_json(text).unwrap()).unwrap();
+        assert_eq!(desc.guid, "000c05d9-cbd7-4ce7-9afc-b4e4378acf16");
+        assert_eq!(desc.name, "ФормаРасширенныйПоиск");
+        assert_eq!(desc.synonym, "Расширенный поиск");
+    }
+
+    #[test]
+    fn links_accounting_form_with_tag12_descriptor() {
+        let form_guid = "cccccccc-cccc-cccc-cccc-cccccccccccc";
+        let object_guid = "11111111-1111-1111-1111-111111111111";
+        let type_guid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        let form_text = r#"{1,{0,{12,{1,{0,0,FORM_GUID},"ФормаЭлемента",{1,"ru","Форма элемента"},"",0,1,00000000-0000-0000-0000-000000000000,3},0,1,{0}}},0}"#
+            .replace("FORM_GUID", form_guid);
+        let object_text = r#"{1,{54,TYPE_GUID,TYPE_GUID,TYPE_GUID,{0,{1,{0,0,OBJECT_GUID},"ТоварыТест",{1,"ru","Товары тест"},"",0,0,00000000-0000-0000-0000-000000000000,0}},0,0,0,0,0},0,0,0,0,0,1,{TYPE_GUID,0,{FORM_GUID}}}"#
+            .replace("TYPE_GUID", type_guid)
+            .replace("OBJECT_GUID", object_guid)
+            .replace("FORM_GUID", form_guid);
+        let mapping_text = r#"{0,{1,"Catalog.ТоварыТест","Справочник.ТоварыТест",OBJECT_GUID,1,0,"Reference53",53,TYPE_GUID}}"#
+            .replace("OBJECT_GUID", object_guid)
+            .replace("TYPE_GUID", type_guid);
+        let files = vec![
+            ConfigFile {
+                filename: "object".into(),
+                value: parse_v8_json(&object_text).unwrap(),
+            },
+            ConfigFile {
+                filename: "form".into(),
+                value: parse_v8_json(&form_text).unwrap(),
+            },
+            ConfigFile {
+                filename: "mapping.si".into(),
+                value: parse_v8_json(&mapping_text).unwrap(),
+            },
+        ];
+        let mappings = parse_name_mapping("mapping.si", &files[2].value);
+        let config = build_configuration_from_files(&files, &mappings, None).unwrap();
+        let object = config.object("ТоварыТест").unwrap();
+        assert_eq!(object.kind, ObjectKind::Catalog);
+        assert_eq!(object.forms.len(), 1);
+        assert_eq!(object.forms[0].name, "ФормаЭлемента");
+        assert_eq!(object.forms[0].kind, FormKind::Item);
+    }
+
+    #[test]
+    fn reports_unmodeled_kinds_and_db_name_prefixes() {
+        let mapping_text = r#"{0,{3,"ChartOfAccounts.ПланСчетов","План счетов",11111111-1111-1111-1111-111111111111,1,0,"Acc110",110,aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa,"ChartOfAccounts.Виды","Виды субконто",22222222-2222-2222-2222-222222222222,1,0,"CKinds3",3,bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb,"Sequence.Нумерация","Последовательность",33333333-3333-3333-3333-333333333333,1,0,"Seq4",4,cccccccc-cccc-cccc-cccc-cccccccccccc}}"#;
+        let mappings = parse_name_mapping("test.si", &parse_v8_json(mapping_text).unwrap());
+        let unmodeled = unmodeled_object_kinds(&mappings);
+        assert_eq!(
+            unmodeled,
+            vec![
+                UnmodeledKind {
+                    kind: "ChartOfAccounts".into(),
+                    count: 2
+                },
+                UnmodeledKind {
+                    kind: "Sequence".into(),
+                    count: 1
+                },
+            ]
+        );
+
+        let zero = "00000000-0000-0000-0000-000000000000".to_string();
+        let db_names = vec![
+            DbNameEntry {
+                guid: zero,
+                name: "STTSettings".into(),
+                id: 1,
+            },
+            DbNameEntry {
+                guid: "g1".into(),
+                name: "Reference".into(),
+                id: 53,
+            },
+            DbNameEntry {
+                guid: "g2".into(),
+                name: "Reference".into(),
+                id: 54,
+            },
+            DbNameEntry {
+                guid: "g3".into(),
+                name: "Document".into(),
+                id: 56,
+            },
+            DbNameEntry {
+                guid: "g4".into(),
+                name: "DocumentJournal".into(),
+                id: 13626,
+            },
+            DbNameEntry {
+                guid: "g5".into(),
+                name: "Fld".into(),
+                id: 59,
+            },
+        ];
+        assert_eq!(
+            db_name_prefixes(&db_names),
+            vec![
+                ("Reference".to_string(), 2),
+                ("Document".to_string(), 1),
+                ("DocumentJournal".to_string(), 1),
+                ("Fld".to_string(), 1),
+            ]
+        );
+    }
+
+    fn real_base_enabled() -> bool {
+        std::env::var("CLONE1C_REAL_BASE_TEST").map(|v| v == "1").unwrap_or(false)
+    }
+
+    #[test]
+    fn loads_real_accounting_configuration_when_available() {
+        // The 1.1 GB real base takes ~10 minutes to load, so it only runs on
+        // request: set CLONE1C_REAL_BASE_TEST=1.
+        if std::env::var("CLONE1C_REAL_BASE_TEST").is_err() {
+            return;
+        }
+        let path = std::path::Path::new(r"C:\Users\victor\Documents\AccBase\1Cv8.1CD");
+        if !real_base_enabled() || !path.exists() {
+            return;
+        }
+        let file = Cd1File::open(path).unwrap();
+        // All 6098 table descriptions of the real base parse, including the
+        // VB field of BINARYDATA (u16 length prefix + data).
+        assert!(file.tables.len() > 6000);
+        let binary = file.table("BINARYDATA").expect("BINARYDATA table");
+        let key = binary.field("F_KEY").expect("F_KEY field");
+        assert!(key.is_variable_binary());
+        assert_eq!(key.data_length, 18);
+
+        let config = load_configuration(&file).unwrap();
+        assert!(config.objects.len() > 1000, "objects={}", config.objects.len());
+        assert!(config
+            .objects
+            .iter()
+            .any(|o| o.kind == ObjectKind::Catalog));
+        assert!(config
+            .objects
+            .iter()
+            .any(|o| o.kind == ObjectKind::Document));
+        assert!(config
+            .objects
+            .iter()
+            .any(|o| o.kind == ObjectKind::InformationRegister));
+
+        // Forms are linked through CONFIG form metadata (tag 12 descriptor).
+        let with_forms = config
+            .objects
+            .iter()
+            .filter(|o| !o.forms.is_empty())
+            .count();
+        let total_forms: usize = config.objects.iter().map(|o| o.forms.len()).sum();
+        assert!(with_forms > 500, "objects with forms={}", with_forms);
+        assert!(total_forms > 1000, "total forms={}", total_forms);
+
+        let params = load_params(&file).unwrap();
+        let mappings = extract_name_mappings(&params);
+        let unmodeled = unmodeled_object_kinds(&mappings);
+        assert!(unmodeled.iter().any(|k| k.kind == "ChartOfAccounts"));
+        assert!(unmodeled.iter().any(|k| k.kind == "Sequence"));
+        let db_names = extract_db_names(&params).unwrap();
+        let prefixes = db_name_prefixes(&db_names);
+        assert!(prefixes
+            .iter()
+            .any(|(prefix, count)| prefix == "DocumentJournal" && *count > 0));
+    }
 
     const SAMPLE_SCHEMA: &str = "{0,\r\n{2,\r\n{\"Reference53\",\"N\",53,\"\",\r\n{2,\r\n{\"ID\",0,\r\n{1,\r\n{\"R\",0,0,\"Reference53\",2}\r\n},\"\",0},\r\n{\"Code\",0,\r\n{1,\r\n{\"S\",2147483657,0,\"\",0}\r\n},\"\",0}\r\n},\r\n{0},\r\n{1,\r\n{\"Code\",1,\r\n{1,\"Code\"},0,0,0,\r\n{0},0,0}\r\n},1,\"R\",\r\n{0},\r\n{0},\"\",0,0},\r\n{\"Document56\",\"N\",56,\"\",\r\n{1,\r\n{\"Fld59\",1,\r\n{1,\r\n{\"R\",0,0,\"Reference53\",3}\r\n},\"\",0}\r\n},\r\n{1,\r\n{\"VT57\",\"I\",0,\"Document56\",\r\n{1,\r\n{\"Qty\",0,\r\n{1,\r\n{\"N\",10,1,\"\",0}\r\n},\"\",0}\r\n},\r\n{0},\r\n{0},1,\"S\",\r\n{0},\r\n{0},\"\",0,0}\r\n},\r\n{1,\r\n{\"ByDocNum\",1,\r\n{2,\"Fld59\",\"ID\"},0,0,0,\r\n{0},0,0}\r\n},1,\"R\",\r\n{0},\r\n{0},\"\",0,0}\r\n}\r\n}";
 

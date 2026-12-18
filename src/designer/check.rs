@@ -8,9 +8,12 @@
 //! [`crate::designer::model`], so they are not reported again.
 //!
 //! Issues are ordered deterministically: the global empty-configuration warning
-//! first, then catalogs and documents in model order. Within an object:
-//! attribute refs, tabular section attribute refs, the object module, and for
-//! every form its module followed by its element data paths.
+//! first, then catalogs and documents in model order, then accumulation and
+//! information registers in model order. Within an object: attribute refs,
+//! tabular section attribute refs, the object module, and for every form its
+//! module followed by its element data paths. Within a register: dimension
+//! refs followed by resource refs (registers have no forms or modules in the
+//! model).
 //!
 //! Only the line of a module diagnostic is kept: [`CheckIssue`] has no column
 //! field, and the parser reports a single error per module.
@@ -44,7 +47,11 @@ pub struct CheckIssue {
 /// clean). See the module docs for the ordering.
 pub fn check_model(model: &ConfigModel) -> Vec<CheckIssue> {
     let mut issues = Vec::new();
-    if model.catalogs.is_empty() && model.documents.is_empty() {
+    if model.catalogs.is_empty()
+        && model.documents.is_empty()
+        && model.accumulation_registers.is_empty()
+        && model.information_registers.is_empty()
+    {
         issues.push(CheckIssue {
             severity: CheckSeverity::Warning,
             object: model.name.clone(),
@@ -74,6 +81,14 @@ pub fn check_model(model: &ConfigModel) -> Vec<CheckIssue> {
             &document.forms,
             &mut issues,
         );
+    }
+    for register in &model.accumulation_registers {
+        check_refs(model, &register.name, None, &register.dimensions, &mut issues);
+        check_refs(model, &register.name, None, &register.resources, &mut issues);
+    }
+    for register in &model.information_registers {
+        check_refs(model, &register.name, None, &register.dimensions, &mut issues);
+        check_refs(model, &register.name, None, &register.resources, &mut issues);
     }
     issues
 }
@@ -134,7 +149,7 @@ fn check_object(
     }
 }
 
-/// Every `Ref` type must point to a catalog or document of the model.
+/// Every `Ref` type must point to a catalog, document or register of the model.
 fn check_refs(
     model: &ConfigModel,
     object: &str,
@@ -146,7 +161,11 @@ fn check_refs(
         let TypeDef::Ref { to } = &attribute.ty else {
             continue;
         };
-        if model.catalog(to).is_some() || model.document(to).is_some() {
+        if model.catalog(to).is_some()
+            || model.document(to).is_some()
+            || model.accumulation_register(to).is_some()
+            || model.information_register(to).is_some()
+        {
             continue;
         }
         let field = match prefix {

@@ -15,6 +15,8 @@ pub mod interp;
 #[cfg(test)]
 mod tests_slice5;
 #[cfg(test)]
+mod tests_slice6;
+#[cfg(test)]
 mod tests_object_module;
 #[cfg(test)]
 mod tests_stdlib;

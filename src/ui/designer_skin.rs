@@ -893,3 +893,74 @@ pub fn draw_status_bar(
     // small brown dropdown triangle in the ru pane
     draw_down_triangle(p, ru.left() + 15.0, ru.center().y - 1.0, 6.0);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tree_text_indents_one_row_per_level() {
+        assert_eq!(tree_text_x(0.0, 0), 27.0);
+        assert_eq!(tree_text_x(0.0, 1), 45.0);
+        assert_eq!(tree_text_x(0.0, 2), 64.0);
+        assert_eq!(tree_text_x(0.0, 3), 83.0);
+        // one extra level is exactly one tree row of indent
+        assert_eq!(tree_text_x(0.0, 4) - tree_text_x(0.0, 3), TREE_ROW_H);
+        // the panel origin only shifts the whole row
+        assert_eq!(tree_text_x(100.0, 2), 164.0);
+    }
+
+    #[test]
+    fn tree_expander_is_centered_on_the_measured_sprite() {
+        let row_top = 100.0;
+        let root = tree_expander_rect(10.0, 0, row_top);
+        assert_eq!(root.center().x, 22.5); // x0 + 12.5
+        assert_eq!(root.center().y, row_top + 9.5);
+        assert_eq!(root.width(), 11.0);
+        assert_eq!(root.height(), 11.0);
+        for level in 1..5u8 {
+            let r = tree_expander_rect(10.0, level, row_top);
+            let expected = 22.5 + (level as f32 - 1.0) * TREE_ROW_H;
+            assert_eq!(r.center().x, expected, "level {level}");
+            assert_eq!(r.center().y, row_top + 9.5);
+            assert_eq!(r.width(), 11.0);
+            assert_eq!(r.height(), 11.0);
+        }
+    }
+
+    #[test]
+    fn menu_items_are_ordered_and_labelled() {
+        assert_eq!(MENU_ITEMS.len(), 8);
+        let mut prev = f32::NEG_INFINITY;
+        for (label, x) in MENU_ITEMS {
+            assert!(!label.is_empty());
+            assert!(x > prev, "{label} at {x} overlaps the previous item");
+            prev = x;
+        }
+    }
+
+    #[test]
+    fn sprites_fit_inside_the_embedded_atlas() {
+        assert_eq!(&ATLAS_BYTES[..4], &b"DSGN"[..]);
+        let w = u16::from_le_bytes([ATLAS_BYTES[4], ATLAS_BYTES[5]]) as f32;
+        let h = u16::from_le_bytes([ATLAS_BYTES[6], ATLAS_BYTES[7]]) as f32;
+        assert!(w > 0.0 && h > 0.0);
+        assert_eq!(SPRITES.len(), Spr::PxWhite as usize + 1);
+        for (i, s) in SPRITES.iter().enumerate() {
+            let (_, _, sw, sh, ax, ay) = *s;
+            assert!(sw > 0.0 && sh > 0.0, "sprite {i} is empty");
+            assert!(ax + sw <= w, "sprite {i} outside atlas width");
+            assert!(ay + sh <= h, "sprite {i} outside atlas height");
+        }
+    }
+
+    #[test]
+    fn shell_metrics_form_the_measured_stack() {
+        assert_eq!(MENU_Y, TITLE_H);
+        assert_eq!(ACTIONS_Y, HEADER_Y + HEADER_H);
+        assert_eq!(SEARCH_Y, ACTIONS_Y + ACTIONS_H);
+        assert!(TREE_FRAME_Y > SEARCH_Y);
+        assert_eq!(TREE_ROWS_Y, TREE_FRAME_Y + 2.0);
+        assert!(PANEL_W > 0.0 && WORK_X > PANEL_W);
+    }
+}

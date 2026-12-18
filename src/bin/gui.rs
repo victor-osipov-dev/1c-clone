@@ -5,14 +5,17 @@
 // docItem buttons h=24 (Провести и закрыть yellow w=160), Номер/Дата separate
 // lines (pitch 33), table header h=28 no vertical dividers, row pitch 28,
 // column proportions 5.2/67.5/7.4/6.4/6.4/rest.
-use clone1c_rust::api::Session;
+use clone1c_rust::api::{ApplyMode, Session};
 use clone1c_rust::apply_config::ApplyReport;
 use clone1c_rust::core::Value;
 use clone1c_rust::designer::editor;
 use clone1c_rust::designer::model::{
-    AttrDef, ConfigModel, FormKind as DFormKind, ObjectRef, TabularDef, TypeDef as DType,
+    AccKind, AttrDef, ConfigModel, FormKind as DFormKind, ModelError, ObjectRef, TabularDef,
+    TypeDef as DType,
 };
 use clone1c_rust::designer::project::{default_recent_path, Project, RecentProjects};
+use clone1c_rust::forms::{ElementKind, FormModel, ItemForm, RegisterListForm};
+use clone1c_rust::meta::config_edit::rewrite_configuration_in_file;
 use clone1c_rust::meta::{Attribute, AttributeRole, Configuration, FormKind, MetadataObject, ObjectKind, TypeDef};
 use clone1c_rust::ui::designer_skin::{self, TreeIcon};
 use clone1c_rust::ui::kit::*;
@@ -36,6 +39,125 @@ struct DocRowView {
     date: String,
     number: String,
     posted: bool,
+}
+
+// ---- Enterprise command interface -----------------------------------------
+// The bands and lists are driven by the running configuration: every catalog,
+// document and register becomes one command instead of the fixed
+// Заказы/Номенклатура pair. Documents come first, then catalogs, then
+// registers, each group in configuration order, so the demo base keeps the
+// measured Заказы, Номенклатура order.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EnterpriseObjectKind {
+    Catalog,
+    Document,
+    Register,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EnterpriseCommand {
+    name: String,
+    title: String,
+    kind: EnterpriseObjectKind,
+}
+
+/// Which list screen an object kind is drawn by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListScreen {
+    Documents,
+    Catalogs,
+    Registers,
+}
+
+fn object_command_kind(kind: &ObjectKind) -> Option<EnterpriseObjectKind> {
+    match kind {
+        ObjectKind::Catalog => Some(EnterpriseObjectKind::Catalog),
+        ObjectKind::Document => Some(EnterpriseObjectKind::Document),
+        ObjectKind::AccumulationRegister | ObjectKind::InformationRegister => {
+            Some(EnterpriseObjectKind::Register)
+        }
+        _ => None,
+    }
+}
+
+fn list_screen(kind: &ObjectKind) -> ListScreen {
+    match kind {
+        ObjectKind::Document => ListScreen::Documents,
+        ObjectKind::AccumulationRegister | ObjectKind::InformationRegister => {
+            ListScreen::Registers
+        }
+        _ => ListScreen::Catalogs,
+    }
+}
+
+/// Commands of the enterprise interface, grouped documents → catalogs →
+/// registers, each group in configuration order.
+fn enterprise_commands(config: &Configuration) -> Vec<EnterpriseCommand> {
+    let mut out = Vec::new();
+    for group in [
+        EnterpriseObjectKind::Document,
+        EnterpriseObjectKind::Catalog,
+        EnterpriseObjectKind::Register,
+    ] {
+        for obj in &config.objects {
+            if object_command_kind(&obj.kind) == Some(group) {
+                out.push(EnterpriseCommand {
+                    name: obj.name.clone(),
+                    title: obj.synonym.clone(),
+                    kind: group,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Horizontal positions of the command links in the band: measured start x=18
+/// and 24px gap between links (Заказы at 18, Номенклатура at 86 for the demo
+/// text widths 44 and 86).
+fn layout_command_links(widths: &[f32]) -> Vec<f32> {
+    let mut out = Vec::with_capacity(widths.len());
+    let mut x = 18.0;
+    for width in widths {
+        out.push(x);
+        x += *width + 24.0;
+    }
+    out
+}
+
+/// Command under a click, if any (links are hit by their text rectangle).
+fn command_at<'a>(
+    rects: &'a [(egui::Rect, EnterpriseCommand)],
+    pos: egui::Pos2,
+) -> Option<&'a EnterpriseCommand> {
+    rects
+        .iter()
+        .find(|(rect, _)| rect.contains(pos))
+        .map(|(_, cmd)| cmd)
+}
+
+/// Column data paths of a list form model (deduplicated), falling back to the
+/// standard identity columns when the model has no table.
+fn list_columns(model: &FormModel) -> Vec<String> {
+    let mut columns: Vec<String> = Vec::new();
+    for element in &model.elements {
+        if element.kind != ElementKind::Table {
+            continue;
+        }
+        for child in &element.children {
+            if !columns.iter().any(|c| c.eq_ignore_ascii_case(&child.data_path)) {
+                columns.push(child.data_path.clone());
+            }
+        }
+    }
+    if columns.is_empty() {
+        columns = ["Код", "Наименование", "Дата", "Номер", "Проведен", "Комментарий"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+    }
+    columns
 }
 
 // ---- Configurator tree ------------------------------------------------------
@@ -75,6 +197,13 @@ enum PLine {
         label: String,
         value: String,
     },
+    /// Read-only value with a dropdown (form kind selector).
+    Choice {
+        label: String,
+        value: String,
+    },
+    /// Inline warning of the last edit (e.g. an unresolved data path).
+    Warning(String),
     Check {
         label: String,
         checked: bool,
@@ -98,6 +227,10 @@ enum PropField {
     TabSynonym,
     FormName,
     FormSynonym,
+    FormElementName,
+    FormElementKind,
+    FormElementDataPath,
+    FormElementTitle,
     ObjectModule,
     FormModule,
 }
@@ -139,6 +272,11 @@ enum NodeTarget {
         object: ObjectRef,
         form: String,
     },
+    FormElement {
+        object: ObjectRef,
+        form: String,
+        element: String,
+    },
 }
 
 /// Hit rectangles collected while drawing the properties panel; the click
@@ -152,6 +290,8 @@ struct PropsHit {
     nodes: Vec<(egui::Rect, String)>,
     type_row: Option<egui::Rect>,
     type_entries: Vec<(egui::Rect, DType)>,
+    kind_row: Option<egui::Rect>,
+    kind_entries: Vec<(egui::Rect, DFormKind)>,
 }
 
 impl Default for PropsHit {
@@ -165,6 +305,8 @@ impl Default for PropsHit {
             nodes: Vec::new(),
             type_row: None,
             type_entries: Vec::new(),
+            kind_row: None,
+            kind_entries: Vec::new(),
         }
     }
 }
@@ -183,6 +325,9 @@ enum FileAction {
     /// Apply the project model to the running database («Применить
     /// конфигурацию базы данных», modeled on the designer's F7 update).
     ApplyConfig,
+    /// Save the session data and the project configuration into an infobase
+    /// copy («Сохранить конфигурацию в базу...»).
+    SaveConfigToBase,
     /// Start «1С:Предприятие» in this process with the project model.
     LaunchEnterprise,
 }
@@ -198,6 +343,8 @@ enum FileRow {
 enum DialogAction {
     Open,
     SaveAs,
+    /// «Сохранить конфигурацию в базу...»: prompt for the target copy.
+    SaveConfigToBase,
 }
 
 /// Inline path prompt (the GUI has no native file dialog).
@@ -216,7 +363,7 @@ fn file_action_hint(action: &FileAction) -> &'static str {
         FileAction::Save => "Ctrl+S",
         FileAction::SaveAs | FileAction::OpenRecent(_) => "",
         // No key handling yet: the hints would promise shortcuts that do not work.
-        FileAction::ApplyConfig | FileAction::LaunchEnterprise => "",
+        FileAction::ApplyConfig | FileAction::SaveConfigToBase | FileAction::LaunchEnterprise => "",
     }
 }
 
@@ -252,11 +399,96 @@ fn apply_summary(report: &ApplyReport) -> String {
     if m.dropped_posting_rules > 0 {
         parts.push(format!("правил проведения удалено: {}", m.dropped_posting_rules));
     }
+    // Merge-style applies keep base objects the project does not mention;
+    // full synchronization has nothing kept (the field stays 0).
+    if report.kept_objects > 0 {
+        parts.push(format!("оставлено объектов: {}", report.kept_objects));
+    }
     if parts.is_empty() {
         "изменений нет".to_string()
     } else {
         parts.join(", ")
     }
+}
+
+/// Objects described by an editable model (catalogs, documents and both
+/// register kinds), used to compare a project with the running base.
+fn model_object_count(model: &ConfigModel) -> usize {
+    model.catalogs.len()
+        + model.documents.len()
+        + model.accumulation_registers.len()
+        + model.information_registers.len()
+}
+
+/// Default mode of the apply confirmation: a project smaller than the base
+/// probably describes only part of it, so merging is the safe default; an
+/// equal or larger project defaults to a full synchronization.
+fn default_apply_mode(project_objects: usize, base_objects: usize) -> ApplyMode {
+    if project_objects < base_objects {
+        ApplyMode::Merge
+    } else {
+        ApplyMode::Full
+    }
+}
+
+/// Preview of an apply shown inside the confirmation dialog.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ApplyPreview {
+    /// Short Russian summary of the diff (`ConfigDiff::summary`).
+    summary: String,
+    /// Applying would lose stored data or a posting rule.
+    destructive: bool,
+    /// The preview failed: shown in red and Да is disabled.
+    error: Option<String>,
+}
+
+/// What a click on Да does in the current dialog state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApplyYes {
+    /// The preview failed: the button is disabled.
+    Ignore,
+    /// Destructive change: the first click only asks for confirmation.
+    Arm,
+    /// Apply now.
+    Apply,
+}
+
+/// Simple measured-style safeguard for destructive applies: the first Да click
+/// only arms the confirmation (the dialog text turns into the red
+/// «Подтвердите разрушительные изменения»), the second one applies. A preview
+/// error disables Да entirely.
+fn apply_yes_action(preview: &ApplyPreview, armed: bool) -> ApplyYes {
+    if preview.error.is_some() {
+        ApplyYes::Ignore
+    } else if preview.destructive && !armed {
+        ApplyYes::Arm
+    } else {
+        ApplyYes::Apply
+    }
+}
+
+/// Lines of the preview block as (text, red). The summary keeps one line per
+/// non-zero count; a destructive change adds a red warning (or, once armed,
+/// the red confirmation request); an error replaces everything with one red
+/// line.
+fn apply_preview_lines(preview: &ApplyPreview, armed: bool) -> Vec<(String, bool)> {
+    if let Some(error) = &preview.error {
+        return vec![(format!("Ошибка: {}", error), true)];
+    }
+    let mut lines: Vec<(String, bool)> = preview
+        .summary
+        .lines()
+        .map(|line| (line.to_string(), false))
+        .collect();
+    if preview.destructive {
+        let warning = if armed {
+            "Подтвердите разрушительные изменения"
+        } else {
+            "Есть разрушительные изменения: данные могут быть потеряны"
+        };
+        lines.push((warning.to_string(), true));
+    }
+    lines
 }
 
 /// After a successful apply the project is saved (and thus its dirty flag
@@ -311,17 +543,47 @@ fn path_dialog_cancel_rect(rect: egui::Rect) -> egui::Rect {
 }
 
 /// Hit rectangles of the apply-confirmation dialog. Geometry follows the
-/// measured close confirmation (340x150, 69x27 buttons, Да focused yellow).
+/// measured close confirmation (340x150, 69x27 buttons, Да focused yellow);
+/// the two mode rows are appended between the project name and the buttons.
 struct ApplyConfirmRects {
     dlg: egui::Rect,
     yes: egui::Rect,
     no: egui::Rect,
     cancel: egui::Rect,
+    /// «Слить с базой» radio row.
+    merge: egui::Rect,
+    /// «Полная синхронизация» radio row.
+    full: egui::Rect,
 }
 
+/// Top of the preview block, below the mode rows (which end at top+104).
+const APPLY_PREVIEW_TOP: f32 = 110.0;
+/// Line pitch of the preview text (11px font).
+const APPLY_PREVIEW_LINE_H: f32 = 16.0;
+/// Gap between the preview block and the button row.
+const APPLY_PREVIEW_GAP: f32 = 8.0;
+
 fn apply_confirm_rects(base: egui::Pos2, w: f32, h: f32) -> ApplyConfirmRects {
+    apply_confirm_rects_for_lines(base, w, h, 0)
+}
+
+/// Apply-confirmation geometry grown downwards to fit `lines` preview text
+/// lines between the mode rows and the buttons. With no lines this is exactly
+/// the measured 340x150 dialog; the mode rows and button geometry keep their
+/// offsets, only the bottom edge moves.
+fn apply_confirm_rects_for_lines(
+    base: egui::Pos2,
+    w: f32,
+    h: f32,
+    lines: usize,
+) -> ApplyConfirmRects {
     let dw = 340.0_f32;
-    let dh = 150.0_f32;
+    let extra = if lines == 0 {
+        0.0
+    } else {
+        lines as f32 * APPLY_PREVIEW_LINE_H + APPLY_PREVIEW_GAP
+    };
+    let dh = 150.0_f32 + extra;
     let dx = base.x + ((w - dw) / 2.0).max(0.0);
     let dy = base.y + ((h - dh) / 2.0).max(0.0);
     let dlg = egui::Rect::from_min_size(egui::pos2(dx, dy), egui::vec2(dw, dh));
@@ -329,7 +591,22 @@ fn apply_confirm_rects(base: egui::Pos2, w: f32, h: f32) -> ApplyConfirmRects {
     let cancel = egui::Rect::from_min_size(egui::pos2(dlg.right() - 12.0 - 69.0, by), egui::vec2(69.0, 27.0));
     let no = egui::Rect::from_min_size(egui::pos2(cancel.left() - 8.0 - 69.0, by), egui::vec2(69.0, 27.0));
     let yes = egui::Rect::from_min_size(egui::pos2(no.left() - 8.0 - 69.0, by), egui::vec2(69.0, 27.0));
-    ApplyConfirmRects { dlg, yes, no, cancel }
+    // Rows sit below the project name (top+44) and above the preview block.
+    let row_w = dw - 32.0;
+    let merge = egui::Rect::from_min_size(egui::pos2(dx + 16.0, dy + 62.0), egui::vec2(row_w, 20.0));
+    let full = egui::Rect::from_min_size(egui::pos2(dx + 16.0, dy + 84.0), egui::vec2(row_w, 20.0));
+    ApplyConfirmRects { dlg, yes, no, cancel, merge, full }
+}
+
+/// Radio-style choice row of a measured dialog: 12px circle at the left of
+/// `row`, filled dot when selected, 13px black label after it.
+fn draw_radio_row(p: &egui::Painter, row: egui::Rect, label: &str, selected: bool) {
+    let center = egui::pos2(row.left() + 6.0, row.center().y);
+    p.circle_stroke(center, 6.0, egui::Stroke::new(1.0, BTN_BORDER_A0));
+    if selected {
+        p.circle_filled(center, 3.0, egui::Color32::BLACK);
+    }
+    text(p, row.left() + 20.0, row.top() + 2.0, label, 13.0, egui::Color32::BLACK);
 }
 
 fn object_kind_label(k: &ObjectKind) -> &'static str {
@@ -466,6 +743,33 @@ fn dform<'a>(
     }
 }
 
+/// Tree icon of a form element: a matching kind icon when the atlas has one,
+/// the generic element icon (`Common`) otherwise.
+fn element_tree_icon(kind: &str) -> TreeIcon {
+    match kind {
+        "field" | "input" | "label" | "check" | "radio" => TreeIcon::Attr,
+        "table" | "tablefield" => TreeIcon::Tabs,
+        "group" | "page" => TreeIcon::Forms,
+        "button" | "command" => TreeIcon::Commands,
+        _ => TreeIcon::Common,
+    }
+}
+
+/// Tree key of a form element (`<form key>:elem:<name>`).
+fn form_element_tree_key(form_key: &str, element: &str) -> String {
+    format!("{}:elem:{}", form_key, element)
+}
+
+/// Kind choices of the form kind selector. A kind the model does not know
+/// (`Other`) is kept as the last entry so it can be restored.
+fn form_kind_choices(current: &DFormKind) -> Vec<DFormKind> {
+    let mut out = vec![DFormKind::Item, DFormKind::List, DFormKind::Choice];
+    if let DFormKind::Other(name) = current {
+        out.push(DFormKind::Other(name.clone()));
+    }
+    out
+}
+
 /// First free `<base><n>` name.
 fn unique_name(base: &str, taken: &[String]) -> String {
     for n in 1..=9999 {
@@ -475,6 +779,210 @@ fn unique_name(base: &str, taken: &[String]) -> String {
         }
     }
     base.to_string()
+}
+
+// ---- creating and deleting metadata objects ---------------------------------
+/// Metadata object kinds the configuration tree can create.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NewObjectKind {
+    Catalog,
+    Document,
+    AccumulationRegister,
+    InformationRegister,
+}
+
+impl NewObjectKind {
+    /// Menu order of the create commands (the tree's branch order).
+    const ALL: [NewObjectKind; 4] = [
+        NewObjectKind::Catalog,
+        NewObjectKind::Document,
+        NewObjectKind::AccumulationRegister,
+        NewObjectKind::InformationRegister,
+    ];
+
+    fn object_kind(self) -> ObjectKind {
+        match self {
+            NewObjectKind::Catalog => ObjectKind::Catalog,
+            NewObjectKind::Document => ObjectKind::Document,
+            NewObjectKind::AccumulationRegister => ObjectKind::AccumulationRegister,
+            NewObjectKind::InformationRegister => ObjectKind::InformationRegister,
+        }
+    }
+
+    /// 1C-style default name prefix of a new object (`Справочник1`, ...).
+    fn base_name(self) -> &'static str {
+        match self {
+            NewObjectKind::Catalog => "Справочник",
+            NewObjectKind::Document => "Документ",
+            NewObjectKind::AccumulationRegister => "РегистрНакопления",
+            NewObjectKind::InformationRegister => "РегистрСведений",
+        }
+    }
+
+    fn menu_label(self) -> &'static str {
+        match self {
+            NewObjectKind::Catalog => "Добавить справочник",
+            NewObjectKind::Document => "Добавить документ",
+            NewObjectKind::AccumulationRegister => "Добавить регистр накопления",
+            NewObjectKind::InformationRegister => "Добавить регистр сведений",
+        }
+    }
+
+    fn branch(self) -> &'static str {
+        object_kind_branch(&self.object_kind())
+    }
+
+    /// Names already used by this kind in the model: a default name must not
+    /// collide with them.
+    fn taken_names(self, model: &ConfigModel) -> Vec<String> {
+        match self {
+            NewObjectKind::Catalog => model.catalogs.iter().map(|c| c.name.clone()).collect(),
+            NewObjectKind::Document => model.documents.iter().map(|d| d.name.clone()).collect(),
+            NewObjectKind::AccumulationRegister => model
+                .accumulation_registers
+                .iter()
+                .map(|r| r.name.clone())
+                .collect(),
+            NewObjectKind::InformationRegister => model
+                .information_registers
+                .iter()
+                .map(|r| r.name.clone())
+                .collect(),
+        }
+    }
+}
+
+/// Add a new object of `kind`; the name doubles as synonym, like the default
+/// 1C does for a freshly created metadata object.
+fn add_object(model: &mut ConfigModel, kind: NewObjectKind, name: &str) -> Result<(), ModelError> {
+    match kind {
+        NewObjectKind::Catalog => model.add_catalog(name, name),
+        NewObjectKind::Document => model.add_document(name, name),
+        NewObjectKind::AccumulationRegister => {
+            model.add_accumulation_register(name, name, AccKind::Balances)
+        }
+        NewObjectKind::InformationRegister => model.add_information_register(name, name, false),
+    }
+}
+
+/// Remove an object (with all its attributes, tabular sections and forms).
+fn remove_object(
+    model: &mut ConfigModel,
+    kind: &ObjectKind,
+    name: &str,
+) -> Result<(), ModelError> {
+    match kind {
+        ObjectKind::Catalog => model.remove_catalog(name),
+        ObjectKind::Document => model.remove_document(name),
+        ObjectKind::AccumulationRegister => model.remove_accumulation_register(name),
+        ObjectKind::InformationRegister => model.remove_information_register(name),
+        // Kinds the editable model does not hold cannot be removed here.
+        _ => Err(ModelError::NotFound {
+            kind: "object",
+            name: name.to_string(),
+        }),
+    }
+}
+
+/// Tree key of a newly created object and the expansion keys that reveal it
+/// (root, its branch and the object itself).
+fn created_object_keys(kind: NewObjectKind, name: &str) -> (String, Vec<String>) {
+    let key = format!("obj:{}", name);
+    (
+        key.clone(),
+        vec!["root".to_string(), format!("folder:{}", kind.branch()), key],
+    )
+}
+
+/// Question of the delete confirmation.
+fn delete_object_prompt(kind: &ObjectKind, name: &str) -> String {
+    format!("Удалить {} {}?", object_kind_label(kind).to_lowercase(), name)
+}
+
+/// Metadata object addressed by a tree key, when the key is the object row
+/// itself (child rows have their own delete buttons).
+fn selected_object(model: &ConfigModel, key: &str) -> Option<(ObjectKind, String)> {
+    let name = key.strip_prefix("obj:")?;
+    if name.contains(':') {
+        return None;
+    }
+    if model.catalog(name).is_some() {
+        Some((ObjectKind::Catalog, name.to_string()))
+    } else if model.document(name).is_some() {
+        Some((ObjectKind::Document, name.to_string()))
+    } else if model.accumulation_register(name).is_some() {
+        Some((ObjectKind::AccumulationRegister, name.to_string()))
+    } else if model.information_register(name).is_some() {
+        Some((ObjectKind::InformationRegister, name.to_string()))
+    } else {
+        None
+    }
+}
+
+/// Command of the «Действия» menu.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum DesignerAction {
+    Add(NewObjectKind),
+    Delete,
+}
+
+enum DesignerMenuRow {
+    Sep,
+    Action(DesignerAction, &'static str, bool),
+}
+
+/// Rows of the «Действия» menu of the configuration tree. `can_delete` is
+/// false unless an object row is selected.
+fn designer_action_rows(can_delete: bool) -> Vec<DesignerMenuRow> {
+    let mut rows: Vec<DesignerMenuRow> = NewObjectKind::ALL
+        .iter()
+        .map(|k| DesignerMenuRow::Action(DesignerAction::Add(*k), k.menu_label(), true))
+        .collect();
+    rows.push(DesignerMenuRow::Sep);
+    rows.push(DesignerMenuRow::Action(
+        DesignerAction::Delete,
+        "Удалить объект",
+        can_delete,
+    ));
+    rows
+}
+
+fn designer_menu_height(rows: &[DesignerMenuRow]) -> f32 {
+    rows.iter()
+        .map(|row| match row {
+            DesignerMenuRow::Sep => MENU_SEP_H,
+            DesignerMenuRow::Action(..) => MENU_ROW_H,
+        })
+        .sum()
+}
+
+const DESIGNER_ACTIONS_MENU_W: f32 = 240.0;
+
+/// Clickable «Действия» label (with its dropdown arrow) in the panel band.
+fn designer_actions_btn_rect(x: f32, y: f32) -> egui::Rect {
+    egui::Rect::from_min_size(
+        egui::pos2(x, y + designer_skin::ACTIONS_Y),
+        egui::vec2(64.0, designer_skin::ACTIONS_H),
+    )
+}
+
+/// Clickable "+" button of the panel band (opens the same create menu).
+fn designer_actions_add_rect(x: f32, y: f32) -> egui::Rect {
+    egui::Rect::from_min_size(
+        egui::pos2(x + 66.0, y + designer_skin::ACTIONS_Y),
+        egui::vec2(24.0, designer_skin::ACTIONS_H),
+    )
+}
+
+fn designer_actions_menu_rect(x: f32, y: f32) -> egui::Rect {
+    let rows = designer_action_rows(false);
+    egui::Rect::from_min_size(
+        egui::pos2(
+            x + 4.0,
+            y + designer_skin::ACTIONS_Y + designer_skin::ACTIONS_H,
+        ),
+        egui::vec2(DESIGNER_ACTIONS_MENU_W, designer_menu_height(&rows) + 4.0),
+    )
 }
 
 /// Height of one properties row (module editors take several lines).
@@ -553,7 +1061,13 @@ fn draw_prop_module(p: &egui::Painter, r: egui::Rect, source: &str, focused: boo
 }
 
 // One metadata object and its children (attributes, tabular sections, forms).
-fn push_object_rows(rows: &mut Vec<DRow>, obj: &MetadataObject, level: u8, ex: &HashSet<String>) {
+fn push_object_rows(
+    rows: &mut Vec<DRow>,
+    obj: &MetadataObject,
+    level: u8,
+    ex: &HashSet<String>,
+    model: Option<&ConfigModel>,
+) {
     let key = format!("obj:{}", obj.name);
     let expandable = !(obj.attributes.is_empty() && obj.tabular_sections.is_empty() && obj.forms.is_empty());
     let expanded = ex.contains(&key);
@@ -640,14 +1154,41 @@ fn push_object_rows(rows: &mut Vec<DRow>, obj: &MetadataObject, level: u8, ex: &
         });
         if ex.contains(&gkey) {
             for f in &obj.forms {
+                let fkey = format!("{}:form:{}", key, f.name);
+                // Elements live in the editable project model, not in the
+                // session configuration (meta::FormMeta keeps only name/kind).
+                let elements = model
+                    .and_then(|m| {
+                        let object = match obj.kind {
+                            ObjectKind::Catalog => Some(ObjectRef::catalog(&obj.name)),
+                            ObjectKind::Document => Some(ObjectRef::document(&obj.name)),
+                            _ => None,
+                        };
+                        object.and_then(|o| dform(m, &o, &f.name))
+                    })
+                    .map(|f| f.elements.as_slice())
+                    .unwrap_or(&[]);
+                let fexpanded = ex.contains(&fkey);
                 rows.push(DRow {
-                    key: format!("{}:form:{}", key, f.name),
+                    key: fkey.clone(),
                     label: f.name.clone(),
                     level: child + 1,
                     icon: TreeIcon::Forms,
-                    expandable: false,
-                    expanded: false,
+                    expandable: !elements.is_empty(),
+                    expanded: fexpanded,
                 });
+                if fexpanded {
+                    for element in elements {
+                        rows.push(DRow {
+                            key: form_element_tree_key(&fkey, &element.name),
+                            label: element.name.clone(),
+                            level: child + 2,
+                            icon: element_tree_icon(&element.kind),
+                            expandable: false,
+                            expanded: false,
+                        });
+                    }
+                }
             }
         }
     }
@@ -1118,6 +1659,14 @@ struct App {
     designer_edit: String,
     /// Tree node whose attribute type dropdown is open.
     designer_type_menu: Option<String>,
+    /// Properties node whose form-kind dropdown is open.
+    designer_kind_menu: Option<String>,
+    /// Inline warning of the last edit: (tree node key, message).
+    designer_warning: Option<(String, String)>,
+    /// «Действия» menu of the configuration tree is open.
+    designer_actions_menu: bool,
+    /// Object pending deletion confirmation: (kind, name).
+    designer_delete: Option<(ObjectKind, String)>,
     // Configurator project (lazily built from the session configuration)
     project: Option<Project>,
     recent: RecentProjects,
@@ -1126,6 +1675,13 @@ struct App {
     path_dialog: Option<PathDialog>,
     /// «Применить конфигурацию базы данных» confirmation is showing.
     apply_confirm: bool,
+    /// Mode chosen in that confirmation (merge or full synchronization).
+    apply_mode: ApplyMode,
+    /// Preview of the apply (summary, destructive warning or error).
+    apply_preview: ApplyPreview,
+    /// First Да click of a destructive apply was given: the dialog now asks
+    /// for the second, explicit confirmation.
+    apply_destructive_confirm: bool,
     project_notice: Option<(String, f64)>,
     last_window_title: String,
     editor_open: bool,
@@ -1151,6 +1707,12 @@ struct App {
     tab_search_focus: bool,
     /// Status of a base-copy save (shown as a toast on the next frame).
     save_notice: Option<(String, String)>,
+    /// Commands of the enterprise interface, built from the running config.
+    enterprise_commands: Vec<EnterpriseCommand>,
+    /// Open read-only register list (None when a catalog/document form shows).
+    register_list: Option<RegisterListForm>,
+    /// Attribute edited in the generic item screen (field_focus == 3).
+    generic_field: Option<String>,
 }
 
 impl Default for App {
@@ -1213,6 +1775,7 @@ impl Default for App {
             .map(|p| !p.trim().is_empty())
             .unwrap_or(false);
         let save_notice = save_requested.then(|| save_copy_notice(&session, &save_copy_target()));
+        let enterprise_commands = enterprise_commands(&session.db.config);
         let mut app = App {
             session,
             doc_sel: 1,
@@ -1245,12 +1808,19 @@ impl Default for App {
             designer_focus: None,
             designer_edit: String::new(),
             designer_type_menu: None,
+            designer_kind_menu: None,
+            designer_warning: None,
+            designer_actions_menu: false,
+            designer_delete: None,
             project: None,
             recent: RecentProjects::new(),
             recent_loaded: false,
             file_menu_open: false,
             path_dialog: None,
             apply_confirm: false,
+            apply_mode: ApplyMode::Full,
+            apply_preview: ApplyPreview::default(),
+            apply_destructive_confirm: false,
             project_notice: None,
             last_window_title: String::new(),
             editor_open: false,
@@ -1271,6 +1841,9 @@ impl Default for App {
             tab_search: String::new(),
             tab_search_focus: false,
             save_notice,
+            enterprise_commands,
+            register_list: None,
+            generic_field: None,
         };
         // Optional startup project: CLONE1C_PROJECT=<path> opens a saved
         // configurator project (designer mode only).
@@ -1281,6 +1854,12 @@ impl Default for App {
             {
                 app.open_project_path(Path::new(p.trim()), 0.0);
             }
+        }
+        // Startup navigation for screenshots/automation: CLONE1C_GUI_OPEN
+        // names an object of the running configuration (the same command as a
+        // band link) and CLONE1C_GUI_ITEM opens its item form.
+        if !app.mode_designer {
+            app.apply_startup_navigation();
         }
         app
     }
@@ -1396,7 +1975,7 @@ impl App {
 
     fn catalog_rows(&self) -> Vec<(String, String)> {
         if let Some(list) = &self.session.list {
-            if list.object_kind == ObjectKind::Catalog && list.object == "Номенклатура" {
+            if list.object_kind == ObjectKind::Catalog {
                 return list
                     .rows
                     .iter()
@@ -1410,6 +1989,14 @@ impl App {
             .iter()
             .map(|i| (i.description.clone(), i.code.clone()))
             .collect()
+    }
+
+    /// Object of the open list (catalog or document), if any.
+    fn current_list_object(&self) -> Option<(String, ObjectKind)> {
+        self.session
+            .list
+            .as_ref()
+            .map(|l| (l.object.clone(), l.object_kind.clone()))
     }
 
     fn sync_dirty(&mut self) {
@@ -1433,8 +2020,46 @@ impl App {
         self.sync_dirty();
     }
 
+    /// Startup navigation used by screenshots/automation: open the named
+    /// object of the running configuration and optionally its item form.
+    fn apply_startup_navigation(&mut self) {
+        let Some(name) = std::env::var("CLONE1C_GUI_OPEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return;
+        };
+        let Some(cmd) = self
+            .enterprise_commands
+            .iter()
+            .find(|c| c.name == name.trim())
+            .cloned()
+        else {
+            return;
+        };
+        self.session.sel_tab = 1;
+        self.open_enterprise_object(&cmd);
+        if std::env::var("CLONE1C_GUI_ITEM").is_ok() {
+            match cmd.kind {
+                EnterpriseObjectKind::Document => self.create_doc_gui(),
+                EnterpriseObjectKind::Catalog => self.begin_catalog_gui(None),
+                EnterpriseObjectKind::Register => {}
+            }
+        }
+    }
+
     fn create_doc_gui(&mut self) {
-        let _ = self.session.apply_op("enterprise.createDoc", "", "");
+        let object = self
+            .current_list_object()
+            .filter(|(_, k)| *k == ObjectKind::Document)
+            .map(|(name, _)| name)
+            .unwrap_or_else(|| "Заказы".to_string());
+        match ItemForm::new_document(&self.session.db, &object) {
+            Ok(form) => self.session.item = Some(form),
+            Err(_) => {
+                let _ = self.session.apply_op("enterprise.createDoc", "", "");
+            }
+        }
         self.doc_dirty = false;
         self.close_confirm = false;
         self.editing = false;
@@ -1446,39 +2071,80 @@ impl App {
     }
 
     fn open_doc_gui(&mut self, key: &str) -> bool {
-        if self.session.open_doc_by_key(key).is_ok() {
-            self.doc_dirty = false;
-            self.close_confirm = false;
-            self.editing = false;
-            self.picker_open = false;
-            self.focus_col = 1;
-            self.line_sel = 0;
-            self.field_focus = 0;
-            self.field_buf.clear();
-            true
-        } else {
-            false
+        let object = self
+            .current_list_object()
+            .filter(|(_, k)| *k == ObjectKind::Document)
+            .map(|(name, _)| name)
+            .unwrap_or_else(|| "Заказы".to_string());
+        match ItemForm::open_document(&self.session.db, &object, key) {
+            Ok(form) => {
+                self.session.item = Some(form);
+                self.doc_dirty = false;
+                self.close_confirm = false;
+                self.editing = false;
+                self.picker_open = false;
+                self.focus_col = 1;
+                self.line_sel = 0;
+                self.field_focus = 0;
+                self.field_buf.clear();
+                true
+            }
+            Err(_) => false,
         }
     }
 
     fn begin_catalog_gui(&mut self, code: Option<&str>) {
-        if self
-            .session
-            .begin_catalog_item("Номенклатура", code)
-            .is_ok()
-        {
+        let catalog = self
+            .current_list_object()
+            .filter(|(_, k)| *k == ObjectKind::Catalog)
+            .map(|(name, _)| name)
+            .unwrap_or_else(|| "Номенклатура".to_string());
+        if self.session.begin_catalog_item(&catalog, code).is_ok() {
             self.field_focus = 3;
+            self.generic_field = None;
             self.field_buf = code
                 .map(|c| {
                     self.session
                         .db
-                        .catalog_item("Номенклатура", c)
+                        .catalog_item(&catalog, c)
                         .map(|i| i.description.clone())
                         .unwrap_or_default()
                 })
                 .unwrap_or_default();
             self.editing = false;
             self.picker_open = false;
+        }
+    }
+
+    /// Open one command of the interface: catalog/document list through the
+    /// forms runtime, registers as a read-only register list.
+    fn open_enterprise_object(&mut self, cmd: &EnterpriseCommand) {
+        self.editing = false;
+        self.picker_open = false;
+        self.close_confirm = false;
+        self.doc_dirty = false;
+        self.field_focus = 0;
+        self.field_buf.clear();
+        self.calendar_open = false;
+        self.cal_year_list = false;
+        self.register_list = None;
+        match cmd.kind {
+            EnterpriseObjectKind::Register => {
+                if let Ok(form) = RegisterListForm::open(&self.session.db, &cmd.name) {
+                    self.session.go_home();
+                    self.session.sel_tab = 1;
+                    self.register_list = Some(form);
+                }
+            }
+            EnterpriseObjectKind::Catalog | EnterpriseObjectKind::Document => {
+                let _ = self
+                    .session
+                    .apply_op("enterprise.openSection", "", &cmd.name);
+                self.doc_sel = 0;
+                self.cat_sel = 0;
+                self.doc_search.clear();
+                self.doc_search_focus = false;
+            }
         }
     }
 
@@ -1699,6 +2365,16 @@ impl App {
             }
             return;
         }
+        if self.register_list.is_some() {
+            // read-only register list: Esc is the Back path, other keys ignored
+            let events = ctx.input(|i| i.events.clone());
+            for ev in events {
+                if let egui::Event::Key { key: egui::Key::Escape, pressed: true, .. } = ev {
+                    self.register_list = None;
+                }
+            }
+            return;
+        }
         let kind = self.session.kind().to_string();
         if kind == "catalogList" {
             let events = ctx.input(|i| i.events.clone());
@@ -1798,9 +2474,14 @@ impl App {
                                 self.sync_dirty();
                             } else if self.field_focus == 3 {
                                 let buf = self.field_buf.clone();
+                                let field = self
+                                    .generic_field
+                                    .clone()
+                                    .unwrap_or_else(|| "Наименование".to_string());
                                 let _ = self
                                     .session
-                                    .item_set_field("Наименование", Value::String(buf));
+                                    .item_set_field(&field, Value::String(buf));
+                                self.sync_dirty();
                             }
                             self.field_focus = 0;
                             self.field_buf.clear();
@@ -1901,6 +2582,7 @@ impl App {
     fn designer_rows(&self) -> Vec<DRow> {
         let cfg = &self.session.db.config;
         let ex = &self.designer_expanded;
+        let model = self.project.as_ref().map(|p| &p.model);
         let mut rows = Vec::new();
         let root_label = if cfg.synonym.is_empty() {
             cfg.name.clone()
@@ -1949,7 +2631,7 @@ impl App {
                 continue;
             }
             for obj in objs {
-                push_object_rows(&mut rows, obj, 2, ex);
+                push_object_rows(&mut rows, obj, 2, ex, model);
             }
         }
         rows
@@ -2137,10 +2819,18 @@ impl App {
                     Some(NodeTarget::Tabular { object, section })
                 }
             }
-            Some("form") if parts.len() >= 4 => Some(NodeTarget::Form {
-                object,
-                form: parts[3].to_string(),
-            }),
+            Some("form") if parts.len() >= 4 => {
+                let form = parts[3].to_string();
+                if parts.get(4) == Some(&"elem") && parts.len() >= 6 {
+                    Some(NodeTarget::FormElement {
+                        object,
+                        form,
+                        element: parts[5].to_string(),
+                    })
+                } else {
+                    Some(NodeTarget::Form { object, form })
+                }
+            }
             _ => None,
         }
     }
@@ -2323,6 +3013,10 @@ impl App {
                     label: "Синоним".into(),
                     value: f.synonym.clone(),
                 });
+                out.push(PLine::Choice {
+                    label: "Вид".into(),
+                    value: dform_kind_label(&f.kind),
+                });
                 out.push(PLine::Section("Модуль формы".into()));
                 out.push(PLine::Module {
                     field: PropField::FormModule,
@@ -2336,6 +3030,44 @@ impl App {
                     PropAction::ApplyModule,
                     "Применить".into(),
                 )]));
+            }
+            NodeTarget::FormElement {
+                object,
+                form,
+                element,
+            } => {
+                let Some(e) = dform(model, object, form)
+                    .and_then(|f| f.elements.iter().find(|e| &e.name == element))
+                else {
+                    return Vec::new();
+                };
+                out.push(PLine::Section("Элемент формы".into()));
+                out.push(PLine::Edit {
+                    field: PropField::FormElementName,
+                    label: "Имя".into(),
+                    value: e.name.clone(),
+                });
+                out.push(PLine::Edit {
+                    field: PropField::FormElementKind,
+                    label: "Вид".into(),
+                    value: e.kind.clone(),
+                });
+                out.push(PLine::Edit {
+                    field: PropField::FormElementDataPath,
+                    label: "Данные".into(),
+                    value: e.data_path.clone().unwrap_or_default(),
+                });
+                out.push(PLine::Edit {
+                    field: PropField::FormElementTitle,
+                    label: "Заголовок".into(),
+                    value: e.title.clone().unwrap_or_default(),
+                });
+                out.push(PLine::Pair("Форма".into(), form.clone()));
+                if let Some((node, message)) = &self.designer_warning {
+                    if node == key {
+                        out.push(PLine::Warning(message.clone()));
+                    }
+                }
             }
         }
         out
@@ -2378,21 +3110,158 @@ impl App {
     }
 
     /// Rebuild the session configuration from the project model, keeping the
-    /// object kinds the editable model does not represent (registers, reports,
-    /// enumerations, ...) so the tree does not lose them after an edit.
+    /// object kinds the editable model does not represent (reports,
+    /// enumerations, constants, data processors) so the tree does not lose
+    /// them after an edit.
     fn refresh_project_view(&mut self) {
         let Some(project) = self.project.as_ref() else {
             return;
         };
         let mut cfg = project.model.to_configuration();
         for obj in &self.session.db.config.objects {
-            if !matches!(obj.kind, ObjectKind::Catalog | ObjectKind::Document) {
+            if !matches!(
+                obj.kind,
+                ObjectKind::Catalog
+                    | ObjectKind::Document
+                    | ObjectKind::AccumulationRegister
+                    | ObjectKind::InformationRegister
+            ) {
                 cfg.objects.push(obj.clone());
             }
         }
         cfg.version = self.session.db.config.version.clone();
         cfg.subsystems = self.session.db.config.subsystems.clone();
         self.session.db.config = cfg;
+    }
+
+    /// Metadata object under the selected tree row, when the row is the
+    /// object itself (child rows have their own delete buttons).
+    fn selected_designer_object(&self) -> Option<(ObjectKind, String)> {
+        selected_object(&self.project.as_ref()?.model, &self.designer_sel)
+    }
+
+    /// Action under the pointer in the «Действия» menu (disabled rows and
+    /// separators return `None`, the menu stays open for them).
+    fn designer_action_at(
+        &self,
+        pos: egui::Pos2,
+        rect: egui::Rect,
+    ) -> Option<DesignerAction> {
+        if !rect.contains(pos) {
+            return None;
+        }
+        let mut top = rect.top() + 2.0;
+        for row in designer_action_rows(self.selected_designer_object().is_some()) {
+            let height = match row {
+                DesignerMenuRow::Sep => MENU_SEP_H,
+                DesignerMenuRow::Action(..) => MENU_ROW_H,
+            };
+            let row_rect = egui::Rect::from_min_size(
+                egui::pos2(rect.left(), top),
+                egui::vec2(rect.width(), height),
+            );
+            if row_rect.contains(pos) {
+                return match row {
+                    DesignerMenuRow::Action(action, _, true) => Some(action),
+                    _ => None,
+                };
+            }
+            top += height;
+        }
+        None
+    }
+
+    fn run_designer_action(&mut self, action: DesignerAction, now: f64) {
+        match action {
+            DesignerAction::Add(kind) => self.add_designer_object(kind, now),
+            DesignerAction::Delete => self.request_delete_designer_object(now),
+        }
+    }
+
+    /// Create an object with a free default name, reveal and select it.
+    fn add_designer_object(&mut self, kind: NewObjectKind, now: f64) {
+        if self.project.is_none() {
+            self.notify("Нет открытого проекта", now);
+            return;
+        }
+        let (name, result) = {
+            let project = self.project.as_mut().unwrap();
+            let name = unique_name(kind.base_name(), &kind.taken_names(&project.model));
+            let result = add_object(&mut project.model, kind, &name);
+            if result.is_ok() {
+                project.mark_dirty();
+            }
+            (name, result)
+        };
+        match result {
+            Ok(()) => {
+                self.refresh_project_view();
+                let (key, expand) = created_object_keys(kind, &name);
+                self.designer_expanded.extend(expand);
+                self.designer_actions_menu = false;
+                self.select_node(key);
+                self.notify(
+                    format!(
+                        "Добавлен {} {}",
+                        object_kind_label(&kind.object_kind()).to_lowercase(),
+                        name
+                    ),
+                    now,
+                );
+            }
+            Err(e) => self.notify(format!("Не удалось добавить объект: {}", e), now),
+        }
+    }
+
+    fn request_delete_designer_object(&mut self, now: f64) {
+        match self.selected_designer_object() {
+            Some((kind, name)) => {
+                self.designer_actions_menu = false;
+                self.designer_delete = Some((kind, name));
+            }
+            None => self.notify("Выберите объект в дереве конфигурации", now),
+        }
+    }
+
+    /// Remove the confirmed object and move the selection to its branch.
+    fn delete_designer_object(&mut self, kind: ObjectKind, name: String, now: f64) {
+        if self.project.is_none() {
+            self.notify("Нет открытого проекта", now);
+            return;
+        }
+        let result = {
+            let project = self.project.as_mut().unwrap();
+            let result = remove_object(&mut project.model, &kind, &name);
+            if result.is_ok() {
+                project.mark_dirty();
+            }
+            result
+        };
+        match result {
+            Ok(()) => {
+                self.refresh_project_view();
+                let branch = format!("folder:{}", object_kind_branch(&kind));
+                let branch_has_rows = self.session.db.config.objects.iter().any(|o| o.kind == kind);
+                self.designer_sel = if branch_has_rows { branch } else { "root".into() };
+                self.designer_props = None;
+                self.props_scroll = 0.0;
+                self.designer_focus = None;
+                self.designer_edit.clear();
+                self.designer_type_menu = None;
+                self.designer_kind_menu = None;
+                self.designer_warning = None;
+                // Drop the expansion state that pointed into the removed object.
+                let prefix = format!("obj:{}", name);
+                let child_prefix = format!("{}:", prefix);
+                self.designer_expanded
+                    .retain(|k| k != &prefix && !k.starts_with(&child_prefix));
+                self.notify(
+                    format!("Удалён {} {}", object_kind_label(&kind).to_lowercase(), name),
+                    now,
+                );
+            }
+            Err(e) => self.notify(format!("Не удалось удалить объект: {}", e), now),
+        }
     }
 
     fn expand_for(&mut self, target: &NodeTarget) {
@@ -2407,6 +3276,9 @@ impl App {
             ),
             NodeTarget::Tabular { object, section } => (object, Some(format!("tab:{}", section))),
             NodeTarget::Form { object, .. } => (object, Some("forms".to_string())),
+            NodeTarget::FormElement { object, form, .. } => {
+                (object, Some(format!("form:{}", form)))
+            }
         };
         let base = format!("obj:{}", object_ref_name(object));
         self.designer_expanded.insert(base.clone());
@@ -2417,6 +3289,10 @@ impl App {
             }
             Some("forms") => {
                 self.designer_expanded.insert(format!("{}:forms", base));
+            }
+            Some(extra) if extra.starts_with("form:") => {
+                self.designer_expanded.insert(format!("{}:forms", base));
+                self.designer_expanded.insert(format!("{}:{}", base, extra));
             }
             Some(extra) => {
                 self.designer_expanded.insert(format!("{}:tabs", base));
@@ -2430,9 +3306,18 @@ impl App {
             self.expand_for(&target);
         }
         self.designer_sel = key.clone();
-        self.designer_props = Some(key);
+        self.designer_props = Some(key.clone());
         self.props_scroll = 0.0;
         self.designer_type_menu = None;
+        self.designer_kind_menu = None;
+        if self
+            .designer_warning
+            .as_ref()
+            .map(|(k, _)| k != &key)
+            .unwrap_or(false)
+        {
+            self.designer_warning = None;
+        }
     }
 
     /// Commit the focused text field. Returns false when the edit failed (the
@@ -2446,6 +3331,8 @@ impl App {
             return true;
         };
         let text = self.designer_edit.clone();
+        let is_data_path = field == PropField::FormElementDataPath;
+        let mut warning: Option<String> = None;
         let result = {
             let Some(project) = self.project.as_mut() else {
                 return false;
@@ -2497,6 +3384,56 @@ impl App {
                 (PropField::FormModule, NodeTarget::Form { object, form }) => {
                     editor::set_form_module(project, object, form, &text)
                 }
+                (
+                    PropField::FormElementName,
+                    NodeTarget::FormElement {
+                        object,
+                        form,
+                        element,
+                    },
+                ) => editor::rename_form_element(project, object, form, element, &text),
+                (
+                    PropField::FormElementKind,
+                    NodeTarget::FormElement {
+                        object,
+                        form,
+                        element,
+                    },
+                ) => editor::set_form_element_kind(project, object, form, element, &text),
+                (
+                    PropField::FormElementDataPath,
+                    NodeTarget::FormElement {
+                        object,
+                        form,
+                        element,
+                    },
+                ) => {
+                    let data_path = if text.trim().is_empty() {
+                        None
+                    } else {
+                        Some(text.clone())
+                    };
+                    match editor::set_form_element_data_path(
+                        project, object, form, element, data_path,
+                    ) {
+                        Ok(outcome) => {
+                            warning = outcome.warnings.into_iter().next();
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                (
+                    PropField::FormElementTitle,
+                    NodeTarget::FormElement {
+                        object,
+                        form,
+                        element,
+                    },
+                ) => {
+                    let title = if text.is_empty() { None } else { Some(text.clone()) };
+                    editor::set_form_element_title(project, object, form, element, title)
+                }
                 _ => Ok(()),
             }
         };
@@ -2528,8 +3465,24 @@ impl App {
                     (NodeTarget::Form { object, form: _ }, PropField::FormName) => {
                         Some(format!("obj:{}:form:{}", object_ref_name(object), text))
                     }
+                    (
+                        NodeTarget::FormElement {
+                            object,
+                            form,
+                            element: _,
+                        },
+                        PropField::FormElementName,
+                    ) => Some(format!(
+                        "obj:{}:form:{}:elem:{}",
+                        object_ref_name(object),
+                        form,
+                        text
+                    )),
                     _ => None,
                 };
+                if is_data_path {
+                    self.designer_warning = warning.map(|message| (node.clone(), message));
+                }
                 if let Some(key) = renamed {
                     self.select_node(key);
                 }
@@ -2597,6 +3550,24 @@ impl App {
         match result {
             Ok(()) => self.refresh_project_view(),
             Err(e) => self.notify(format!("Не удалось изменить тип: {}", e), now),
+        }
+    }
+
+    /// Change the kind of the selected form (selector of the properties panel).
+    fn apply_form_kind_change(&mut self, kind: DFormKind, now: f64) {
+        let Some(node) = self.designer_props.clone() else {
+            return;
+        };
+        let Some(NodeTarget::Form { object, form }) = self.parse_node_target(&node) else {
+            return;
+        };
+        let result = match self.project.as_mut() {
+            Some(project) => editor::set_form_kind(project, &object, &form, kind),
+            None => return,
+        };
+        match result {
+            Ok(()) => self.refresh_project_view(),
+            Err(e) => self.notify(format!("Не удалось изменить вид формы: {}", e), now),
         }
     }
 
@@ -2734,11 +3705,34 @@ impl App {
             self.designer_focus = None;
             self.designer_edit.clear();
             self.designer_type_menu = None;
+            self.designer_kind_menu = None;
             self.designer_props = None;
             return;
         }
         if hit.editor_btn.contains(pos) {
             self.open_designer_editor();
+            return;
+        }
+        if self.designer_kind_menu.is_some() {
+            if let Some((_, kind)) = hit
+                .kind_entries
+                .iter()
+                .find(|(r, _)| r.contains(pos))
+                .map(|(r, k)| (*r, k.clone()))
+            {
+                self.designer_kind_menu = None;
+                self.apply_form_kind_change(kind, now);
+                return;
+            }
+            if !hit.kind_row.map(|r| r.contains(pos)).unwrap_or(false) {
+                self.designer_kind_menu = None;
+            } else {
+                return;
+            }
+        }
+        if hit.kind_row.map(|r| r.contains(pos)).unwrap_or(false) {
+            self.designer_kind_menu = self.designer_props.clone();
+            self.designer_type_menu = None;
             return;
         }
         if self.designer_type_menu.is_some() {
@@ -2760,6 +3754,7 @@ impl App {
         }
         if hit.type_row.map(|r| r.contains(pos)).unwrap_or(false) {
             self.designer_type_menu = self.designer_props.clone();
+            self.designer_kind_menu = None;
             return;
         }
         if let Some((_, action)) = hit
@@ -2904,6 +3899,11 @@ impl App {
                     PLine::Note(s) => {
                         text(&bp, body.left() + label_w, ly + 3.0, s, 11.0, egui::Color32::GRAY);
                     }
+                    PLine::Warning(message) => {
+                        let warn = egui::Color32::from_rgb(0xA6, 0x2A, 0x00);
+                        text(&bp, body.left() + 6.0, ly + 3.0, "⚠", 12.0, warn);
+                        text(&bp, body.left() + 20.0, ly + 3.0, message, 11.0, warn);
+                    }
                     PLine::Edit {
                         field,
                         label,
@@ -2969,6 +3969,23 @@ impl App {
                         text(&bp, r.left() + 4.0, r.top() + 2.0, value, 13.0, egui::Color32::BLACK);
                         text(&bp, r.right() - 14.0, r.top() + 2.0, "▾", 12.0, egui::Color32::BLACK);
                         hit.type_row = Some(r);
+                    }
+                    PLine::Choice { label, value } => {
+                        text(&bp, body.left() + 6.0, ly + 3.0, label, 13.0, pair_label);
+                        let r = egui::Rect::from_min_size(
+                            egui::pos2(body.left() + label_w, ly + 1.0),
+                            egui::vec2(260.0, 17.0),
+                        );
+                        bp.rect_filled(r, 0.0, egui::Color32::WHITE);
+                        bp.rect_stroke(
+                            r,
+                            0.0,
+                            egui::Stroke::new(1.0, BTN_BORDER_A0),
+                            egui::StrokeKind::Inside,
+                        );
+                        text(&bp, r.left() + 4.0, r.top() + 2.0, value, 13.0, egui::Color32::BLACK);
+                        text(&bp, r.right() - 14.0, r.top() + 2.0, "▾", 12.0, egui::Color32::BLACK);
+                        hit.kind_row = Some(r);
                     }
                     PLine::Check { label, checked } => {
                         text(&bp, body.left() + 6.0, ly + 3.0, label, 13.0, pair_label);
@@ -3062,6 +4079,50 @@ impl App {
                 }
             }
         }
+        if self.designer_kind_menu.is_some() {
+            if let Some(anchor) = hit.kind_row {
+                let current = match self.parse_node_target(&pkey) {
+                    Some(NodeTarget::Form { object, form }) => self
+                        .project
+                        .as_ref()
+                        .and_then(|project| dform(&project.model, &object, &form))
+                        .map(|f| f.kind.clone())
+                        .unwrap_or(DFormKind::Item),
+                    _ => DFormKind::Item,
+                };
+                let options = form_kind_choices(&current);
+                let menu_h = options.len() as f32 * TREE_ROW_H + 4.0;
+                let menu = egui::Rect::from_min_size(
+                    egui::pos2(
+                        anchor.left(),
+                        anchor.bottom().min((body.bottom() - menu_h).max(body.top())),
+                    ),
+                    egui::vec2(260.0, menu_h),
+                );
+                p.rect_filled(menu, 0.0, egui::Color32::WHITE);
+                p.rect_stroke(
+                    menu,
+                    0.0,
+                    egui::Stroke::new(1.0, BTN_BORDER_A0),
+                    egui::StrokeKind::Inside,
+                );
+                for (i, kind) in options.into_iter().enumerate() {
+                    let r = egui::Rect::from_min_size(
+                        egui::pos2(menu.left() + 2.0, menu.top() + 2.0 + i as f32 * TREE_ROW_H),
+                        egui::vec2(menu.width() - 4.0, TREE_ROW_H),
+                    );
+                    text(
+                        p,
+                        r.left() + 4.0,
+                        r.top() + 3.0,
+                        &dform_kind_label(&kind),
+                        13.0,
+                        egui::Color32::BLACK,
+                    );
+                    hit.kind_entries.push((r, kind));
+                }
+            }
+        }
         if pmax > 0.0 {
             let sb = egui::Rect::from_min_size(
                 egui::pos2(props_rect.right() - 15.0, body.top()),
@@ -3147,6 +4208,13 @@ impl App {
     /// Make `project` the current one and mirror it into the designer tree.
     fn adopt_project(&mut self, project: Project) {
         self.session.db.config = project.model.to_configuration();
+        self.reset_designer_view();
+        self.project = Some(project);
+    }
+
+    /// Reset the transient designer tree/properties state (after the session
+    /// configuration changed underneath it).
+    fn reset_designer_view(&mut self) {
         self.designer_sel = "root".into();
         self.designer_expanded = HashSet::from(["root".to_string()]);
         self.designer_props = None;
@@ -3155,7 +4223,10 @@ impl App {
         self.designer_focus = None;
         self.designer_edit.clear();
         self.designer_type_menu = None;
-        self.project = Some(project);
+        self.designer_kind_menu = None;
+        self.designer_warning = None;
+        self.designer_actions_menu = false;
+        self.designer_delete = None;
     }
 
     fn open_project_path(&mut self, path: &Path, now: f64) {
@@ -3212,6 +4283,18 @@ impl App {
                 .or(current)
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default(),
+            DialogAction::SaveConfigToBase => self
+                .session
+                .source_base()
+                .map(|p| {
+                    let stem = p
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("base");
+                    p.with_file_name(format!("{}-copy.1CD", stem))
+                })
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
         };
         self.path_dialog = Some(PathDialog {
             action,
@@ -3220,6 +4303,7 @@ impl App {
         });
         self.designer_focus = None;
         self.designer_type_menu = None;
+        self.designer_kind_menu = None;
         self.file_menu_open = false;
     }
 
@@ -3273,6 +4357,49 @@ impl App {
                     }
                 }
             }
+            DialogAction::SaveConfigToBase => {
+                let Some(model) = self.project.as_ref().map(|p| p.model.clone()) else {
+                    self.notify("Нет открытого проекта", now);
+                    return;
+                };
+                let Some(source) = self.session.source_base().map(Path::to_path_buf) else {
+                    self.notify(
+                        "Нет исходной базы: откройте сеанс из реальной базы (CLONE1C_BASE)",
+                        now,
+                    );
+                    return;
+                };
+                // First the data, then the configuration of the same copy.
+                if let Err(e) = self.session.save_to(&path) {
+                    self.path_dialog = Some(PathDialog {
+                        action: dialog.action,
+                        text: dialog.text,
+                        error: Some(e),
+                    });
+                    return;
+                }
+                match rewrite_configuration_in_file(&path, &model, &source) {
+                    Ok(report) => {
+                        let detail = if report.changed_files.is_empty() {
+                            "изменений нет".to_string()
+                        } else {
+                            format!(
+                                "изменено файлов конфигурации: {}",
+                                report.changed_files.len()
+                            )
+                        };
+                        self.toast_lines =
+                            Some(("Конфигурация сохранена в базу".to_string(), detail, now));
+                    }
+                    Err(e) => {
+                        self.toast_lines = Some((
+                            "Не удалось сохранить конфигурацию".to_string(),
+                            e.to_string(),
+                            now,
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -3297,10 +4424,29 @@ impl App {
             FileAction::SaveAs => self.open_path_dialog(DialogAction::SaveAs),
             FileAction::OpenRecent(path) => self.open_project_path(&path, now),
             FileAction::ApplyConfig => {
-                if self.project.is_some() {
+                if let Some(project) = self.project.as_ref() {
+                    // A project smaller than the running base defaults to a
+                    // merge so the base objects it does not describe survive.
+                    self.apply_mode = default_apply_mode(
+                        model_object_count(&project.model),
+                        self.session.db.config.objects.len(),
+                    );
+                    self.refresh_apply_preview();
                     self.apply_confirm = true;
                 } else {
                     self.notify("Нет открытого проекта", now);
+                }
+            }
+            FileAction::SaveConfigToBase => {
+                if self.project.is_none() {
+                    self.notify("Нет открытого проекта", now);
+                } else if self.session.source_base().is_none() {
+                    self.notify(
+                        "Нет исходной базы: откройте сеанс из реальной базы (CLONE1C_BASE)",
+                        now,
+                    );
+                } else {
+                    self.open_path_dialog(DialogAction::SaveConfigToBase);
                 }
             }
             // Modeled after the designer's «1С:Предприятие» command: run the
@@ -3309,8 +4455,42 @@ impl App {
         }
     }
 
+    /// Recompute the dialog preview for the current project and mode.
+    ///
+    /// Called when the dialog opens and after every mode change; it also
+    /// disarms a pending destructive confirmation, so a change of mode always
+    /// asks again. A failed preview (e.g. an invalid model) is kept as text:
+    /// the dialog shows it in red and disables Да.
+    fn refresh_apply_preview(&mut self) {
+        self.apply_destructive_confirm = false;
+        let preview = match self.project.as_ref() {
+            None => ApplyPreview::default(),
+            Some(project) => {
+                match self
+                    .session
+                    .preview_configuration_apply(&project.model, self.apply_mode)
+                {
+                    Ok(diff) => ApplyPreview {
+                        summary: diff.summary(),
+                        destructive: diff.has_destructive_changes(&self.session.db),
+                        error: None,
+                    },
+                    Err(e) => ApplyPreview {
+                        summary: String::new(),
+                        destructive: false,
+                        error: Some(e),
+                    },
+                }
+            }
+        };
+        self.apply_preview = preview;
+    }
+
     /// Apply the project model to the running database and rebuild the view.
     ///
+    /// The mode chosen in the confirmation picks a full synchronization
+    /// ([`Session::apply_configuration`]) or a merge that keeps base objects the
+    /// project does not mention ([`Session::apply_configuration_merged`]).
     /// On success the designer tree and properties are rebuilt from the
     /// applied model. The project is saved (clearing its dirty flag) only when
     /// it already has a path, see [`save_project_after_apply`]; a never-saved
@@ -3320,7 +4500,16 @@ impl App {
             self.notify("Нет открытого проекта", now);
             return;
         };
-        match self.session.apply_configuration(&project.model) {
+        let mode = self.apply_mode;
+        // Full sync returns an ApplyError, merge a String: unify for the notice.
+        let outcome: Result<ApplyReport, String> = match mode {
+            ApplyMode::Merge => self.session.apply_configuration_merged(&project.model),
+            ApplyMode::Full => self
+                .session
+                .apply_configuration(&project.model)
+                .map_err(|e| e.to_string()),
+        };
+        match outcome {
             Ok(report) => {
                 let mut project = project;
                 let summary = apply_summary(&report);
@@ -3332,9 +4521,17 @@ impl App {
                         self.save_recent_list();
                     }
                 }
-                // The session now runs the applied configuration; rebuilding
-                // from the project model drops stale tree/properties state.
-                self.adopt_project(project);
+                if mode.is_merge() {
+                    // The session now holds the merged configuration: keep it
+                    // (the project is only the part it describes) and rebuild
+                    // the tree from the session instead of adopting the model.
+                    self.reset_designer_view();
+                    self.project = Some(project);
+                } else {
+                    // The session now runs the applied configuration; rebuilding
+                    // from the project model drops stale tree/properties state.
+                    self.adopt_project(project);
+                }
                 self.toast_lines =
                     Some(("Конфигурация применена".to_string(), summary, now));
             }
@@ -3374,9 +4571,11 @@ impl App {
         self.file_menu_open = false;
         self.path_dialog = None;
         self.apply_confirm = false;
+        self.apply_destructive_confirm = false;
         self.designer_focus = None;
         self.designer_edit.clear();
         self.designer_type_menu = None;
+        self.designer_kind_menu = None;
         self.editing = false;
         self.picker_open = false;
         self.close_confirm = false;
@@ -3387,6 +4586,8 @@ impl App {
         self.cal_year_list = false;
         self.menu = None;
         self.doc_filter_menu = false;
+        self.register_list = None;
+        self.enterprise_commands = enterprise_commands(&self.session.db.config);
         self.session.go_home();
     }
 
@@ -3417,6 +4618,10 @@ impl App {
         rows.push(FileRow::Action(
             FileAction::ApplyConfig,
             "Применить конфигурацию базы данных".into(),
+        ));
+        rows.push(FileRow::Action(
+            FileAction::SaveConfigToBase,
+            "Сохранить конфигурацию в базу...".into(),
         ));
         rows.push(FileRow::Action(
             FileAction::LaunchEnterprise,
@@ -3558,13 +4763,18 @@ impl App {
         let title = match dialog.action {
             DialogAction::Open => "Открыть проект",
             DialogAction::SaveAs => "Сохранить проект как",
+            DialogAction::SaveConfigToBase => "Сохранить конфигурацию в базу",
+        };
+        let label = match dialog.action {
+            DialogAction::SaveConfigToBase => "Путь к файлу копии базы:",
+            DialogAction::Open | DialogAction::SaveAs => "Путь к файлу проекта:",
         };
         text(p, header.left() + 6.0, header.top() + 4.0, title, 13.0, egui::Color32::BLACK);
         text(
             p,
             rect.left() + 12.0,
             rect.top() + 30.0,
-            "Путь к файлу проекта:",
+            label,
             13.0,
             egui::Color32::BLACK,
         );
@@ -3622,11 +4832,129 @@ impl App {
         );
     }
 
+    /// Measured-style «Действия» menu of the configuration tree (same white
+    /// menu, #A0A0A0 border and 29px rows as the project menu).
+    fn draw_designer_actions_menu(
+        &self,
+        p: &egui::Painter,
+        x: f32,
+        y: f32,
+        pointer: Option<egui::Pos2>,
+    ) {
+        let rect = designer_actions_menu_rect(x, y);
+        p.rect_filled(rect, 0.0, egui::Color32::WHITE);
+        p.rect_stroke(
+            rect,
+            0.0,
+            egui::Stroke::new(1.0, MENU_BORDER),
+            egui::StrokeKind::Inside,
+        );
+        let mut top = rect.top() + 2.0;
+        for row in designer_action_rows(self.selected_designer_object().is_some()) {
+            match row {
+                DesignerMenuRow::Sep => {
+                    p.line_segment(
+                        [
+                            egui::pos2(rect.left() + 4.0, top + MENU_SEP_H / 2.0),
+                            egui::pos2(rect.right() - 4.0, top + MENU_SEP_H / 2.0),
+                        ],
+                        egui::Stroke::new(1.0, MENU_SEP),
+                    );
+                    top += MENU_SEP_H;
+                }
+                DesignerMenuRow::Action(_, label, enabled) => {
+                    let row_rect = egui::Rect::from_min_size(
+                        egui::pos2(rect.left(), top),
+                        egui::vec2(rect.width(), MENU_ROW_H),
+                    );
+                    if enabled
+                        && pointer.map(|pt| row_rect.contains(pt)).unwrap_or(false)
+                    {
+                        p.rect_filled(row_rect, 0.0, SEL_FILL);
+                    }
+                    let color = if enabled {
+                        egui::Color32::BLACK
+                    } else {
+                        MENU_DISABLED
+                    };
+                    text(p, rect.left() + 8.0, top + 6.0, label, 13.0, color);
+                    top += MENU_ROW_H;
+                }
+            }
+        }
+    }
+
+    /// Measured-style confirmation before deleting an object (same 340x150
+    /// dialog and Да/Нет/Отмена buttons as the apply confirmation).
+    fn draw_designer_delete_confirm(
+        &self,
+        p: &egui::Painter,
+        x: f32,
+        y: f32,
+        w: f32,
+        bottom: f32,
+        kind: &ObjectKind,
+        name: &str,
+    ) {
+        let r = apply_confirm_rects(egui::pos2(x, y), w, bottom - y);
+        p.rect_filled(r.dlg, 0.0, egui::Color32::WHITE);
+        p.rect_stroke(
+            r.dlg,
+            0.0,
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(0xA5, 0xA5, 0xA5)),
+            egui::StrokeKind::Inside,
+        );
+        text(
+            p,
+            r.dlg.left() + 16.0,
+            r.dlg.top() + 22.0,
+            "Удаление объекта",
+            13.0,
+            egui::Color32::BLACK,
+        );
+        text(
+            p,
+            r.dlg.left() + 16.0,
+            r.dlg.top() + 44.0,
+            &delete_object_prompt(kind, name),
+            12.0,
+            MENU_HINT,
+        );
+        text(
+            p,
+            r.dlg.left() + 16.0,
+            r.dlg.top() + 64.0,
+            "Реквизиты и формы объекта тоже будут удалены.",
+            11.0,
+            MENU_HINT,
+        );
+        p.rect_stroke(
+            egui::Rect::from_min_size(
+                egui::pos2(r.yes.left() - 3.0, r.yes.top() - 3.0),
+                egui::vec2(r.yes.width() + 6.0, r.yes.height() + 6.0),
+            ),
+            0.0,
+            egui::Stroke::new(1.0, FOCUS_YELLOW),
+            egui::StrokeKind::Inside,
+        );
+        btn(
+            p,
+            r.yes,
+            "Да",
+            egui::Color32::from_rgb(0xFC, 0xE4, 0x1E),
+            egui::Color32::from_rgb(0xAA, 0x96, 0x00),
+            false,
+        );
+        btn(p, r.no, "Нет", egui::Color32::WHITE, BTN_BORDER, false);
+        btn(p, r.cancel, "Отмена", egui::Color32::WHITE, BTN_BORDER, false);
+    }
+
     /// Measured-style confirmation before applying the configuration
     /// (same 340x150 white dialog, #A5A5A5 border and Да/Нет/Отмена buttons as
     /// the close confirmation).
     fn draw_apply_confirm(&self, p: &egui::Painter, x: f32, y: f32, w: f32, bottom: f32) {
-        let r = apply_confirm_rects(egui::pos2(x, y), w, bottom - y);
+        let lines = apply_preview_lines(&self.apply_preview, self.apply_destructive_confirm);
+        let r = apply_confirm_rects_for_lines(egui::pos2(x, y), w, bottom - y, lines.len());
         p.rect_filled(r.dlg, 0.0, egui::Color32::WHITE);
         p.rect_stroke(
             r.dlg,
@@ -3655,23 +4983,66 @@ impl App {
             12.0,
             MENU_HINT,
         );
-        p.rect_stroke(
-            egui::Rect::from_min_size(
-                egui::pos2(r.yes.left() - 3.0, r.yes.top() - 3.0),
-                egui::vec2(r.yes.width() + 6.0, r.yes.height() + 6.0),
-            ),
-            0.0,
-            egui::Stroke::new(1.0, FOCUS_YELLOW),
-            egui::StrokeKind::Inside,
-        );
-        btn(
+        draw_radio_row(
             p,
-            r.yes,
-            "Да",
-            egui::Color32::from_rgb(0xFC, 0xE4, 0x1E),
-            egui::Color32::from_rgb(0xAA, 0x96, 0x00),
-            false,
+            r.merge,
+            "Слить с базой",
+            self.apply_mode == ApplyMode::Merge,
         );
+        draw_radio_row(
+            p,
+            r.full,
+            "Полная синхронизация",
+            self.apply_mode == ApplyMode::Full,
+        );
+        // Preview: one line per non-zero count in gray, the destructive
+        // warning (or its confirmation request) and a preview error in red.
+        for (i, (line, red)) in lines.iter().enumerate() {
+            let color = if *red {
+                egui::Color32::from_rgb(0xC0, 0x00, 0x00)
+            } else {
+                MENU_HINT
+            };
+            text(
+                p,
+                r.dlg.left() + 16.0,
+                r.dlg.top() + APPLY_PREVIEW_TOP + i as f32 * APPLY_PREVIEW_LINE_H,
+                line,
+                11.0,
+                color,
+            );
+        }
+        let yes_enabled = self.apply_preview.error.is_none();
+        if yes_enabled {
+            p.rect_stroke(
+                egui::Rect::from_min_size(
+                    egui::pos2(r.yes.left() - 3.0, r.yes.top() - 3.0),
+                    egui::vec2(r.yes.width() + 6.0, r.yes.height() + 6.0),
+                ),
+                0.0,
+                egui::Stroke::new(1.0, FOCUS_YELLOW),
+                egui::StrokeKind::Inside,
+            );
+            btn(
+                p,
+                r.yes,
+                "Да",
+                egui::Color32::from_rgb(0xFC, 0xE4, 0x1E),
+                egui::Color32::from_rgb(0xAA, 0x96, 0x00),
+                false,
+            );
+        } else {
+            // Disabled Да: same measured box, gray label, no focus frame.
+            p.rect_filled(r.yes, 0.0, egui::Color32::WHITE);
+            p.rect_stroke(r.yes, 0.0, egui::Stroke::new(1.0, BTN_BORDER), egui::StrokeKind::Inside);
+            p.text(
+                r.yes.center(),
+                egui::Align2::CENTER_CENTER,
+                "Да",
+                egui::FontId::proportional(13.0),
+                MENU_DISABLED,
+            );
+        }
         btn(p, r.no, "Нет", egui::Color32::WHITE, BTN_BORDER, false);
         btn(p, r.cancel, "Отмена", egui::Color32::WHITE, BTN_BORDER, false);
     }
@@ -3721,6 +5092,20 @@ impl App {
     }
 
     fn handle_project_keys(&mut self, ctx: &egui::Context, now: f64) {
+        // Delete confirmation and the «Действия» menu are modal: Esc closes
+        // them, all other keys are ignored (clicks are the primary way).
+        if self.designer_delete.is_some() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.designer_delete = None;
+            }
+            return;
+        }
+        if self.designer_actions_menu {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.designer_actions_menu = false;
+            }
+            return;
+        }
         // Apply confirmation is modal: Esc = Отмена (the click buttons are the
         // primary way; this matches the path prompt, unlike the live-tested
         // close confirmation that ignores Esc).
@@ -3924,6 +5309,9 @@ impl App {
 
         // beige client area with dividers, then the left tree panel chrome
         designer_skin::draw_client(p, x, y, w, client_bottom);
+        if self.designer_actions_menu {
+            p.rect_filled(designer_actions_btn_rect(x, y), 0.0, SEL_FILL);
+        }
         designer_skin::draw_panel_chrome(ctx, p, x, y, client_bottom);
 
         // tree rows (clipped to the white list area inside the panel frame)
@@ -4110,6 +5498,12 @@ impl App {
         if self.apply_confirm {
             self.draw_apply_confirm(p, x, y, w, bottom);
         }
+        if self.designer_actions_menu {
+            self.draw_designer_actions_menu(p, x, y, pointer);
+        }
+        if let Some((kind, name)) = &self.designer_delete {
+            self.draw_designer_delete_confirm(p, x, y, w, bottom, kind, name);
+        }
 
         // Notice line in the status bar (saved/opened/error), 4 s.
         if let Some((message, at)) = self.project_notice.clone() {
@@ -4127,13 +5521,54 @@ impl App {
         // and the properties panel.
         if clicked {
             if let Some(pos) = pointer {
-                if self.apply_confirm {
+                if let Some((kind, name)) = self.designer_delete.clone() {
                     let r = apply_confirm_rects(egui::pos2(x, y), w, bottom - y);
                     if r.yes.contains(pos) {
-                        self.apply_confirm = false;
-                        self.apply_project_configuration(now);
+                        self.designer_delete = None;
+                        self.delete_designer_object(kind, name, now);
+                    } else if r.no.contains(pos) || r.cancel.contains(pos) {
+                        self.designer_delete = None;
+                    }
+                } else if self.designer_actions_menu {
+                    let menu_rect = designer_actions_menu_rect(x, y);
+                    if let Some(action) = self.designer_action_at(pos, menu_rect) {
+                        self.designer_actions_menu = false;
+                        self.run_designer_action(action, now);
+                    } else if !menu_rect.contains(pos) {
+                        self.designer_actions_menu = false;
+                    }
+                } else if self.apply_confirm {
+                    let lines =
+                        apply_preview_lines(&self.apply_preview, self.apply_destructive_confirm);
+                    let r = apply_confirm_rects_for_lines(
+                        egui::pos2(x, y),
+                        w,
+                        bottom - y,
+                        lines.len(),
+                    );
+                    if r.merge.contains(pos) {
+                        if self.apply_mode != ApplyMode::Merge {
+                            self.apply_mode = ApplyMode::Merge;
+                            self.refresh_apply_preview();
+                        }
+                    } else if r.full.contains(pos) {
+                        if self.apply_mode != ApplyMode::Full {
+                            self.apply_mode = ApplyMode::Full;
+                            self.refresh_apply_preview();
+                        }
+                    } else if r.yes.contains(pos) {
+                        match apply_yes_action(&self.apply_preview, self.apply_destructive_confirm)
+                        {
+                            ApplyYes::Ignore => {}
+                            ApplyYes::Arm => self.apply_destructive_confirm = true,
+                            ApplyYes::Apply => {
+                                self.apply_confirm = false;
+                                self.apply_project_configuration(now);
+                            }
+                        }
                     } else if r.no.contains(pos) || r.cancel.contains(pos) {
                         self.apply_confirm = false;
+                        self.apply_destructive_confirm = false;
                     }
                 } else if self.path_dialog.is_some() {
                     let dialog_rect = path_dialog_rect(x, y, w, bottom);
@@ -4151,8 +5586,16 @@ impl App {
                         // outside the rows (including the «Файл» label) closes
                         self.file_menu_open = false;
                     }
+                } else if designer_actions_btn_rect(x, y).contains(pos)
+                    || designer_actions_add_rect(x, y).contains(pos)
+                {
+                    if self.try_commit_focus(now) {
+                        self.designer_actions_menu = true;
+                        self.file_menu_open = false;
+                    }
                 } else if file_menu_btn.contains(pos) {
                     self.file_menu_open = true;
+                    self.designer_actions_menu = false;
                 } else if self.editor_open {
                     // modal-ish: only editor interactions (close / page select)
                     if ed_close.contains(pos) || ed_btn_close.contains(pos) {
@@ -4192,10 +5635,15 @@ impl App {
                             }
                         } else {
                             let dbl = row.key == self.designer_last_key && (now - self.last_click) < 1.0;
+                            let opens_props = self.designer_props.is_some()
+                                || matches!(
+                                    self.parse_node_target(&row.key),
+                                    Some(NodeTarget::FormElement { .. })
+                                );
                             self.last_click = now;
                             self.designer_last_key = row.key.clone();
                             self.designer_sel = row.key.clone();
-                            if self.designer_props.is_some() {
+                            if opens_props {
                                 self.designer_props = Some(row.key.clone());
                                 self.props_scroll = 0.0;
                             }
@@ -4216,7 +5664,13 @@ impl App {
     fn draw_doc_list(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, pointer: Option<egui::Pos2>, clicked: bool, dbl_clicked: bool, now: f64) {
         let x = base.x;
         let top = base.y + CONTENT_Y;
-        form_header(p, x, top, w, "Заказы");
+        let title = self
+            .session
+            .list
+            .as_ref()
+            .map(|l| l.model.title.clone())
+            .unwrap_or_else(|| "Заказы".to_string());
+        form_header(p, x, top, w, &title);
         let cmd_y = top + 52.0;
         let create = egui::Rect::from_min_size(egui::pos2(x + 12.0, cmd_y), egui::vec2(77.0, 26.0));
         btn(p, create, "Создать", egui::Color32::WHITE, BTN_BORDER, false);
@@ -5513,6 +6967,294 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
         }
     }
 
+    /// Whether the open item belongs to the measured demo pair (the specialized
+    /// docItem/catalogItem drawing).
+    fn is_demo_item(&self, kind: ObjectKind) -> bool {
+        self.session
+            .item
+            .as_ref()
+            .map(|i| match kind {
+                ObjectKind::Document => i.object == "Заказы",
+                ObjectKind::Catalog => i.object == "Номенклатура",
+                _ => false,
+            })
+            .unwrap_or(false)
+    }
+
+    /// Read-only register list (RegisterListForm) with a Back command.
+    fn draw_register_list(
+        &mut self,
+        p: &egui::Painter,
+        base: egui::Pos2,
+        w: f32,
+        pointer: Option<egui::Pos2>,
+        clicked: bool,
+        _now: f64,
+    ) {
+        let Some(reg) = self.register_list.as_ref() else {
+            return;
+        };
+        let x = base.x;
+        let top = base.y + CONTENT_Y;
+        form_header(p, x, top, w, reg.title());
+        let back = egui::Rect::from_min_size(egui::pos2(x + 12.0, top + 52.0), egui::vec2(77.0, 26.0));
+        btn(p, back, "Назад", egui::Color32::WHITE, BTN_BORDER_A0, false);
+        text(
+            p,
+            x + 98.0,
+            top + 59.0,
+            "только просмотр",
+            13.0,
+            egui::Color32::from_gray(110),
+        );
+        let columns = list_columns(&reg.list.model);
+        let indices = reg.list.filtered_rows();
+        let ty = top + 82.0;
+        p.rect_filled(
+            egui::Rect::from_min_size(egui::pos2(x, ty), egui::vec2(w, 28.0)),
+            0.0,
+            HDR_FILL,
+        );
+        p.line_segment(
+            [egui::pos2(x, ty + 27.0), egui::pos2(x + w, ty + 27.0)],
+            egui::Stroke::new(1.0, BTN_BORDER_A0),
+        );
+        let col_w = if columns.is_empty() {
+            w
+        } else {
+            w / columns.len() as f32
+        };
+        for (i, name) in columns.iter().enumerate() {
+            text(p, x + (i as f32) * col_w + 8.0, ty + 6.0, name, 13.0, egui::Color32::BLACK);
+            if i > 0 {
+                p.rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(x + (i as f32) * col_w, ty), egui::vec2(1.0, 28.0)),
+                    0.0,
+                    egui::Color32::from_rgb(0xCC, 0xCC, 0xCC),
+                );
+            }
+        }
+        let mut row_rects: Vec<(egui::Rect, usize)> = Vec::new();
+        for (vi, &ri) in indices.iter().enumerate() {
+            let ry = ty + 28.0 + (vi as f32) * 28.0;
+            let rr = egui::Rect::from_min_size(egui::pos2(x, ry), egui::vec2(w, 28.0));
+            row_rects.push((rr, ri));
+            if reg.list.selected == Some(ri) {
+                p.rect_filled(rr, 0.0, SEL_FILL);
+            } else if vi % 2 == 1 {
+                p.rect_filled(rr, 0.0, egui::Color32::from_rgb(0xFA, 0xFA, 0xFA));
+            }
+            let Some(row) = reg.list.rows.get(ri) else {
+                continue;
+            };
+            for (ci, name) in columns.iter().enumerate() {
+                let value = row
+                    .values
+                    .get(name)
+                    .map(|v| v.to_1c_string())
+                    .unwrap_or_default();
+                text(
+                    p,
+                    x + (ci as f32) * col_w + 8.0,
+                    ry + 5.0,
+                    &value,
+                    13.0,
+                    egui::Color32::BLACK,
+                );
+            }
+            p.line_segment(
+                [egui::pos2(x + 1.0, ry + 27.0), egui::pos2(x + w - 1.0, ry + 27.0)],
+                egui::Stroke::new(1.0, egui::Color32::from_rgb(0xE6, 0xE6, 0xE6)),
+            );
+        }
+        let table_bottom = ty + 28.0 + (indices.len() as f32) * 28.0;
+        p.rect_stroke(
+            egui::Rect::from_min_max(egui::pos2(x, ty), egui::pos2(x + w, table_bottom)),
+            0.0,
+            egui::Stroke::new(1.0, BTN_BORDER_A0),
+            egui::StrokeKind::Inside,
+        );
+        if clicked {
+            if let Some(pos) = pointer {
+                if back.contains(pos) {
+                    self.register_list = None;
+                    return;
+                }
+                for (rr, ri) in &row_rects {
+                    if rr.contains(pos) {
+                        if let Some(reg) = self.register_list.as_mut() {
+                            reg.list.select(*ri);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Item form of any configuration object, driven by the ItemForm model:
+    /// header, command bar, attributes and tabular sections, with Back.
+    fn draw_generic_item(
+        &mut self,
+        p: &egui::Painter,
+        base: egui::Pos2,
+        w: f32,
+        pointer: Option<egui::Pos2>,
+        clicked: bool,
+        _now: f64,
+    ) {
+        let Some(item) = self.session.item.as_ref() else {
+            return;
+        };
+        let x = base.x;
+        let top = base.y + CONTENT_Y;
+        let title = item.title();
+        let is_doc = item.model.object_kind == ObjectKind::Document;
+        let number = item.number.clone();
+        let date = item.date.clone();
+        let fields: Vec<(String, String)> = item
+            .fields
+            .iter()
+            .map(|(k, v)| (k.clone(), v.to_1c_string()))
+            .collect();
+        let tables: Vec<(String, Vec<clone1c_rust::core::TabularRow>)> = item
+            .tables
+            .iter()
+            .filter(|(_, rows)| !rows.is_empty())
+            .map(|(k, rows)| (k.clone(), rows.clone()))
+            .collect();
+        form_header(p, x, top, w, &title);
+        let close_rect = egui::Rect::from_min_size(egui::pos2(x + w - 28.0, top + 8.0), egui::vec2(28.0, 28.0));
+        for (off, glyph) in [(-121.0, "🔗"), (-82.0, "⋮"), (-51.0, "▢"), (-21.0, "✕")] {
+            let cx = x + w + off;
+            p.text(
+                egui::pos2(cx, top + 19.0),
+                egui::Align2::CENTER_CENTER,
+                glyph,
+                egui::FontId::proportional(14.0),
+                egui::Color32::BLACK,
+            );
+        }
+        let by = top + 44.0;
+        let b_save_close = egui::Rect::from_min_size(egui::pos2(x + 12.0, by), egui::vec2(160.0, 27.0));
+        for (i, col) in [
+            egui::Color32::from_rgb(0xFF, 0xE8, 0x3C),
+            egui::Color32::from_rgb(0xFC, 0xE4, 0x1E),
+            egui::Color32::from_rgb(0xED, 0xD1, 0x00),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let hh = 26.0 / 3.0;
+            p.rect_filled(
+                egui::Rect::from_min_size(egui::pos2(b_save_close.left(), by + (i as f32) * hh), egui::vec2(b_save_close.width(), hh + 1.0)),
+                0.0,
+                *col,
+            );
+        }
+        p.rect_stroke(b_save_close, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(0xAA, 0x96, 0x00)), egui::StrokeKind::Inside);
+        p.text(b_save_close.center(), egui::Align2::CENTER_CENTER, "Записать и закрыть", egui::FontId::proportional(13.0), egui::Color32::from_rgb(0x47, 0x47, 0x47));
+        let b_save = egui::Rect::from_min_size(egui::pos2(x + 181.0, by), egui::vec2(83.0, 27.0));
+        btn(p, b_save, "Записать", egui::Color32::WHITE, BTN_BORDER, false);
+        let b_back = egui::Rect::from_min_size(egui::pos2(x + w - 80.0, by), egui::vec2(61.0, 27.0));
+        btn(p, b_back, "Назад", egui::Color32::WHITE, BTN_BORDER, false);
+
+        let mut field_rects: Vec<(egui::Rect, String, String, u8)> = Vec::new();
+        let mut fy = top + 82.0;
+        if is_doc {
+            text(p, x + 12.0, fy + 4.0, "Номер:", 13.0, egui::Color32::BLACK);
+            let nf = egui::Rect::from_min_size(egui::pos2(x + 60.0, fy), egui::vec2(101.0, 25.0));
+            p.rect_filled(nf, 0.0, egui::Color32::WHITE);
+            p.rect_stroke(nf, 0.0, egui::Stroke::new(1.0, BTN_BORDER_A0), egui::StrokeKind::Inside);
+            let shown = if self.field_focus == 1 { &self.field_buf } else { &number };
+            text(p, nf.left() + 6.0, nf.top() + 4.0, shown, 13.0, egui::Color32::BLACK);
+            field_rects.push((nf, "Номер".into(), number.clone(), 1));
+            fy += 33.0;
+            text(p, x + 12.0, fy + 4.0, "Дата:", 13.0, egui::Color32::BLACK);
+            let df = egui::Rect::from_min_size(egui::pos2(x + 57.0, fy), egui::vec2(188.0, 25.0));
+            p.rect_filled(df, 0.0, egui::Color32::WHITE);
+            p.rect_stroke(df, 0.0, egui::Stroke::new(1.0, BTN_BORDER_A0), egui::StrokeKind::Inside);
+            let shown = if self.field_focus == 2 { &self.field_buf } else { &date };
+            text(p, df.left() + 6.0, df.top() + 4.0, shown, 13.0, egui::Color32::BLACK);
+            field_rects.push((df, "Дата".into(), date.clone(), 2));
+            fy += 33.0;
+        }
+        for (name, value) in &fields {
+            text(p, x + 12.0, fy + 4.0, &format!("{}:", name), 13.0, egui::Color32::BLACK);
+            let fw = (w - 160.0).max(120.0);
+            let fr = egui::Rect::from_min_size(egui::pos2(x + 150.0, fy), egui::vec2(fw, 25.0));
+            p.rect_filled(fr, 0.0, egui::Color32::WHITE);
+            let focused = self.field_focus == 3 && self.generic_field.as_deref() == Some(name.as_str());
+            p.rect_stroke(
+                fr,
+                0.0,
+                egui::Stroke::new(if focused { 2.0 } else { 1.0 }, if focused { FOCUS_YELLOW } else { BTN_BORDER_A0 }),
+                egui::StrokeKind::Inside,
+            );
+            let shown = if focused { &self.field_buf } else { value };
+            text(p, fr.left() + 6.0, fr.top() + 4.0, shown, 13.0, egui::Color32::BLACK);
+            field_rects.push((fr, name.clone(), value.clone(), 3));
+            fy += 30.0;
+        }
+        for (section, rows) in &tables {
+            fy += 8.0;
+            text(p, x + 12.0, fy, section, 13.0, egui::Color32::from_gray(90));
+            fy += 20.0;
+            let Some(first) = rows.first() else {
+                continue;
+            };
+            let cols: Vec<String> = first.keys().cloned().collect();
+            let col_w = if cols.is_empty() { w } else { w / cols.len() as f32 };
+            p.rect_filled(egui::Rect::from_min_size(egui::pos2(x, fy), egui::vec2(w, 24.0)), 0.0, HDR_FILL);
+            for (i, c) in cols.iter().enumerate() {
+                text(p, x + (i as f32) * col_w + 8.0, fy + 4.0, c, 13.0, egui::Color32::BLACK);
+            }
+            fy += 24.0;
+            for row in rows {
+                for (i, c) in cols.iter().enumerate() {
+                    let v = row.get(c).map(|v| v.to_1c_string()).unwrap_or_default();
+                    text(p, x + (i as f32) * col_w + 8.0, fy + 4.0, &v, 13.0, egui::Color32::BLACK);
+                }
+                p.line_segment(
+                    [egui::pos2(x, fy + 23.0), egui::pos2(x + w, fy + 23.0)],
+                    egui::Stroke::new(1.0, egui::Color32::from_rgb(0xE6, 0xE6, 0xE6)),
+                );
+                fy += 24.0;
+            }
+        }
+        if clicked {
+            if let Some(pos) = pointer {
+                if close_rect.contains(pos) || b_back.contains(pos) {
+                    self.session.close_item_without_save();
+                    self.field_focus = 0;
+                    self.field_buf.clear();
+                    self.generic_field = None;
+                    return;
+                }
+                if b_save_close.contains(pos) {
+                    let _ = self.session.write_item_and_close();
+                    self.field_focus = 0;
+                    self.field_buf.clear();
+                    self.generic_field = None;
+                    return;
+                }
+                if b_save.contains(pos) {
+                    let _ = self.session.write_item();
+                    self.sync_dirty();
+                    return;
+                }
+                for (r, name, value, focus) in &field_rects {
+                    if r.contains(pos) {
+                        self.field_focus = *focus;
+                        self.field_buf = value.clone();
+                        self.generic_field = if *focus == 3 { Some(name.clone()) } else { None };
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     // ---- docList filter dropdown (▽▾) --------------------------------------
     // Measured live by agent-b @1024x768: x 680-1022 (right-aligned, width 343),
     // y 223-383. White fill, 1px #A0A0A0 border, first row highlighted #FACC1F
@@ -5928,11 +7670,36 @@ impl eframe::App for App {
             [egui::pos2(x, band_y + BAND_H - 2.0), egui::pos2(x + w, band_y + BAND_H - 2.0)],
             egui::Stroke::new(1.0, egui::Color32::from_gray(160)),
         );
-        let link1 = egui::Rect::from_min_size(egui::pos2(x + 18.0, band_y + 16.0), egui::vec2(52.0, 22.0));
-        let link2 = egui::Rect::from_min_size(egui::pos2(x + 86.0, band_y + 16.0), egui::vec2(110.0, 22.0));
+        // command links of the running configuration, measured like the demo
+        // band (start x=18, 24px gap); same geometry, colours and 14px font.
+        let mut command_rects: Vec<(egui::Rect, EnterpriseCommand)> = Vec::new();
         if self.session.sel_tab == 1 {
-            text(&p, x + 18.0, band_y + 16.0, "Заказы", 14.0, egui::Color32::BLACK);
-            text(&p, x + 86.0, band_y + 16.0, "Номенклатура", 14.0, egui::Color32::BLACK);
+            let font = egui::FontId::proportional(14.0);
+            let widths: Vec<f32> = self
+                .enterprise_commands
+                .iter()
+                .map(|c| {
+                    p.layout_no_wrap(c.title.clone(), font.clone(), egui::Color32::BLACK)
+                        .size()
+                        .x
+                })
+                .collect();
+            let xs = layout_command_links(&widths);
+            for ((cmd, width), lx) in self
+                .enterprise_commands
+                .iter()
+                .zip(widths)
+                .zip(xs)
+            {
+                text(&p, x + lx, band_y + 16.0, &cmd.title, 14.0, egui::Color32::BLACK);
+                command_rects.push((
+                    egui::Rect::from_min_size(
+                        egui::pos2(x + lx, band_y + 16.0),
+                        egui::vec2(width, 22.0),
+                    ),
+                    cmd.clone(),
+                ));
+            }
         }
 
         // clicks: tabs + band links (before forms, which handle their own clicks)
@@ -5941,6 +7708,7 @@ impl eframe::App for App {
             if let Some(pos) = pointer {
                 if tab0.contains(pos) {
                     self.session.go_home();
+                    self.register_list = None;
                     self.editing = false;
                     self.picker_open = false;
                     self.close_confirm = false;
@@ -5952,32 +7720,44 @@ impl eframe::App for App {
                 } else if tab1.contains(pos) {
                     self.session.sel_tab = 1;
                     handled = true;
-                } else if self.session.sel_tab == 1 && link1.contains(pos) {
-                    let _ = self.session.apply_op("enterprise.openSection", "", "Заказы");
-                    self.editing = false;
-                    self.picker_open = false;
-                    self.close_confirm = false;
-                    self.doc_dirty = false;
-                    self.calendar_open = false;
-                    handled = true;
-                } else if self.session.sel_tab == 1 && link2.contains(pos) {
-                    let _ = self.session.apply_op("enterprise.openSection", "", "Номенклатура");
-                    self.editing = false;
-                    self.picker_open = false;
-                    self.field_focus = 0;
-                    self.field_buf.clear();
-                    handled = true;
+                } else if self.session.sel_tab == 1 {
+                    if let Some(cmd) = command_at(&command_rects, pos) {
+                        let cmd = cmd.clone();
+                        self.open_enterprise_object(&cmd);
+                        handled = true;
+                    }
                 }
             }
         }
 
-        // content form
-        match self.session.kind().to_string().as_str() {
-            "docList" => self.draw_doc_list(&p, egui::pos2(x, y), w, pointer, clicked && !handled, dbl_clicked, now),
-            "docItem" => self.draw_doc_item(&p, egui::pos2(x, y), w, pointer, clicked && !handled && !self.close_confirm, dbl_clicked),
-            "catalogList" => self.draw_catalog_list(&p, egui::pos2(x, y), w, pointer, clicked && !handled, dbl_clicked, now),
-            "catalogItem" => self.draw_catalog_item(&p, egui::pos2(x, y), w, pointer, clicked && !handled, now),
-            _ => {}
+        // content form: an open register list wins, then an item form, then the
+        // forms runtime list screens (registers are read-only).
+        if self.register_list.is_some() {
+            self.draw_register_list(&p, egui::pos2(x, y), w, pointer, clicked && !handled, now);
+        } else if self.session.item.is_some() {
+            match self.session.kind().to_string().as_str() {
+                "docItem" => {
+                    if self.is_demo_item(ObjectKind::Document) {
+                        self.draw_doc_item(&p, egui::pos2(x, y), w, pointer, clicked && !handled && !self.close_confirm, dbl_clicked)
+                    } else {
+                        self.draw_generic_item(&p, egui::pos2(x, y), w, pointer, clicked && !handled, now)
+                    }
+                }
+                "catalogItem" => {
+                    if self.is_demo_item(ObjectKind::Catalog) {
+                        self.draw_catalog_item(&p, egui::pos2(x, y), w, pointer, clicked && !handled, now)
+                    } else {
+                        self.draw_generic_item(&p, egui::pos2(x, y), w, pointer, clicked && !handled, now)
+                    }
+                }
+                _ => {}
+            }
+        } else if let Some((_, list_kind)) = self.current_list_object() {
+            match list_screen(&list_kind) {
+                ListScreen::Documents => self.draw_doc_list(&p, egui::pos2(x, y), w, pointer, clicked && !handled, dbl_clicked, now),
+                ListScreen::Catalogs => self.draw_catalog_list(&p, egui::pos2(x, y), w, pointer, clicked && !handled, dbl_clicked, now),
+                ListScreen::Registers => {}
+            }
         }
 
         if self.pickall_open {
@@ -6047,11 +7827,420 @@ mod tests {
     }
 
     #[test]
+    fn apply_summary_reports_objects_kept_by_a_merge() {
+        let mut report = ApplyReport::default();
+        report.kept_objects = 4;
+        let summary = apply_summary(&report);
+        assert!(summary.contains("оставлено объектов: 4"), "{:?}", summary);
+    }
+
+    #[test]
+    fn apply_mode_defaults_to_merge_only_for_a_smaller_project() {
+        assert_eq!(default_apply_mode(2, 5), ApplyMode::Merge);
+        assert_eq!(default_apply_mode(5, 5), ApplyMode::Full);
+        assert_eq!(default_apply_mode(6, 5), ApplyMode::Full);
+    }
+
+    #[test]
+    fn model_object_count_covers_objects_and_registers() {
+        use clone1c_rust::designer::model::AccKind;
+        let mut model = ConfigModel::new("М", "М");
+        assert_eq!(model_object_count(&model), 0);
+        model.add_catalog("Спр", "Спр").unwrap();
+        model.add_document("Док", "Док").unwrap();
+        model
+            .add_accumulation_register("РегН", "РегН", AccKind::Balances)
+            .unwrap();
+        model.add_information_register("РегС", "РегС", false).unwrap();
+        assert_eq!(model_object_count(&model), 4);
+    }
+
+    #[test]
+    fn apply_mode_rows_fit_between_the_name_and_the_buttons() {
+        let r = apply_confirm_rects(egui::pos2(0.0, 0.0), 1000.0, 600.0);
+        for row in [r.merge, r.full] {
+            assert!(row.top() >= r.dlg.top(), "{:?}", row);
+            assert!(row.bottom() <= r.dlg.bottom(), "{:?}", row);
+        }
+        assert!(r.merge.bottom() <= r.full.top());
+        assert!(r.full.bottom() < r.yes.top());
+        // The measured button size is unchanged.
+        assert_eq!((r.yes.width(), r.yes.height()), (69.0, 27.0));
+        assert!(r.merge.left() > r.dlg.left());
+        assert!(r.merge.right() < r.dlg.right());
+    }
+
+    #[test]
+    fn apply_preview_shows_summary_and_the_destructive_warning() {
+        let preview = ApplyPreview {
+            summary: "Удалено объектов: 1\nУдалено реквизитов: 2".into(),
+            destructive: true,
+            error: None,
+        };
+        let lines = apply_preview_lines(&preview, false);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], ("Удалено объектов: 1".to_string(), false));
+        assert_eq!(lines[1], ("Удалено реквизитов: 2".to_string(), false));
+        assert_eq!(
+            lines[2],
+            (
+                "Есть разрушительные изменения: данные могут быть потеряны".to_string(),
+                true
+            )
+        );
+    }
+
+    #[test]
+    fn apply_preview_armed_turns_the_warning_into_a_confirmation() {
+        let preview = ApplyPreview {
+            summary: "Удалено объектов: 1".into(),
+            destructive: true,
+            error: None,
+        };
+        let lines = apply_preview_lines(&preview, true);
+        assert_eq!(
+            lines.last(),
+            Some(&("Подтвердите разрушительные изменения".to_string(), true))
+        );
+    }
+
+    #[test]
+    fn apply_preview_error_is_red_and_disables_yes() {
+        let preview = ApplyPreview {
+            summary: String::new(),
+            destructive: false,
+            error: Some("неизвестный вид объекта".into()),
+        };
+        assert_eq!(
+            apply_preview_lines(&preview, false),
+            vec![("Ошибка: неизвестный вид объекта".to_string(), true)]
+        );
+        assert_eq!(apply_yes_action(&preview, false), ApplyYes::Ignore);
+        assert_eq!(apply_yes_action(&preview, true), ApplyYes::Ignore);
+    }
+
+    #[test]
+    fn apply_yes_arms_a_destructive_apply_before_it_runs() {
+        let safe = ApplyPreview {
+            summary: "Добавлено объектов: 1".into(),
+            destructive: false,
+            error: None,
+        };
+        assert_eq!(apply_yes_action(&safe, false), ApplyYes::Apply);
+        let destructive = ApplyPreview {
+            summary: "Удалено объектов: 1".into(),
+            destructive: true,
+            error: None,
+        };
+        assert_eq!(apply_yes_action(&destructive, false), ApplyYes::Arm);
+        assert_eq!(apply_yes_action(&destructive, true), ApplyYes::Apply);
+    }
+
+    #[test]
+    fn apply_dialog_grows_for_the_preview_without_moving_buttons_or_rows() {
+        let base = apply_confirm_rects(egui::pos2(0.0, 0.0), 1000.0, 600.0);
+        let r = apply_confirm_rects_for_lines(egui::pos2(0.0, 0.0), 1000.0, 600.0, 8);
+        // Width, mode rows and button size keep the measured geometry.
+        assert_eq!(r.dlg.width(), 340.0);
+        assert_eq!((r.yes.width(), r.yes.height()), (69.0, 27.0));
+        assert_eq!(r.merge.top() - r.dlg.top(), base.merge.top() - base.dlg.top());
+        assert_eq!(r.full.top() - r.dlg.top(), base.full.top() - base.dlg.top());
+        // Buttons sit below the tallest preview block.
+        let preview_bottom =
+            r.dlg.top() + APPLY_PREVIEW_TOP + 8.0 * APPLY_PREVIEW_LINE_H;
+        assert!(preview_bottom + APPLY_PREVIEW_GAP <= r.yes.top());
+        assert!(r.yes.bottom() <= r.dlg.bottom());
+    }
+
+    #[test]
     fn apply_saves_the_project_only_when_it_has_a_path() {
         let mut project = Project::new(ConfigModel::new("Моя конфигурация", ""));
         assert!(!save_project_after_apply(&project));
         project.path = Some(PathBuf::from("configuration.txt"));
         assert!(save_project_after_apply(&project));
+    }
+
+    #[test]
+    fn element_tree_icon_maps_known_kinds_and_falls_back() {
+        assert_eq!(element_tree_icon("field"), TreeIcon::Attr);
+        assert_eq!(element_tree_icon("table"), TreeIcon::Tabs);
+        assert_eq!(element_tree_icon("group"), TreeIcon::Forms);
+        assert_eq!(element_tree_icon("some-new-kind"), TreeIcon::Common);
+    }
+
+    #[test]
+    fn form_element_keys_nest_under_their_form() {
+        let form = "obj:Номенклатура:form:ФормаЭлемента";
+        assert_eq!(
+            form_element_tree_key(form, "Код"),
+            "obj:Номенклатура:form:ФормаЭлемента:elem:Код"
+        );
+    }
+
+    #[test]
+    fn form_kind_choices_keep_an_unknown_kind_last() {
+        assert_eq!(
+            form_kind_choices(&DFormKind::List),
+            vec![DFormKind::Item, DFormKind::List, DFormKind::Choice]
+        );
+        let other = form_kind_choices(&DFormKind::Other("wizard".into()));
+        assert_eq!(other.len(), 4);
+        assert_eq!(other.last(), Some(&DFormKind::Other("wizard".into())));
+    }
+
+    // -- creating and deleting metadata objects ------------------------------
+
+    fn next_name(kind: NewObjectKind, model: &ConfigModel) -> String {
+        unique_name(kind.base_name(), &kind.taken_names(model))
+    }
+
+    #[test]
+    fn new_object_default_names_skip_taken_names_per_kind() {
+        let mut model = ConfigModel::new("М", "М");
+        assert_eq!(next_name(NewObjectKind::Catalog, &model), "Справочник1");
+        model.add_catalog("Справочник1", "").unwrap();
+        assert_eq!(next_name(NewObjectKind::Catalog, &model), "Справочник2");
+        // Other kinds keep their own prefix and numbering.
+        assert_eq!(next_name(NewObjectKind::Document, &model), "Документ1");
+        assert_eq!(
+            next_name(NewObjectKind::AccumulationRegister, &model),
+            "РегистрНакопления1"
+        );
+        assert_eq!(
+            next_name(NewObjectKind::InformationRegister, &model),
+            "РегистрСведений1"
+        );
+    }
+
+    #[test]
+    fn add_object_fills_the_matching_collection_with_defaults() {
+        let mut model = ConfigModel::new("М", "М");
+        add_object(&mut model, NewObjectKind::Catalog, "Справочник1").unwrap();
+        add_object(&mut model, NewObjectKind::Document, "Документ1").unwrap();
+        add_object(
+            &mut model,
+            NewObjectKind::AccumulationRegister,
+            "РегистрНакопления1",
+        )
+        .unwrap();
+        add_object(
+            &mut model,
+            NewObjectKind::InformationRegister,
+            "РегистрСведений1",
+        )
+        .unwrap();
+        assert_eq!(model.catalog("Справочник1").unwrap().synonym, "Справочник1");
+        assert_eq!(
+            model
+                .accumulation_register("РегистрНакопления1")
+                .unwrap()
+                .kind,
+            AccKind::Balances
+        );
+        assert!(!model
+            .information_register("РегистрСведений1")
+            .unwrap()
+            .periodic);
+        assert_eq!(model_object_count(&model), 4);
+        // A duplicate name is rejected by the model and reported to the GUI.
+        assert!(matches!(
+            add_object(&mut model, NewObjectKind::Catalog, "Справочник1"),
+            Err(ModelError::DuplicateName { .. })
+        ));
+    }
+
+    #[test]
+    fn new_object_is_revealed_and_selected() {
+        let (key, expand) = created_object_keys(NewObjectKind::Document, "Документ1");
+        assert_eq!(key, "obj:Документ1");
+        assert_eq!(
+            expand,
+            vec![
+                "root".to_string(),
+                "folder:Документы".to_string(),
+                "obj:Документ1".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn remove_object_drops_it_with_its_children() {
+        use clone1c_rust::designer::model::FormDef;
+        let mut model = ConfigModel::new("М", "М");
+        model.add_catalog("Справочник1", "Справочник1").unwrap();
+        let object = ObjectRef::catalog("Справочник1");
+        model
+            .add_attribute(&object, AttrDef::new("Реквизит1", "", DType::String))
+            .unwrap();
+        model
+            .add_form(&object, FormDef::new("Форма1", "", DFormKind::Item))
+            .unwrap();
+        model.add_document("Документ1", "Документ1").unwrap();
+
+        remove_object(&mut model, &ObjectKind::Catalog, "Справочник1").unwrap();
+        assert!(model.catalog("Справочник1").is_none());
+        assert!(model.document("Документ1").is_some());
+        // Removing it again reports the missing object.
+        assert!(matches!(
+            remove_object(&mut model, &ObjectKind::Catalog, "Справочник1"),
+            Err(ModelError::NotFound { .. })
+        ));
+        // Kinds outside the editable model are not removable.
+        assert!(remove_object(&mut model, &ObjectKind::Report, "Отчет1").is_err());
+    }
+
+    #[test]
+    fn selected_object_only_resolves_object_rows() {
+        let mut model = ConfigModel::new("М", "М");
+        model.add_catalog("Справочник1", "").unwrap();
+        model.add_information_register("РегистрСведений1", "", false).unwrap();
+        assert_eq!(
+            selected_object(&model, "obj:Справочник1"),
+            Some((ObjectKind::Catalog, "Справочник1".into()))
+        );
+        assert_eq!(
+            selected_object(&model, "obj:РегистрСведений1"),
+            Some((ObjectKind::InformationRegister, "РегистрСведений1".into()))
+        );
+        // Child rows and branch/root rows are not deletable objects.
+        assert_eq!(selected_object(&model, "obj:Справочник1:attr:Реквизит1"), None);
+        assert_eq!(selected_object(&model, "folder:Справочники"), None);
+        assert_eq!(selected_object(&model, "root"), None);
+        assert_eq!(selected_object(&model, "obj:НетТакого"), None);
+    }
+
+    #[test]
+    fn delete_prompt_names_the_kind_and_object() {
+        assert_eq!(
+            delete_object_prompt(&ObjectKind::Catalog, "Номенклатура"),
+            "Удалить справочник Номенклатура?"
+        );
+        assert_eq!(
+            delete_object_prompt(&ObjectKind::InformationRegister, "Курсы"),
+            "Удалить регистр сведений Курсы?"
+        );
+    }
+
+    #[test]
+    fn actions_menu_enables_delete_only_for_a_selected_object() {
+        let rows = designer_action_rows(false);
+        // Four create commands, a separator and the delete command.
+        assert_eq!(rows.len(), 6);
+        assert!(matches!(
+            rows.last(),
+            Some(DesignerMenuRow::Action(DesignerAction::Delete, _, false))
+        ));
+        let rows = designer_action_rows(true);
+        assert!(matches!(
+            rows.last(),
+            Some(DesignerMenuRow::Action(DesignerAction::Delete, _, true))
+        ));
+        let adds: Vec<NewObjectKind> = rows
+            .iter()
+            .filter_map(|row| match row {
+                DesignerMenuRow::Action(DesignerAction::Add(kind), _, true) => Some(*kind),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(adds, NewObjectKind::ALL.to_vec());
+    }
+
+    // -- enterprise interface driven by the configuration --------------------
+
+    #[test]
+    fn enterprise_commands_follow_configuration_and_keep_demo_order() {
+        let session = Session::new();
+        let commands = enterprise_commands(&session.db.config);
+        assert_eq!(
+            commands
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Заказы", "Номенклатура", "ОстаткиТоваров"]
+        );
+        assert_eq!(commands[0].kind, EnterpriseObjectKind::Document);
+        assert_eq!(commands[1].kind, EnterpriseObjectKind::Catalog);
+        assert_eq!(commands[2].kind, EnterpriseObjectKind::Register);
+        assert_eq!(commands[0].title, "Заказы");
+    }
+
+    #[test]
+    fn object_kinds_map_to_commands_and_list_screens() {
+        assert_eq!(
+            object_command_kind(&ObjectKind::Catalog),
+            Some(EnterpriseObjectKind::Catalog)
+        );
+        assert_eq!(
+            object_command_kind(&ObjectKind::Document),
+            Some(EnterpriseObjectKind::Document)
+        );
+        assert_eq!(
+            object_command_kind(&ObjectKind::AccumulationRegister),
+            Some(EnterpriseObjectKind::Register)
+        );
+        assert_eq!(
+            object_command_kind(&ObjectKind::InformationRegister),
+            Some(EnterpriseObjectKind::Register)
+        );
+        // Reports are not enterprise commands.
+        assert_eq!(object_command_kind(&ObjectKind::Report), None);
+        assert_eq!(list_screen(&ObjectKind::Document), ListScreen::Documents);
+        assert_eq!(list_screen(&ObjectKind::Catalog), ListScreen::Catalogs);
+        assert_eq!(
+            list_screen(&ObjectKind::AccumulationRegister),
+            ListScreen::Registers
+        );
+    }
+
+    #[test]
+    fn command_links_keep_the_measured_band_geometry() {
+        // Demo text widths: Заказы 44px, Номенклатура 86px.
+        let xs = layout_command_links(&[44.0, 86.0]);
+        assert_eq!(xs, vec![18.0, 86.0]);
+        // A third link follows the same 24px gap.
+        assert_eq!(layout_command_links(&[44.0, 86.0, 100.0])[2], 196.0);
+    }
+
+    #[test]
+    fn command_selection_finds_the_clicked_link() {
+        let rects = vec![
+            (
+                egui::Rect::from_min_size(egui::pos2(18.0, 114.0), egui::vec2(44.0, 22.0)),
+                EnterpriseCommand {
+                    name: "Заказы".into(),
+                    title: "Заказы".into(),
+                    kind: EnterpriseObjectKind::Document,
+                },
+            ),
+            (
+                egui::Rect::from_min_size(egui::pos2(86.0, 114.0), egui::vec2(86.0, 22.0)),
+                EnterpriseCommand {
+                    name: "Номенклатура".into(),
+                    title: "Номенклатура".into(),
+                    kind: EnterpriseObjectKind::Catalog,
+                },
+            ),
+        ];
+        assert_eq!(
+            command_at(&rects, egui::pos2(30.0, 120.0)).map(|c| c.name.as_str()),
+            Some("Заказы")
+        );
+        assert_eq!(
+            command_at(&rects, egui::pos2(100.0, 120.0)).map(|c| c.name.as_str()),
+            Some("Номенклатура")
+        );
+        assert_eq!(command_at(&rects, egui::pos2(10.0, 120.0)), None);
+        assert_eq!(command_at(&rects, egui::pos2(300.0, 120.0)), None);
+    }
+
+    #[test]
+    fn list_columns_come_from_the_form_model_table() {
+        let session = Session::new();
+        let form = clone1c_rust::forms::ListForm::open(&session.db, "Заказы").unwrap();
+        assert_eq!(
+            list_columns(&form.model),
+            vec!["Дата", "Номер", "Проведен", "Комментарий"]
+        );
     }
 }
 

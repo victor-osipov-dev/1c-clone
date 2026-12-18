@@ -286,6 +286,9 @@ pub struct Interp {
     current_routine: Option<String>,
     /// Executed statements when tracing is enabled.
     trace: Option<Vec<TraceEntry>>,
+    /// Text of the error caught by the innermost exception handler; exposed
+    /// through `ОписаниеОшибки`/`ИнформацияОбОшибке` while the handler runs.
+    last_error: Option<String>,
 }
 
 impl Default for Interp {
@@ -317,6 +320,7 @@ impl Interp {
             routine_stack: Vec::new(),
             current_routine: None,
             trace: None,
+            last_error: None,
         }
     }
 
@@ -924,7 +928,15 @@ impl Interp {
             Stmt::Continue => Ok(Flow::Continue),
             Stmt::Try { body, handler } => match self.exec_block(body) {
                 Ok(flow) => Ok(flow),
-                Err(LangError::Runtime(_)) => self.exec_block(handler),
+                Err(LangError::Runtime(msg)) => {
+                    // Expose the caught error to ОписаниеОшибки/
+                    // ИнформацияОбОшибке inside the handler only; a nested
+                    // try restores the outer error when its handler ends.
+                    let previous = self.last_error.replace(msg);
+                    let result = self.exec_block(handler);
+                    self.last_error = previous;
+                    result
+                }
                 Err(e) => Err(e),
             },
             Stmt::Raise(e) => {
@@ -1480,7 +1492,12 @@ impl Interp {
                 let s = arg(0).to_1c_string();
                 let what = arg(1).to_1c_string();
                 let with = arg(2).to_1c_string();
-                Ok(Value::String(s.replace(&what, &with)))
+                // 1C: an empty search string leaves the source unchanged.
+                if what.is_empty() {
+                    Ok(Value::String(s))
+                } else {
+                    Ok(Value::String(s.replace(&what, &with)))
+                }
             }
             "год" | "year" | "месяц" | "month" | "день" | "day" | "час" | "hour"
             | "минута" | "minute" | "секунда" | "second" => {
@@ -1504,6 +1521,33 @@ impl Interp {
             }
             "врег" | "upper" => Ok(Value::String(arg(0).to_1c_string().to_uppercase())),
             "нрег" | "lower" => Ok(Value::String(arg(0).to_1c_string().to_lowercase())),
+            // Modeled error functions: the exception machinery carries only
+            // the error text, so ИнформацияОбОшибке is a structure with
+            // Описание/КраткоеПредставление (no module name or line number).
+            "описаниеошибки" | "errordescription" => {
+                Ok(Value::String(self.last_error.clone().unwrap_or_default()))
+            }
+            "информацияобошибке" | "errorinfo" => {
+                let text = self.last_error.clone().unwrap_or_default();
+                let mut info = BTreeMap::new();
+                info.insert("Описание".to_string(), Value::String(text.clone()));
+                info.insert("КраткоеПредставление".to_string(), Value::String(text));
+                Ok(Value::Structure(info))
+            }
+            "краткоепредставлениеошибки" | "brieferrordescription" => {
+                let text = match args.first() {
+                    Some(Value::Structure(s)) => s
+                        .get("КраткоеПредставление")
+                        .or_else(|| s.get("Описание"))
+                        .map(|v| v.to_1c_string())
+                        .unwrap_or_default(),
+                    Some(other) => other.to_1c_string(),
+                    // Modeled convenience: without an argument use the last
+                    // caught error.
+                    None => self.last_error.clone().unwrap_or_default(),
+                };
+                Ok(Value::String(text))
+            }
             "лев" | "left" => {
                 let s = arg(0).to_1c_string();
                 let n = args.get(1).and_then(|v| v.as_number()).unwrap_or(0.0).max(0.0) as usize;

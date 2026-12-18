@@ -16,13 +16,21 @@
 //!   settings XML (`DataParameterValues`/`Settings`), not element geometry.
 //! * Element coordinates/sizes, titles and explicit data paths were not found
 //!   in the `.0` V8 records; those fields are left `None` rather than invented.
+//!
+//! 8.3 accounting configuration: form metadata uses tag 12 (demo: 13) and the
+//! accounting descriptor `{1,{0,0,guid},"Имя",...}`. Managed-form layouts start
+//! with tag 3 (`{3,[root item],"#Область ...",[attributes],...}`), the root item
+//! being one nested record (tag 49) rather than a list. Element tags observed
+//! there: 22 group/command bar/context menu, 11 extended tooltip, 34 field.
+//! 2 118 of 2 299 forms have a V8 `.0` layout; the rest have text (`MOXCEL`
+//! templates), binary or no `.0`, so they are skipped. No form module text is
+//! present in CONFIG.
 
 use std::collections::HashMap;
 
-use crate::meta::loader::{parse_v8_json, V8Value};
+use crate::meta::loader::V8Value;
 use crate::meta::{Configuration, FormKind, ObjectKind};
-use crate::storage::deflate::inflate_raw;
-use crate::storage::{Cd1File, Cd1Value};
+use crate::storage::Cd1File;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormAttr {
@@ -117,23 +125,44 @@ fn parse_synonym(value: &V8Value) -> Option<String> {
     None
 }
 
-/// Named metadata descriptor `{3,{1,0,<guid>},"Name",{1,"ru","Synonym"},...}`.
+/// Named metadata descriptor. Two shapes occur: the demo/older
+/// `{3,{1,0,<guid>},"Name",{1,"ru","Synonym"},...}` and the 8.3 accounting
+/// `{1,{0,0,<guid>},"Name",{1,"ru","Synonym"},...}`. Both keep the GUID as the
+/// last item of a small id list, the name at index 2 and the synonym at 3.
 fn named_desc(value: &V8Value) -> Option<(String, String, String)> {
     let list = value.as_list()?;
-    if list.len() < 4 || list[0].as_f64() != Some(3.0) {
+    if list.len() < 4 {
         return None;
     }
     let ids = list[1].as_list()?;
-    if ids.len() < 3 || ids[0].as_f64() != Some(1.0) || ids[1].as_f64() != Some(0.0) {
+    if ids.len() < 3 {
         return None;
     }
-    let guid = token(&ids[2])?.to_string();
+    let guid = token(ids.last()?)?.to_string();
     let name = list[2].as_str()?.to_string();
+    if name.is_empty() {
+        return None;
+    }
     let synonym = parse_synonym(&list[3]).unwrap_or_else(|| name.clone());
     Some((guid, name, synonym))
 }
 
-/// `{1,{0,{13,<name descriptor>,...}},0}`
+fn find_named_desc(value: &V8Value) -> Option<(String, String, String)> {
+    if let Some(desc) = named_desc(value) {
+        return Some(desc);
+    }
+    if let V8Value::List(items) = value {
+        for item in items {
+            if let Some(desc) = find_named_desc(item) {
+                return Some(desc);
+            }
+        }
+    }
+    None
+}
+
+/// `{1,{0,{13|12,<name descriptor>,...}},0}`: tag 13 in the demo base, tag 12
+/// in the 8.3 accounting configuration.
 fn form_metadata_desc(value: &V8Value) -> Option<(String, String, String)> {
     let top = value.as_list()?;
     if top.len() < 2 || top[0].as_f64() != Some(1.0) {
@@ -144,91 +173,40 @@ fn form_metadata_desc(value: &V8Value) -> Option<(String, String, String)> {
         return None;
     }
     let inner = header[1].as_list()?;
-    if inner.len() < 2 || inner[0].as_f64() != Some(13.0) {
+    if inner.len() < 2 || !matches!(inner[0].as_f64(), Some(12.0) | Some(13.0)) {
         return None;
     }
     named_desc(&inner[1])
 }
 
-fn object_metadata_file(value: &V8Value) -> Option<(String, Option<String>)> {
+fn object_metadata_file(value: &V8Value) -> Option<(Option<ObjectKind>, String, Option<String>)> {
     let top = value.as_list()?;
     if top.len() < 3 || top[0].as_f64() != Some(1.0) {
         return None;
     }
     let header = top[1].as_list()?;
-    if header.len() < 10 {
+    let code = header.first().and_then(|v| v.as_f64());
+    // Header code 0 marks a form metadata stream, not an object.
+    if code == Some(0.0) {
         return None;
     }
-    let desc = header.iter().find_map(|item| {
-        let list = item.as_list()?;
-        if list.len() >= 2 && list[0].as_f64() == Some(0.0) {
-            named_desc(&list[1])
-        } else {
-            None
-        }
-    })?;
+    let desc = header[1..].iter().find_map(find_named_desc)?;
     // Header slot 1 is the object type GUID referenced by form attribute
     // "Объект" (`CatalogObject` / `DocumentObject`); slot 3 is the ref type GUID.
     let object_type_guid = header.get(1).and_then(token).map(str::to_string);
-    Some((desc.1, object_type_guid))
+    let kind = crate::meta::loader::kind_from_header_code(code.map(|n| n as i64));
+    Some((kind, desc.1, object_type_guid))
 }
 
 fn load_config_v8_files(file: &Cd1File) -> Result<Vec<(String, V8Value)>, String> {
-    let table = file
-        .table("CONFIG")
-        .ok_or_else(|| "CONFIG table not found".to_string())?;
-    let rows = file
-        .table_rows(table)
-        .map_err(|e| format!("CONFIG rows: {}", e))?;
-    let mut out = Vec::new();
-    for (i, row) in rows.iter().enumerate() {
-        if row.is_empty() {
-            continue;
-        }
-        let filename = match file
-            .value(table, row, "FILENAME")
-            .map_err(|e| format!("CONFIG row {} FILENAME: {}", i, e))?
-        {
-            Cd1Value::Text(s) => s,
-            other => {
-                return Err(format!(
-                    "CONFIG row {} FILENAME: expected text, got {:?}",
-                    i, other
-                ))
-            }
-        };
-        let blob = file
-            .value(table, row, "BINARYDATA")
-            .map_err(|e| format!("CONFIG row {} BINARYDATA: {}", i, e))?;
-        let raw = match file.resolve_blob(table, &blob) {
-            Some(Ok(bytes)) => bytes,
-            Some(Err(e)) => return Err(format!("CONFIG row {} BINARYDATA: {}", i, e)),
-            None => Vec::new(),
-        };
-        if raw.is_empty() {
-            continue;
-        }
-        let decoded = match inflate_raw(&raw) {
-            Ok(inflated) => inflated,
-            Err(_) if raw.starts_with(&[0xEF, 0xBB, 0xBF]) => raw,
-            Err(e) => {
-                return Err(format!(
-                    "CONFIG row {} ({}): raw DEFLATE: {}",
-                    i, filename, e
-                ))
-            }
-        };
-        let text = String::from_utf8(decoded).map_err(|e| {
-            format!(
-                "CONFIG row {} ({}): inflated payload is not UTF-8: {}",
-                i, filename, e
-            )
-        })?;
-        let value = parse_v8_json(&text)
-            .map_err(|e| format!("CONFIG row {} ({}): V8 parse: {}", i, filename, e))?;
-        out.push((filename, value));
-    }
-    Ok(out)
+    // Reuse the loader's tolerant CONFIG decoding: the real configuration
+    // mixes V8 metadata with XML forms, module sources and binary resources.
+    Ok(
+        crate::meta::loader::load_config_files(file)?
+            .into_iter()
+            .map(|f| (f.filename, f.value))
+            .collect(),
+    )
 }
 
 fn collect_form_refs(
@@ -337,7 +315,14 @@ fn collect_form_attributes(
 fn classify_element(tag: i64, name: &str) -> ElementKindInfo {
     match tag {
         55 => ElementKindInfo::Table,
-        37 => ElementKindInfo::Field,
+        37 | 34 => ElementKindInfo::Field,
+        11 => {
+            if name.ends_with("ExtendedTooltip") || name.ends_with("РасширеннаяПодсказка") {
+                ElementKindInfo::ExtendedTooltip
+            } else {
+                ElementKindInfo::Unknown(format!("Tag{}", tag))
+            }
+        }
         22 => {
             if name.ends_with("КонтекстноеМеню") {
                 ElementKindInfo::ContextMenu
@@ -516,20 +501,29 @@ pub fn load_form_layouts(
         }
     }
 
-    let mut object_infos: HashMap<String, (Option<String>, Vec<String>)> = HashMap::new();
+    let mut object_infos: Vec<(Option<ObjectKind>, String, Option<String>, Vec<String>)> =
+        Vec::new();
     for (_, value) in &files {
-        if let Some((object_name, type_guid)) = object_metadata_file(value) {
+        if let Some((kind, object_name, type_guid)) = object_metadata_file(value) {
             let mut form_refs = Vec::new();
             let mut seen = Vec::new();
             collect_form_refs(value, &forms_by_guid, &mut form_refs, &mut seen);
-            object_infos.insert(object_name, (type_guid, form_refs));
+            object_infos.push((kind, object_name, type_guid, form_refs));
         }
     }
 
     let mut out = Vec::new();
     for object in &config.objects {
-        let (object_type_guid, form_refs) =
-            object_infos.get(&object.name).cloned().unwrap_or((None, Vec::new()));
+        // Match by kind and name first, then by name alone (names are not
+        // globally unique across kinds in the accounting configuration).
+        let info = object_infos
+            .iter()
+            .find(|(kind, name, _, _)| *kind == Some(object.kind.clone()) && name == &object.name)
+            .or_else(|| object_infos.iter().find(|(_, name, _, _)| name == &object.name));
+        let (object_type_guid, form_refs) = match info {
+            Some((_, _, type_guid, refs)) => (type_guid.clone(), refs.clone()),
+            None => (None, Vec::new()),
+        };
         let type_label = match object.kind {
             ObjectKind::Catalog => Some("CatalogObject"),
             ObjectKind::Document => Some("DocumentObject"),
@@ -554,17 +548,14 @@ pub fn load_form_layouts(
                     selected = Some(matches[0]);
                 }
             }
+            // A form without a matching CONFIG metadata stream or without a
+            // decodable `.0` layout (text/binary in the accounting base) is
+            // skipped; its metadata still stays on the object.
             let Some(info) = selected else {
-                return Err(format!(
-                    "form {} of {} not found in CONFIG metadata",
-                    form_meta.name, object.name
-                ));
+                continue;
             };
             let Some(layout) = info.layout.as_ref() else {
-                return Err(format!(
-                    "form {} of {} has no .0 layout stream",
-                    form_meta.name, object.name
-                ));
+                continue;
             };
             let parsed = parse_form_layout_internal(
                 &form_meta.name,
@@ -584,6 +575,7 @@ pub fn load_form_layouts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::meta::loader::parse_v8_json;
 
     fn synthetic_layout() -> V8Value {
         let text = r##"{4,
@@ -604,6 +596,60 @@ mod tests {
             },
             0,0}"##;
         parse_v8_json(text).unwrap()
+    }
+
+    #[test]
+    fn parses_accounting_tag3_layout() {
+        let text = r##"{3,
+            {49,0,0,0,0,1,0,0,00000000-0000-0000-0000-000000000000,0,{1,0},
+             {22,{2,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,8,"Группа",{1,0},{1,0},
+              {34,{3,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,2,"СтрокаПоиска",{1,0},{1,0},
+               {11,{4,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,3,"СтрокаПоискаExtendedTooltip",{1,0},{1,0}
+              }
+             },
+             {22,{5,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,8,"Navigator",{1,0},{1,0}}
+            }},
+            "#Область ОбработчикиСобытия",
+            {4,1,
+             {9,{1},0,"Список",{1,0},{"Pattern",{"#",65abad24-838b-4987-8b35-ed9e2bd4d9c8}},
+               0,0,0,0,1,0,0,0}
+            },
+            0,0}"##;
+        let value = parse_v8_json(text).unwrap();
+        let layout = parse_form_layout(
+            "ФормаРасширенныйПоиск",
+            "РегистрацииВНалоговомОргане",
+            FormKind::List,
+            Some("Расширенный поиск".into()),
+            &value,
+        )
+        .unwrap();
+        let names: Vec<&str> = layout.elements.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["Группа", "СтрокаПоиска", "СтрокаПоискаExtendedTooltip", "Navigator"]
+        );
+        assert_eq!(layout.elements[0].kind, ElementKindInfo::Group);
+        assert_eq!(layout.elements[0].parent, None);
+        assert_eq!(layout.elements[1].kind, ElementKindInfo::Field);
+        assert_eq!(layout.elements[1].parent.as_deref(), Some("Группа"));
+        assert_eq!(layout.elements[2].kind, ElementKindInfo::ExtendedTooltip);
+        assert_eq!(layout.elements[2].parent.as_deref(), Some("СтрокаПоиска"));
+        // Root record (tag 49) carries no name and is not an element.
+        assert!(!names.contains(&"0"));
+        assert_eq!(layout.attributes.len(), 1);
+        assert_eq!(layout.attributes[0].name, "Список");
+        assert_eq!(layout.attributes[0].ty_hint.as_deref(), Some("DynamicList"));
+        assert!(!layout.attributes[0].main);
+    }
+
+    #[test]
+    fn parses_accounting_form_metadata_descriptor() {
+        let text = r#"{1,{0,{12,{1,{0,0,4dc312a0-e86a-48d1-a381-2a7ae569fa8d},"ФормаСписка",{1,"ru","Форма списка"},"",0,1,00000000-0000-0000-0000-000000000000,3},0,1,{0}}},0}"#;
+        let (guid, name, synonym) = form_metadata_desc(&parse_v8_json(text).unwrap()).unwrap();
+        assert_eq!(guid, "4dc312a0-e86a-48d1-a381-2a7ae569fa8d");
+        assert_eq!(name, "ФормаСписка");
+        assert_eq!(synonym, "Форма списка");
     }
 
     #[test]

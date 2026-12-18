@@ -6,17 +6,23 @@
 //! to locate catalog/document tables, built-in columns and tabular sections
 //! (`VT<id>` subtables, `Fld<id>` columns matched by attribute GUID).
 
-use super::db::{CatalogItem, Db, DbError, DocumentObject, TabularRow};
+use super::db::{CatalogItem, Db, DbError, DocumentObject, InformationRecord, Movement, TabularRow};
 use super::value::{Ref, Value};
+use crate::meta::config_edit::ConfigBundle;
 use crate::meta::loader::{
-    derive_physical_mapping, load_configuration, CatalogMapping, DocumentMapping, PhysicalMapping,
-    TabularSectionMapping,
+    derive_physical_mapping, load_config_object_guids, load_configuration, load_dbschema,
+    load_params, parse_db_names, parse_db_schema, parse_name_mapping, AttributeColumnMapping,
+    CatalogMapping, ConfigObjectGuid, DbNameEntry, DbSchema, DocumentMapping, MetaObjectMapping,
+    ParamPayload, PhysicalMapping, SchemaField, SchemaTable, TabularSectionMapping,
 };
-use crate::meta::{Configuration, ObjectKind, TypeDef};
+use crate::meta::{
+    Attribute, AttributeRole, Configuration, MetadataObject, ObjectKind, TypeDef,
+};
+use crate::storage::cd1::{FieldSpec, FieldType};
 use crate::storage::{
     Cd1Error, Cd1File, Cd1Row, Cd1Table, Cd1Value, Cd1Writer, DateTime,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 fn storage_err(context: &str, e: Cd1Error) -> DbError {
     DbError::Storage(format!("{}: {}", context, e))
@@ -188,6 +194,8 @@ fn load_with_mapping(
     let mut db = Db::new(config.clone());
     // Raw object table id bytes -> business key (catalog code / document number).
     let mut ref_maps: HashMap<String, HashMap<Vec<u8>, String>> = HashMap::new();
+    // Reverse of the above: raw id bytes -> typed reference (register registrars).
+    let mut ref_by_id: HashMap<Vec<u8>, Ref> = HashMap::new();
 
     // ---- Catalogs ----------------------------------------------------------
     for cat in &mapping.catalogs {
@@ -228,6 +236,7 @@ fn load_with_mapping(
                 item.marked = marked;
                 item.attrs = attrs;
             }
+            ref_by_id.insert(id.clone(), Ref::new(&cat.object_name, &code));
             ids.insert(id, code);
         }
         ref_maps.insert(cat.object_name.to_lowercase(), ids);
@@ -291,6 +300,7 @@ fn load_with_mapping(
                 tabular: BTreeMap::new(),
             };
             db.save_document(&doc_map.object_name, doc)?;
+            ref_by_id.insert(id.clone(), Ref::new(&doc_map.object_name, &number));
             ids.insert(id, number);
         }
         ref_maps.insert(doc_map.object_name.to_lowercase(), ids.clone());
@@ -360,6 +370,10 @@ fn load_with_mapping(
             }
         }
     }
+
+    // ---- Registers ---------------------------------------------------------
+    let register_maps = derive_register_mappings(file, config);
+    load_registers(file, &mut db, &register_maps, &ref_by_id, &ref_maps)?;
 
     Ok(db)
 }
@@ -856,8 +870,15 @@ fn save_tabular(
 ///
 /// Supported in this slice: document header fields (date, number, posted,
 /// marked, mapped attributes), document tabular section lines
-/// (update/insert/delete), and catalog item fields (code, description, marked,
-/// mapped attributes) including newly created items/documents. Blobs,
+/// (update/insert/delete), catalog item fields (code, description, marked,
+/// mapped attributes) including newly created items/documents, and the
+/// accumulation/information register main tables (`_AccumRg<id>`,
+/// `_InfoRg<id>`). A register main table that does not exist in the infobase is
+/// created from the register metadata before its movements are written; totals
+/// and turnover tables (`_AccumRgT<id>`, `_AccumRgTn<id>`) are only rewritten
+/// when they already exist. Register rows are derived from the `registers` and
+/// `information_registers` maps of [`Db`] and matched to physical tables
+/// through the same DBSCHEMA/DBNames metadata as catalogs/documents. Blobs,
 /// indexes and defragmentation are not rewritten (see `Cd1Writer` docs).
 ///
 /// Documents are matched to stored rows by their load order (the Db keeps the
@@ -866,12 +887,32 @@ fn save_tabular(
 /// is not.
 pub fn save_to_cd1(db: &Db, source: &Cd1File, target: &std::path::Path) -> Result<(), DbError> {
     let mapping = derive_physical_mapping(source, &db.config).map_err(DbError::Storage)?;
-    let mut ref_ids = build_ref_ids(source, &mapping)?;
+    let register_maps = derive_register_mappings(source, &db.config);
     let mut writer = Cd1Writer::new(source);
+    save_with_mapping(db, source, &mut writer, &mapping, &register_maps)?;
+    writer
+        .save(target)
+        .map_err(|e| storage_err("saving 1CD", e))
+}
+
+/// Write the rows of `db` through an already prepared [`Cd1Writer`].
+///
+/// `file` describes the physical layout the writer currently has: the source
+/// infobase for [`save_to_cd1`], or the source plus the schema changes made by
+/// [`save_to_cd1_with_schema`] (re-read from the writer bytes before writing
+/// rows).
+fn save_with_mapping(
+    db: &Db,
+    file: &Cd1File,
+    writer: &mut Cd1Writer,
+    mapping: &PhysicalMapping,
+    register_maps: &[RegisterMapping],
+) -> Result<(), DbError> {
+    let mut ref_ids = build_ref_ids(file, mapping)?;
     for cat in &mapping.catalogs {
         save_catalog(
-            source,
-            &mut writer,
+            file,
+            writer,
             cat,
             db.catalog_items(&cat.object_name),
             &mut ref_ids,
@@ -879,15 +920,14 @@ pub fn save_to_cd1(db: &Db, source: &Cd1File, target: &std::path::Path) -> Resul
     }
     for doc_map in &mapping.documents {
         let docs = db.documents(&doc_map.object_name);
-        let doc_ids = save_document_headers(source, &mut writer, doc_map, docs, &mut ref_ids)?;
+        let doc_ids = save_document_headers(file, writer, doc_map, docs, &mut ref_ids)?;
         for ts in &doc_map.tabular_sections {
-            save_tabular(source, &mut writer, ts, docs, &doc_ids, &ref_ids)?;
+            save_tabular(file, writer, ts, docs, &doc_ids, &ref_ids)?;
         }
     }
-    writer
-        .save(target)
-        .map_err(|e| storage_err("saving 1CD", e))
+    save_registers(file, writer, db, register_maps, &ref_ids)
 }
+
 
 /// Open `source_path`, write `db` into a copy and save it as `target_path`.
 pub fn save_database_copy(
@@ -897,6 +937,1665 @@ pub fn save_database_copy(
 ) -> Result<(), DbError> {
     let source = Cd1File::open(source_path).map_err(|e| storage_err("opening source 1CD", e))?;
     save_to_cd1(db, &source, target_path)
+}
+
+// ---------------------------------------------------------------------------
+// Schema-aware write-back: missing tables and columns
+// ---------------------------------------------------------------------------
+//
+// `save_to_cd1` can only write objects the infobase already describes: the
+// physical mapping comes from CONFIG/DBSCHEMA/PARAMS, so an object added to
+// `db.config` has no mapping and a new attribute has no column. This path
+// closes that gap: it plans the missing tables/columns from the metadata,
+// creates them with `Cd1Writer::create_table_with_schema`/`add_field`, and then
+// writes the rows through the normal save path (`save_with_mapping`).
+//
+// Modeled decisions:
+// * 1C derives physical ids from GUIDs, which we do not have for modeled
+//   edits. New tables/columns get the next free number of their namespace
+//   (`Reference<n>`, `Document<n>`, `VT<n>`, `Fld<n>`) taken from
+//   DBSCHEMA/.si/DBNames metadata only - never from the physical tables - so
+//   applying the same model to an already written copy picks the same names
+//   and reuses the tables/columns it created instead of duplicating them;
+// * an existing table under the planned name is reused and only missing
+//   fields are appended (`add_field` fills them with type defaults for the
+//   existing rows);
+// * `CONFIG`, `DBSCHEMA` and `PARAMS` are not rewritten, so `load_from_cd1`
+//   still describes the source configuration; the written data round trips
+//   through `load_demo` with the applied configuration;
+// * only catalog/document header and tabular-section tables and register main
+//   tables are planned. Indexes, totals/turnover tables and `CONFIG` entries
+//   stay as in the source (see the module docs of `save_to_cd1`).
+
+const CATALOG_CODE_LENGTH: u32 = 50;
+const CATALOG_DESCRIPTION_LENGTH: u32 = 150;
+const DOCUMENT_NUMBER_LENGTH: u32 = 20;
+
+/// Next free ids for physical tables created by the schema-aware writer.
+struct SchemaIds {
+    reference: u32,
+    document: u32,
+    vt: u32,
+}
+
+impl SchemaIds {
+    fn from_metadata(schema: Option<&DbSchema>, mappings: &[MetaObjectMapping]) -> SchemaIds {
+        let mut reference = BTreeSet::new();
+        let mut document = BTreeSet::new();
+        let mut vt = BTreeSet::new();
+        let mut note = |name: &str| {
+            note_table_id(name, "Reference", &mut reference);
+            note_table_id(name, "Document", &mut document);
+            note_table_id(name, "VT", &mut vt);
+        };
+        if let Some(schema) = schema {
+            for table in &schema.tables {
+                note(&table.name);
+                for sub in &table.sub_tables {
+                    note(&sub.name);
+                }
+            }
+        }
+        for mapping in mappings {
+            note(&mapping.table_name);
+        }
+        let next = |used: &BTreeSet<u32>| used.iter().next_back().copied().unwrap_or(0) + 1;
+        SchemaIds {
+            reference: next(&reference),
+            document: next(&document),
+            vt: next(&vt),
+        }
+    }
+
+    fn next_reference(&mut self) -> u32 {
+        let id = self.reference;
+        self.reference += 1;
+        id
+    }
+
+    fn next_document(&mut self) -> u32 {
+        let id = self.document;
+        self.document += 1;
+        id
+    }
+
+    fn next_vt(&mut self) -> u32 {
+        let id = self.vt;
+        self.vt += 1;
+        id
+    }
+}
+
+/// Record the numeric id encoded in a physical/schema table name.
+fn note_table_id(name: &str, prefix: &str, used: &mut BTreeSet<u32>) {
+    if let Some(rest) = name.strip_prefix(prefix) {
+        if let Some(id) = rest
+            .split('_')
+            .next()
+            .and_then(|n| n.parse::<u32>().ok())
+        {
+            used.insert(id);
+        }
+    }
+}
+
+/// Physical column and 1CD field spec of a metadata attribute named `Fld<id>`.
+fn attribute_field(id: u32, ty: &TypeDef) -> (String, FieldSpec) {
+    let is_ref = matches!(ty, TypeDef::Ref { .. });
+    let column = if is_ref {
+        format!("_FLD{}RREF", id)
+    } else {
+        format!("_FLD{}", id)
+    };
+    let (ftype, length, precision) = match ty {
+        TypeDef::String { length } => (FieldType::TextVar, (*length).max(1), 0),
+        TypeDef::Number { length, precision } => (FieldType::Numeric, *length, *precision),
+        TypeDef::Date => (FieldType::DateTime, 0, 0),
+        TypeDef::Boolean => (FieldType::Bool, 0, 0),
+        TypeDef::Ref { .. } => (FieldType::Binary, 16, 0),
+        TypeDef::Any => (FieldType::TextVar, 100, 0),
+    };
+    (
+        column.clone(),
+        FieldSpec::new(column, ftype, length, precision),
+    )
+}
+
+/// Next free `Fld<id>`: the largest id known to the metadata (`DBNames`) or
+/// already used by the mapping, plus one.
+///
+/// Physical table fields are deliberately not scanned: a column this writer
+/// added earlier is not in the metadata, and counting it would allocate a new
+/// id on every apply. `claimed` holds the ids the current mapping already uses;
+/// [`allocate_field_id`] reuses an existing unclaimed column at the next id.
+fn next_field_id(db_names: &[DbNameEntry], claimed: &BTreeSet<u32>) -> u32 {
+    let mut max = 0u32;
+    for entry in db_names {
+        if entry.name.eq_ignore_ascii_case("Fld") {
+            max = max.max(entry.id);
+        }
+    }
+    for id in claimed {
+        max = max.max(*id);
+    }
+    max + 1
+}
+
+/// Take the next `Fld<id>` not used by `claimed`.
+fn allocate_field_id(next: &mut u32, claimed: &mut BTreeSet<u32>) -> u32 {
+    while claimed.contains(next) {
+        *next += 1;
+    }
+    let id = *next;
+    claimed.insert(id);
+    *next += 1;
+    id
+}
+
+/// Column ids already used by a mapping.
+fn claimed_ids(columns: &[AttributeColumnMapping]) -> BTreeSet<u32> {
+    columns.iter().filter_map(|c| c.db_name_id).collect()
+}
+
+fn column_mapping(attr: &Attribute, id: u32, physical_column: String) -> AttributeColumnMapping {
+    AttributeColumnMapping {
+        attribute_name: attr.name.clone(),
+        attribute_guid: None,
+        db_name_id: Some(id),
+        schema_field: format!("Fld{}", id),
+        physical_column,
+        confirmed_by_guid: false,
+        ty: attr.ty.clone(),
+    }
+}
+
+/// Create `name` with `specs`, or reuse an existing table and append only the
+/// fields it is missing.
+fn ensure_table(
+    source: &Cd1File,
+    writer: &mut Cd1Writer,
+    name: &str,
+    specs: &[FieldSpec],
+) -> Result<Cd1Table, DbError> {
+    match source.table(name) {
+        Some(existing) => {
+            let mut table = existing.clone();
+            for spec in specs {
+                if table.field(&spec.name).is_none() {
+                    table = writer.add_field(name, spec.clone()).map_err(|e| {
+                        storage_err(&format!("adding field {} to {}", spec.name, name), e)
+                    })?;
+                }
+            }
+            Ok(table)
+        }
+        None => writer
+            .create_table_with_schema(name, specs)
+            .map_err(|e| storage_err(&format!("creating table {}", name), e)),
+    }
+}
+
+/// Derive the physical mapping of a single metadata object. A modeled object
+/// that the source infobase does not describe yet fails here (no `.si`
+/// mapping), which the caller turns into a planned table.
+fn derive_object_mapping(
+    source: &Cd1File,
+    object: &MetadataObject,
+) -> Result<PhysicalMapping, String> {
+    let config = Configuration {
+        name: String::new(),
+        synonym: String::new(),
+        version: String::new(),
+        objects: vec![object.clone()],
+        subsystems: Vec::new(),
+    };
+    derive_physical_mapping(source, &config)
+}
+
+/// The source configuration's version of `object` (same name and kind), which
+/// is the shape the physical mapping can describe. New attributes and tabular
+/// sections are added to the mapping afterwards.
+fn physical_object<'a>(
+    source_config: &'a Configuration,
+    object: &MetadataObject,
+) -> Option<&'a MetadataObject> {
+    source_config
+        .object(&object.name)
+        .filter(|old| old.kind == object.kind)
+}
+
+/// Plan the schema updates needed by `db.config` into `writer` and return the
+/// physical mapping to write the rows through.
+fn prepare_schema(
+    db: &Db,
+    source: &Cd1File,
+    writer: &mut Cd1Writer,
+) -> Result<(PhysicalMapping, Vec<RegisterMapping>), DbError> {
+    let source_config = load_configuration(source).map_err(DbError::Storage)?;
+    let schema = load_dbschema(source)
+        .ok()
+        .and_then(|text| parse_db_schema(&text).ok());
+    let params = load_params(source).unwrap_or_default();
+    let mut name_mappings = Vec::new();
+    for param in &params {
+        if !param.filename.to_ascii_lowercase().ends_with(".si") {
+            continue;
+        }
+        if let ParamPayload::V8(value) = &param.payload {
+            name_mappings.extend(parse_name_mapping(&param.filename, value));
+        }
+    }
+    let db_names: Vec<DbNameEntry> = params
+        .iter()
+        .find(|p| p.filename.eq_ignore_ascii_case("DBNames"))
+        .and_then(|p| match &p.payload {
+            ParamPayload::V8(value) => parse_db_names(value).ok(),
+            _ => None,
+        })
+        .unwrap_or_default();
+
+    let mut ids = SchemaIds::from_metadata(schema.as_ref(), &name_mappings);
+    let mut mapping = PhysicalMapping::default();
+    for object in &db.config.objects {
+        match object.kind {
+            ObjectKind::Catalog => prepare_catalog(
+                source,
+                writer,
+                &source_config,
+                object,
+                &db_names,
+                &mut ids,
+                &mut mapping,
+            )?,
+            ObjectKind::Document => prepare_document(
+                source,
+                writer,
+                &source_config,
+                object,
+                &db_names,
+                &mut ids,
+                &mut mapping,
+            )?,
+            _ => {}
+        }
+    }
+
+    let mut register_maps = derive_register_mappings(source, &db.config);
+    extend_register_tables(source, writer, &db.config, &mut register_maps, &db_names)?;
+    Ok((mapping, register_maps))
+}
+
+fn prepare_catalog(
+    source: &Cd1File,
+    writer: &mut Cd1Writer,
+    source_config: &Configuration,
+    object: &MetadataObject,
+    db_names: &[DbNameEntry],
+    ids: &mut SchemaIds,
+    out: &mut PhysicalMapping,
+) -> Result<(), DbError> {
+    match physical_object(source_config, object) {
+        Some(base_object) => {
+            let mut derived =
+                derive_object_mapping(source, base_object).map_err(DbError::Storage)?;
+            let mut cat = derived.catalogs.pop().ok_or_else(|| {
+                DbError::Storage(format!("no catalog mapping derived for {}", object.name))
+            })?;
+            extend_catalog_columns(source, writer, &mut cat, object, db_names)?;
+            out.catalogs.push(cat);
+        }
+        None => {
+            out.catalogs
+                .push(plan_catalog_table(source, writer, object, ids)?);
+        }
+    }
+    Ok(())
+}
+
+fn prepare_document(
+    source: &Cd1File,
+    writer: &mut Cd1Writer,
+    source_config: &Configuration,
+    object: &MetadataObject,
+    db_names: &[DbNameEntry],
+    ids: &mut SchemaIds,
+    out: &mut PhysicalMapping,
+) -> Result<(), DbError> {
+    match physical_object(source_config, object) {
+        Some(base_object) => {
+            let mut derived =
+                derive_object_mapping(source, base_object).map_err(DbError::Storage)?;
+            let mut doc = derived.documents.pop().ok_or_else(|| {
+                DbError::Storage(format!("no document mapping derived for {}", object.name))
+            })?;
+            extend_document_columns(source, writer, &mut doc, object, db_names)?;
+            for section in &object.tabular_sections {
+                match doc
+                    .tabular_sections
+                    .iter()
+                    .position(|ts| ts.name == section.name)
+                {
+                    Some(pos) => extend_tabular_columns(
+                        source,
+                        writer,
+                        &mut doc.tabular_sections[pos],
+                        section,
+                        db_names,
+                    )?,
+                    None => add_tabular_mapping(source, writer, &mut doc, section, ids)?,
+                }
+            }
+            out.documents.push(doc);
+        }
+        None => {
+            out.documents
+                .push(plan_document_table(source, writer, object, ids)?);
+        }
+    }
+    Ok(())
+}
+
+/// Append `Fld<id>` columns for catalog attributes the physical table lacks.
+fn extend_catalog_columns(
+    source: &Cd1File,
+    writer: &mut Cd1Writer,
+    cat: &mut CatalogMapping,
+    object: &MetadataObject,
+    db_names: &[DbNameEntry],
+) -> Result<(), DbError> {
+    let Some(mut table) = source.table(&cat.physical_table).cloned() else {
+        return Ok(());
+    };
+    let mut claimed = claimed_ids(&cat.columns);
+    let mut next = next_field_id(db_names, &claimed);
+    for attr in &object.attributes {
+        if cat.columns.iter().any(|c| c.attribute_name == attr.name) {
+            continue;
+        }
+        let id = allocate_field_id(&mut next, &mut claimed);
+        let (column, spec) = attribute_field(id, &attr.ty);
+        if table.field(&column).is_none() {
+            table = writer.add_field(&cat.physical_table, spec).map_err(|e| {
+                storage_err(
+                    &format!("adding field {} to {}", column, cat.physical_table),
+                    e,
+                )
+            })?;
+        }
+        cat.columns.push(column_mapping(attr, id, column));
+    }
+    Ok(())
+}
+
+/// Append `Fld<id>` columns for document header attributes the table lacks.
+fn extend_document_columns(
+    source: &Cd1File,
+    writer: &mut Cd1Writer,
+    doc: &mut DocumentMapping,
+    object: &MetadataObject,
+    db_names: &[DbNameEntry],
+) -> Result<(), DbError> {
+    let Some(mut table) = source.table(&doc.physical_table).cloned() else {
+        return Ok(());
+    };
+    let mut claimed = claimed_ids(&doc.columns);
+    let mut next = next_field_id(db_names, &claimed);
+    for attr in &object.attributes {
+        if doc.columns.iter().any(|c| c.attribute_name == attr.name) {
+            continue;
+        }
+        let id = allocate_field_id(&mut next, &mut claimed);
+        let (column, spec) = attribute_field(id, &attr.ty);
+        if table.field(&column).is_none() {
+            table = writer.add_field(&doc.physical_table, spec).map_err(|e| {
+                storage_err(
+                    &format!("adding field {} to {}", column, doc.physical_table),
+                    e,
+                )
+            })?;
+        }
+        doc.columns.push(column_mapping(attr, id, column));
+    }
+    Ok(())
+}
+
+/// Append columns for tabular-section columns the physical subtable lacks.
+fn extend_tabular_columns(
+    source: &Cd1File,
+    writer: &mut Cd1Writer,
+    ts: &mut TabularSectionMapping,
+    section: &crate::meta::TabularSection,
+    db_names: &[DbNameEntry],
+) -> Result<(), DbError> {
+    let Some(mut table) = source.table(&ts.physical_table).cloned() else {
+        return Ok(());
+    };
+    let mut claimed = claimed_ids(&ts.columns);
+    let mut next = next_field_id(db_names, &claimed);
+    for attr in &section.attributes {
+        if ts.columns.iter().any(|c| c.attribute_name == attr.name) {
+            continue;
+        }
+        let id = allocate_field_id(&mut next, &mut claimed);
+        let (column, spec) = attribute_field(id, &attr.ty);
+        if table.field(&column).is_none() {
+            table = writer.add_field(&ts.physical_table, spec).map_err(|e| {
+                storage_err(
+                    &format!("adding field {} to {}", column, ts.physical_table),
+                    e,
+                )
+            })?;
+        }
+        ts.columns.push(column_mapping(attr, id, column));
+    }
+    Ok(())
+}
+
+/// Create the main table of a catalog the source infobase does not describe.
+fn plan_catalog_table(
+    source: &Cd1File,
+    writer: &mut Cd1Writer,
+    object: &MetadataObject,
+    ids: &mut SchemaIds,
+) -> Result<CatalogMapping, DbError> {
+    let table_id = ids.next_reference();
+    let schema_table = format!("Reference{}", table_id);
+    let physical_table = format!("_{}", schema_table);
+    let mut specs = vec![
+        FieldSpec::new("_IDRREF", FieldType::Binary, 16, 0),
+        FieldSpec::new("_MARKED", FieldType::Bool, 0, 0),
+        FieldSpec::new("_CODE", FieldType::TextVar, CATALOG_CODE_LENGTH, 0),
+        FieldSpec::new(
+            "_DESCRIPTION",
+            FieldType::TextVar,
+            CATALOG_DESCRIPTION_LENGTH,
+            0,
+        ),
+    ];
+    let mut columns = Vec::new();
+    for (i, attr) in object.attributes.iter().enumerate() {
+        let id = (i + 1) as u32;
+        let (column, spec) = attribute_field(id, &attr.ty);
+        specs.push(spec);
+        columns.push(column_mapping(attr, id, column));
+    }
+    ensure_table(source, writer, &physical_table, &specs)?;
+    Ok(CatalogMapping {
+        object_name: object.name.clone(),
+        object_guid: String::new(),
+        schema_table,
+        physical_table,
+        id_column: "_IDRREF".into(),
+        code_column: "_CODE".into(),
+        description_column: "_DESCRIPTION".into(),
+        marked_column: "_MARKED".into(),
+        columns,
+    })
+}
+
+/// Create the header table (and tabular subtable) of a document the source
+/// infobase does not describe.
+fn plan_document_table(
+    source: &Cd1File,
+    writer: &mut Cd1Writer,
+    object: &MetadataObject,
+    ids: &mut SchemaIds,
+) -> Result<DocumentMapping, DbError> {
+    let table_id = ids.next_document();
+    let schema_table = format!("Document{}", table_id);
+    let physical_table = format!("_{}", schema_table);
+    let mut specs = vec![
+        FieldSpec::new("_IDRREF", FieldType::Binary, 16, 0),
+        FieldSpec::new("_MARKED", FieldType::Bool, 0, 0),
+        FieldSpec::new("_DATE_TIME", FieldType::DateTime, 0, 0),
+        FieldSpec::new("_NUMBER", FieldType::TextVar, DOCUMENT_NUMBER_LENGTH, 0),
+        FieldSpec::new("_POSTED", FieldType::Bool, 0, 0),
+    ];
+    let mut columns = Vec::new();
+    for (i, attr) in object.attributes.iter().enumerate() {
+        let id = (i + 1) as u32;
+        let (column, spec) = attribute_field(id, &attr.ty);
+        specs.push(spec);
+        columns.push(column_mapping(attr, id, column));
+    }
+    ensure_table(source, writer, &physical_table, &specs)?;
+    let mut doc = DocumentMapping {
+        object_name: object.name.clone(),
+        object_guid: String::new(),
+        schema_table,
+        physical_table,
+        id_column: "_IDRREF".into(),
+        number_column: "_NUMBER".into(),
+        date_column: "_DATE_TIME".into(),
+        posted_column: "_POSTED".into(),
+        marked_column: "_MARKED".into(),
+        columns,
+        tabular_sections: Vec::new(),
+    };
+    for section in &object.tabular_sections {
+        add_tabular_mapping(source, writer, &mut doc, section, ids)?;
+    }
+    Ok(doc)
+}
+
+/// Create the physical subtable of a tabular section the source infobase does
+/// not describe.
+fn add_tabular_mapping(
+    source: &Cd1File,
+    writer: &mut Cd1Writer,
+    doc: &mut DocumentMapping,
+    section: &crate::meta::TabularSection,
+    ids: &mut SchemaIds,
+) -> Result<(), DbError> {
+    let vt_id = ids.next_vt();
+    let owner = doc.schema_table.clone();
+    let physical_table = format!("_{}_VT{}", owner, vt_id);
+    let owner_column = format!("_{}_IDRREF", owner.to_ascii_uppercase());
+    let mut specs = vec![
+        FieldSpec::new(owner_column.clone(), FieldType::Binary, 16, 0),
+        FieldSpec::new("_LINENO", FieldType::Numeric, 9, 0),
+    ];
+    let mut columns = Vec::new();
+    for (i, attr) in section.attributes.iter().enumerate() {
+        let id = (i + 1) as u32;
+        let (column, spec) = attribute_field(id, &attr.ty);
+        specs.push(spec);
+        columns.push(column_mapping(attr, id, column));
+    }
+    ensure_table(source, writer, &physical_table, &specs)?;
+    doc.tabular_sections.push(TabularSectionMapping {
+        name: section.name.clone(),
+        guid: None,
+        schema_table: format!("VT{}", vt_id),
+        physical_table,
+        document_id_column: owner_column,
+        line_no_schema_field: "LineNo".into(),
+        line_no_column: "_LINENO".into(),
+        columns,
+        confirmed_by_guid: false,
+    });
+    Ok(())
+}
+
+/// Append `Fld<id>` columns for register attributes whose physical table
+/// exists but lacks the column.
+fn extend_register_tables(
+    source: &Cd1File,
+    writer: &mut Cd1Writer,
+    config: &Configuration,
+    mappings: &mut [RegisterMapping],
+    db_names: &[DbNameEntry],
+) -> Result<(), DbError> {
+    for map in mappings.iter_mut() {
+        if map.create_schema.is_some() {
+            // The table is created with its complete planned schema on save.
+            continue;
+        }
+        let Some(object) = config.object(&map.object_name) else {
+            continue;
+        };
+        let Some(mut table) = source.table(&map.physical_table).cloned() else {
+            continue;
+        };
+        let mut claimed: BTreeSet<u32> = map.columns.iter().map(|c| {
+            c.physical_column
+                .trim_start_matches("_FLD")
+                .chars()
+                .take_while(|ch| ch.is_ascii_digit())
+                .collect::<String>()
+                .parse::<u32>()
+                .unwrap_or(0)
+        }).collect();
+        claimed.remove(&0);
+        let mut next = next_field_id(db_names, &claimed);
+        for attr in &object.attributes {
+            if map.columns.iter().any(|c| c.attribute_name == attr.name) {
+                continue;
+            }
+            let id = allocate_field_id(&mut next, &mut claimed);
+            let (column, spec) = attribute_field(id, &attr.ty);
+            if table.field(&column).is_none() {
+                table = writer.add_field(&map.physical_table, spec).map_err(|e| {
+                    storage_err(
+                        &format!("adding field {} to {}", column, map.physical_table),
+                        e,
+                    )
+                })?;
+            }
+            map.columns.push(RegisterColumnMapping {
+                attribute_name: attr.name.clone(),
+                physical_column: column,
+                ty: attr.ty.clone(),
+                is_dimension: attribute_is_dimension(attr),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Write `db` into a copy of `source`, creating the physical tables and
+/// columns `db.config` needs but the source infobase does not have.
+///
+/// Existing tables keep their rows; new attributes are appended with
+/// [`Cd1Writer::add_field`] (existing rows get the type default), new objects
+/// get a table with the metadata-derived schema. The result is written to
+/// `target`; `source` is only read. See the section comment above for the
+/// modeled id allocation and the `CONFIG` limitation.
+pub fn save_to_cd1_with_schema(
+    db: &Db,
+    source: &Cd1File,
+    target: &std::path::Path,
+) -> Result<(), DbError> {
+    let mut writer = Cd1Writer::new(source);
+    let (mapping, register_maps) = prepare_schema(db, source, &mut writer)?;
+    // Re-read the writer bytes so the save path sees the prepared layout
+    // (created tables, appended fields and migrated rows) while continuing to
+    // write through the same writer.
+    let prepared = Cd1File::from_bytes(writer.bytes().to_vec())
+        .map_err(|e| storage_err("re-reading prepared 1CD", e))?;
+    save_with_mapping(db, &prepared, &mut writer, &mapping, &register_maps)?;
+    writer
+        .save(target)
+        .map_err(|e| storage_err("saving 1CD", e))
+}
+
+/// Open `source_path`, write `db` into a copy with the schema-aware writer and
+/// save it as `target_path`.
+pub fn save_database_copy_with_schema(
+    db: &Db,
+    source_path: &std::path::Path,
+    target_path: &std::path::Path,
+) -> Result<(), DbError> {
+    let source = Cd1File::open(source_path).map_err(|e| storage_err("opening source 1CD", e))?;
+    save_to_cd1_with_schema(db, &source, target_path)
+}
+
+// ---------------------------------------------------------------------------
+// Register tables (slice 3)
+// ---------------------------------------------------------------------------
+//
+// Accumulation registers have `_AccumRg<id>` (records), `_AccumRgT<id>`
+// (balance totals) and `_AccumRgTn<id>` (turnover totals); information
+// registers have `_InfoRg<id>`. The register object and its attributes are
+// located in DBSCHEMA/DBNames exactly like catalog/document fields.
+//
+// A missing main table is planned from the register metadata and created with
+// `Cd1Writer::create_table_with_schema`: standard columns first (`_Period`,
+// `_Recorder`, `_LineNo`, `_Active`, `_RecordKind`), then `Fld<id>` attribute
+// columns (`_Fld<id>RREF` for references). The `<id>` is the DBNames id of the
+// attribute GUID when known, else the DBSCHEMA `Fld<id>` id, else the 1-based
+// attribute position. The table name comes from the `.si` mapping/DBSCHEMA when
+// known, else `_AccumRg<n>`/`_InfoRg<n>` by register order.
+//
+// Modeled decisions (see also `save_to_cd1`):
+// * a movement has no period of its own, so the accumulation-register period
+//   is the registrar document date;
+// * `_LineNo` is assigned in movement order per registrar, `_Active` is
+//   written as true and `_RecordKind` is 0 when a totals table exists,
+//   otherwise 1;
+// * `_DimHash`, `_Splitter`, a composite registrar type column, the
+//   information-register `_Recorder`/`_LineNo` columns and the slice tables
+//   (`_InfoRgSL`/`_InfoRgSF`) are not maintained; totals/turnover tables are
+//   re-aggregated from the movements and are never created (a register created
+//   on save therefore has no totals table until one is added elsewhere).
+
+#[derive(Debug, Clone)]
+struct RegisterColumnMapping {
+    attribute_name: String,
+    physical_column: String,
+    ty: TypeDef,
+    is_dimension: bool,
+}
+
+#[derive(Debug, Clone)]
+struct RegisterTotalsMapping {
+    physical_table: String,
+    period_column: Option<String>,
+    columns: Vec<RegisterColumnMapping>,
+}
+
+#[derive(Debug, Clone)]
+struct RegisterMapping {
+    object_name: String,
+    kind: ObjectKind,
+    physical_table: String,
+    period_column: Option<String>,
+    recorder_column: Option<String>,
+    line_no_column: Option<String>,
+    active_column: Option<String>,
+    record_kind_column: Option<String>,
+    columns: Vec<RegisterColumnMapping>,
+    totals: Option<RegisterTotalsMapping>,
+    turnovers: Option<RegisterTotalsMapping>,
+    /// Schema of the main table when it does not exist in the infobase yet.
+    /// `None` means the table is already there and is only rewritten.
+    create_schema: Option<Vec<FieldSpec>>,
+}
+
+/// Main register table planned from configuration metadata (used when the
+/// physical table is absent, or when no DBSCHEMA/.si mapping describes it).
+struct PlannedRegisterTable {
+    fields: Vec<FieldSpec>,
+    columns: Vec<RegisterColumnMapping>,
+    period_column: Option<String>,
+    recorder_column: Option<String>,
+    line_no_column: Option<String>,
+    active_column: Option<String>,
+    record_kind_column: Option<String>,
+}
+
+/// Physical column of a DBSCHEMA field (same candidates as the metadata
+/// loader: `ID` -> `_IDRREF`, reference types -> `_<NAME>RREF`, else `_<NAME>`).
+fn resolve_register_column(file_table: &Cd1Table, schema_field: &SchemaField) -> Option<String> {
+    let upper = schema_field.name.to_ascii_uppercase();
+    let mut candidates = Vec::new();
+    if upper == "ID" {
+        candidates.push("_IDRREF".to_string());
+        candidates.push("_ID".to_string());
+    }
+    if schema_field
+        .types
+        .iter()
+        .any(|t| t.code.eq_ignore_ascii_case("R"))
+    {
+        candidates.push(format!("_{}RREF", upper));
+    }
+    candidates.push(format!("_{}", upper));
+    candidates
+        .into_iter()
+        .find_map(|candidate| file_table.field(&candidate).map(|f| f.name.clone()))
+}
+
+fn map_special_field(
+    file_table: &Cd1Table,
+    schema_table: &SchemaTable,
+    logical: &str,
+) -> Option<String> {
+    let field = schema_table
+        .fields
+        .iter()
+        .find(|f| f.name.eq_ignore_ascii_case(logical))?;
+    resolve_register_column(file_table, field)
+}
+
+fn map_register_columns(
+    file_table: &Cd1Table,
+    schema_table: &SchemaTable,
+    object: &MetadataObject,
+    guid_info: Option<&ConfigObjectGuid>,
+    db_names: &[DbNameEntry],
+) -> Vec<RegisterColumnMapping> {
+    let standard = [
+        "Period", "Recorder", "LineNo", "Active", "RecordKind", "DimHash", "Splitter", "ID",
+        "Version", "Marked",
+    ];
+    let mut used: Vec<String> = standard.iter().map(|s| s.to_string()).collect();
+    let available: Vec<&SchemaField> = schema_table
+        .fields
+        .iter()
+        .filter(|f| !used.iter().any(|u| u.eq_ignore_ascii_case(&f.name)))
+        .collect();
+    let mut out = Vec::new();
+    for (i, attr) in object.attributes.iter().enumerate() {
+        let guid = guid_info
+            .and_then(|g| {
+                g.attributes
+                    .iter()
+                    .find(|a| a.name == attr.name)
+                    .or_else(|| g.attributes.get(i))
+            })
+            .map(|a| a.guid.clone());
+        let mut chosen: Option<&SchemaField> = None;
+        if let Some(guid) = &guid {
+            if let Some(entry) = db_names
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case("Fld") && e.guid.eq_ignore_ascii_case(guid))
+            {
+                let field_name = format!("Fld{}", entry.id);
+                if let Some(field) = schema_table.fields.iter().find(|f| {
+                    f.name.eq_ignore_ascii_case(&field_name)
+                        && !used.iter().any(|u| u.eq_ignore_ascii_case(&f.name))
+                }) {
+                    chosen = Some(field);
+                }
+            }
+        }
+        if chosen.is_none() {
+            if let Some(field) = available.get(i) {
+                if !used.iter().any(|u| u.eq_ignore_ascii_case(&field.name)) {
+                    chosen = Some(*field);
+                }
+            }
+        }
+        let Some(field) = chosen else { continue };
+        let Some(physical_column) = resolve_register_column(file_table, field) else {
+            continue;
+        };
+        used.push(field.name.clone());
+        let is_dimension = match attr.role {
+            AttributeRole::Dimension => true,
+            AttributeRole::Resource => false,
+            AttributeRole::Attribute => !matches!(attr.ty, TypeDef::Number { .. }),
+        };
+        out.push(RegisterColumnMapping {
+            attribute_name: attr.name.clone(),
+            physical_column,
+            ty: attr.ty.clone(),
+            is_dimension,
+        });
+    }
+    out
+}
+
+/// Physical column for a register attribute field (`Fld<id>`): references use
+/// the `RREF` suffix, exactly like [`resolve_register_column`] expects.
+fn register_attribute_column(field_id: u32, is_ref: bool) -> String {
+    if is_ref {
+        format!("_FLD{}RREF", field_id)
+    } else {
+        format!("_FLD{}", field_id)
+    }
+}
+
+/// 1CD field type/length for a register attribute.
+fn register_field_type(ty: &TypeDef, is_ref: bool) -> (FieldType, u32, u32) {
+    if is_ref {
+        return (FieldType::Binary, 16, 0);
+    }
+    match ty {
+        TypeDef::String { length } => (FieldType::TextVar, *length, 0),
+        TypeDef::Number { length, precision } => (FieldType::Numeric, *length, *precision),
+        TypeDef::Date => (FieldType::DateTime, 0, 0),
+        TypeDef::Boolean => (FieldType::Bool, 0, 0),
+        TypeDef::Ref { .. } => (FieldType::Binary, 16, 0),
+        // A heterogeneous value has no single 1CD column; store its 1C text
+        // form in a variable text field (modeled fallback).
+        TypeDef::Any => (FieldType::TextVar, 100, 0),
+    }
+}
+
+/// Role classification shared by mapping and planning: an explicit
+/// `Dimension`/`Resource` role wins; otherwise a non-numeric attribute is a
+/// dimension and a numeric one a resource (see [`AttributeRole`]).
+fn attribute_is_dimension(attr: &crate::meta::Attribute) -> bool {
+    match attr.role {
+        AttributeRole::Dimension => true,
+        AttributeRole::Resource => false,
+        AttributeRole::Attribute => !matches!(attr.ty, TypeDef::Number { .. }),
+    }
+}
+
+/// Plan the main table of a register from its metadata.
+///
+/// Standard columns come first (period, registrar, line number, active,
+/// record kind) and attributes follow as `Fld<id>` columns. The `<id>` is the
+/// `DBNames` id of the attribute GUID when known, else the matching DBSCHEMA
+/// `Fld<id>` id, else the 1-based attribute position; references become
+/// `_Fld<id>RREF`.
+fn plan_register_table(
+    object: &MetadataObject,
+    schema_table: Option<&SchemaTable>,
+    guid_info: Option<&ConfigObjectGuid>,
+    db_names: &[DbNameEntry],
+) -> PlannedRegisterTable {
+    let is_accumulation = object.kind == ObjectKind::AccumulationRegister;
+    let schema_has_period = schema_table
+        .map(|st| {
+            st.fields
+                .iter()
+                .any(|f| f.name.eq_ignore_ascii_case("Period"))
+        })
+        .unwrap_or(false);
+    let mut fields = Vec::new();
+    let period_column = if is_accumulation || object.periodic || schema_has_period {
+        fields.push(FieldSpec::new("_PERIOD", FieldType::DateTime, 0, 0));
+        Some("_PERIOD".to_string())
+    } else {
+        None
+    };
+    let recorder_column = if is_accumulation {
+        fields.push(FieldSpec::new("_RECORDER", FieldType::Binary, 16, 0));
+        Some("_RECORDER".to_string())
+    } else {
+        None
+    };
+    let line_no_column = if is_accumulation {
+        fields.push(FieldSpec::new("_LINENO", FieldType::Numeric, 9, 0));
+        Some("_LINENO".to_string())
+    } else {
+        None
+    };
+    fields.push(FieldSpec::new("_ACTIVE", FieldType::Bool, 0, 0));
+    let active_column = Some("_ACTIVE".to_string());
+    let record_kind_column = if is_accumulation {
+        fields.push(FieldSpec::new("_RECORDKIND", FieldType::Numeric, 1, 0));
+        Some("_RECORDKIND".to_string())
+    } else {
+        None
+    };
+
+    // DBSCHEMA Fld ids in declaration order, used when DBNames has no entry.
+    let schema_field_ids: Vec<u32> = schema_table
+        .map(|st| {
+            st.fields
+                .iter()
+                .filter_map(|f| {
+                    f.name
+                        .to_ascii_lowercase()
+                        .strip_prefix("fld")
+                        .and_then(|n| n.parse::<u32>().ok())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut used_ids = Vec::new();
+    let mut columns = Vec::new();
+    for (i, attr) in object.attributes.iter().enumerate() {
+        let guid_id = guid_info
+            .and_then(|g| {
+                g.attributes
+                    .iter()
+                    .find(|a| a.name == attr.name)
+                    .or_else(|| g.attributes.get(i))
+            })
+            .and_then(|a| {
+                db_names.iter().find(|e| {
+                    e.name.eq_ignore_ascii_case("Fld") && e.guid.eq_ignore_ascii_case(&a.guid)
+                })
+            })
+            .map(|e| e.id);
+        let mut field_id = guid_id
+            .or_else(|| schema_field_ids.get(i).copied())
+            .unwrap_or((i + 1) as u32);
+        while used_ids.contains(&field_id) {
+            field_id += 1;
+        }
+        used_ids.push(field_id);
+
+        let schema_field = schema_table.and_then(|st| {
+            st.fields
+                .iter()
+                .find(|f| f.name.eq_ignore_ascii_case(&format!("Fld{}", field_id)))
+        });
+        let is_ref = matches!(attr.ty, TypeDef::Ref { .. })
+            || schema_field
+                .map(|f| f.types.iter().any(|t| t.code.eq_ignore_ascii_case("R")))
+                .unwrap_or(false);
+        let column = register_attribute_column(field_id, is_ref);
+        let (ftype, length, precision) = register_field_type(&attr.ty, is_ref);
+        fields.push(FieldSpec::new(column.clone(), ftype, length, precision));
+        columns.push(RegisterColumnMapping {
+            attribute_name: attr.name.clone(),
+            physical_column: column,
+            ty: attr.ty.clone(),
+            is_dimension: attribute_is_dimension(attr),
+        });
+    }
+
+    PlannedRegisterTable {
+        fields,
+        columns,
+        period_column,
+        recorder_column,
+        line_no_column,
+        active_column,
+        record_kind_column,
+    }
+}
+
+
+fn map_totals_table(
+    file: &Cd1File,
+    schema: &DbSchema,
+    table_id: u32,
+    prefix: &str,
+    columns: &[RegisterColumnMapping],
+) -> Option<RegisterTotalsMapping> {
+    let name = format!("{}{}", prefix, table_id);
+    let schema_table = schema.table(&name)?;
+    let file_table = file.table(&schema_table.physical_name())?;
+    Some(RegisterTotalsMapping {
+        physical_table: file_table.name.clone(),
+        period_column: map_special_field(file_table, schema_table, "Period"),
+        columns: columns
+            .iter()
+            .filter(|c| file_table.field(&c.physical_column).is_some())
+            .cloned()
+            .collect(),
+    })
+}
+
+/// Locate the physical tables of accumulation/information registers from the
+/// `*.si` name mappings, DBSCHEMA and DBNames.
+///
+/// When a register has no physical table (or no metadata describes it yet),
+/// the mapping is planned from the register metadata instead: the table name
+/// comes from `.si`/DBSCHEMA when known, else `_AccumRg<n>`/`_InfoRg<n>` by
+/// register order, and the columns follow the standard `Fld<id>` convention.
+/// The table itself is created on save (see [`save_registers`]).
+fn derive_register_mappings(file: &Cd1File, config: &Configuration) -> Vec<RegisterMapping> {
+    let schema = load_dbschema(file)
+        .ok()
+        .and_then(|text| parse_db_schema(&text).ok());
+    let params = load_params(file).unwrap_or_default();
+    let mut name_mappings = Vec::new();
+    for param in &params {
+        if !param.filename.to_ascii_lowercase().ends_with(".si") {
+            continue;
+        }
+        if let ParamPayload::V8(value) = &param.payload {
+            name_mappings.extend(parse_name_mapping(&param.filename, value));
+        }
+    }
+    let db_names = params
+        .iter()
+        .find(|p| p.filename.eq_ignore_ascii_case("DBNames"))
+        .and_then(|p| match &p.payload {
+            ParamPayload::V8(value) => parse_db_names(value).ok(),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let config_guids = load_config_object_guids(file).unwrap_or_default();
+
+    let mut out = Vec::new();
+    let mut accum_index = 0usize;
+    let mut info_index = 0usize;
+    for object in &config.objects {
+        let prefix = match object.kind {
+            ObjectKind::AccumulationRegister => "AccumulationRegister",
+            ObjectKind::InformationRegister => "InformationRegister",
+            _ => continue,
+        };
+        let mapping = name_mappings
+            .iter()
+            .find(|m| m.kind == prefix && m.name == object.name);
+        let schema_table = mapping.and_then(|m| {
+            schema
+                .as_ref()
+                .and_then(|s| s.table(&m.table_name))
+        });
+        let guid_info = config_guids.iter().find(|g| g.object_name == object.name);
+
+        // Existing table with full metadata: the original path.
+        if let (Some(mapping), Some(schema_table)) = (mapping, schema_table) {
+            if let Some(file_table) = file.table(&schema_table.physical_name()) {
+                let columns =
+                    map_register_columns(file_table, schema_table, object, guid_info, &db_names);
+                let mut register = RegisterMapping {
+                    object_name: object.name.clone(),
+                    kind: object.kind.clone(),
+                    physical_table: file_table.name.clone(),
+                    period_column: map_special_field(file_table, schema_table, "Period"),
+                    recorder_column: map_special_field(file_table, schema_table, "Recorder"),
+                    line_no_column: map_special_field(file_table, schema_table, "LineNo"),
+                    active_column: map_special_field(file_table, schema_table, "Active"),
+                    record_kind_column: map_special_field(file_table, schema_table, "RecordKind"),
+                    columns,
+                    totals: None,
+                    turnovers: None,
+                    create_schema: None,
+                };
+                if object.kind == ObjectKind::AccumulationRegister {
+                    register.totals = map_totals_table(
+                        file,
+                        schema.as_ref().unwrap(),
+                        mapping.table_id,
+                        "AccumRgT",
+                        &register.columns,
+                    );
+                    register.turnovers = map_totals_table(
+                        file,
+                        schema.as_ref().unwrap(),
+                        mapping.table_id,
+                        "AccumRgTn",
+                        &register.columns,
+                    );
+                }
+                out.push(register);
+                continue;
+            }
+        }
+
+        // Missing table (or missing metadata): plan it from the register.
+        let index = match object.kind {
+            ObjectKind::AccumulationRegister => {
+                let i = accum_index;
+                accum_index += 1;
+                i
+            }
+            _ => {
+                let i = info_index;
+                info_index += 1;
+                i
+            }
+        };
+        let physical_table = if let Some(st) = schema_table {
+            st.physical_name()
+        } else if let Some(m) = mapping {
+            format!("_{}", m.table_name)
+        } else if object.kind == ObjectKind::AccumulationRegister {
+            format!("_AccumRg{}", index + 1)
+        } else {
+            format!("_InfoRg{}", index + 1)
+        };
+        let planned = plan_register_table(object, schema_table, guid_info, &db_names);
+        let file_table = file.table(&physical_table);
+        let table_handle = match file_table {
+            Some(t) => t.clone(),
+            None => match Cd1Table::from_schema(&physical_table, &planned.fields) {
+                Ok(t) => t,
+                Err(_) => continue,
+            },
+        };
+        let keep_column = |column: &Option<String>| {
+            column
+                .as_ref()
+                .filter(|c| table_handle.field(c).is_some())
+                .cloned()
+        };
+        let columns: Vec<RegisterColumnMapping> = planned
+            .columns
+            .into_iter()
+            .filter(|c| table_handle.field(&c.physical_column).is_some())
+            .collect();
+        let mut register = RegisterMapping {
+            object_name: object.name.clone(),
+            kind: object.kind.clone(),
+            physical_table,
+            period_column: keep_column(&planned.period_column),
+            recorder_column: keep_column(&planned.recorder_column),
+            line_no_column: keep_column(&planned.line_no_column),
+            active_column: keep_column(&planned.active_column),
+            record_kind_column: keep_column(&planned.record_kind_column),
+            columns,
+            totals: None,
+            turnovers: None,
+            create_schema: file_table.is_none().then_some(planned.fields),
+        };
+        if object.kind == ObjectKind::AccumulationRegister {
+            if let (Some(schema), Some(table_id)) =
+                (schema.as_ref(), mapping.map(|m| m.table_id))
+            {
+                register.totals = map_totals_table(
+                    file,
+                    schema,
+                    table_id,
+                    "AccumRgT",
+                    &register.columns,
+                );
+                register.turnovers = map_totals_table(
+                    file,
+                    schema,
+                    table_id,
+                    "AccumRgTn",
+                    &register.columns,
+                );
+            }
+        }
+        out.push(register);
+    }
+    out
+}
+
+fn save_registers(
+    file: &Cd1File,
+    writer: &mut Cd1Writer,
+    db: &Db,
+    mappings: &[RegisterMapping],
+    ref_ids: &HashMap<String, HashMap<String, Vec<u8>>>,
+) -> Result<(), DbError> {
+    for map in mappings {
+        match &map.kind {
+            ObjectKind::AccumulationRegister => {
+                if let Some(movements) = db.registers.get(&map.object_name) {
+                    save_accumulation_register(file, writer, map, movements, db, ref_ids)?;
+                }
+            }
+            ObjectKind::InformationRegister => {
+                if let Some(records) = db.information_registers.get(&map.object_name) {
+                    save_information_register(file, writer, map, records, ref_ids)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Table of a register: create it from the planned schema when the infobase
+/// has no physical table yet, otherwise use the existing one.
+fn register_table(
+    file: &Cd1File,
+    writer: &mut Cd1Writer,
+    map: &RegisterMapping,
+) -> Result<Cd1Table, DbError> {
+    match &map.create_schema {
+        Some(schema) => writer
+            .create_table_with_schema(&map.physical_table, schema)
+            .map_err(|e| storage_err(&format!("creating table {}", map.physical_table), e)),
+        None => find_table(file, &map.physical_table).cloned(),
+    }
+}
+
+fn registrar_period(db: &Db, registrar: &Ref) -> Option<String> {
+    db.document(&registrar.object, &registrar.key)
+        .map(|d| d.date.clone())
+}
+
+fn period_to_cd1(period: Option<&str>) -> Cd1Value {
+    match period {
+        Some(text) => match parse_date_text(text) {
+            Ok(Some(date)) => Cd1Value::DateTime(date),
+            _ => Cd1Value::Null,
+        },
+        None => Cd1Value::Null,
+    }
+}
+
+fn datetime_key(date: DateTime) -> (u16, u8, u8, u8, u8, u8) {
+    (
+        date.year,
+        date.month,
+        date.day,
+        date.hour,
+        date.minute,
+        date.second,
+    )
+}
+
+fn max_datetime(current: Option<DateTime>, candidate: Option<DateTime>) -> Option<DateTime> {
+    match (current, candidate) {
+        (Some(a), Some(b)) => Some(if datetime_key(b) > datetime_key(a) { b } else { a }),
+        (a, None) => a,
+        (None, b) => b,
+    }
+}
+
+fn dimension_key(
+    columns: &[RegisterColumnMapping],
+    dims: &BTreeMap<String, Value>,
+) -> String {
+    columns
+        .iter()
+        .filter(|c| c.is_dimension)
+        .map(|c| {
+            dims.get(&c.attribute_name)
+                .map(|v| v.to_1c_string())
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join("\u{1e}")
+}
+
+fn save_accumulation_register(
+    file: &Cd1File,
+    writer: &mut Cd1Writer,
+    map: &RegisterMapping,
+    movements: &[Movement],
+    db: &Db,
+    ref_ids: &HashMap<String, HashMap<String, Vec<u8>>>,
+) -> Result<(), DbError> {
+    let table = register_table(file, writer, map)?;
+    let table = &table;
+    let mut rows = writer
+        .table_rows(table)
+        .map_err(|e| storage_err(&format!("table {}", table.name), e))?;
+    let existing: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| !r.is_empty())
+        .map(|(i, _)| i)
+        .collect();
+    let mut line_no: HashMap<Ref, f64> = HashMap::new();
+    for (i, movement) in movements.iter().enumerate() {
+        let idx = if i < existing.len() {
+            existing[i]
+        } else {
+            alloc_row(&mut rows, table.row_length)
+        };
+        if let Some(column) = &map.period_column {
+            let period = registrar_period(db, &movement.registrar);
+            writer
+                .set_row_value(table, &mut rows[idx], column, &period_to_cd1(period.as_deref()))
+                .map_err(|e| storage_err(&format!("table {} field {}", table.name, column), e))?;
+        }
+        if let Some(column) = &map.recorder_column {
+            let id = ref_ids
+                .get(&movement.registrar.object.to_lowercase())
+                .and_then(|m| m.get(&movement.registrar.key))
+                .cloned()
+                .unwrap_or_else(|| {
+                    vec![0u8; table.field(column).map(|f| f.length as usize).unwrap_or(16)]
+                });
+            writer
+                .set_row_value(table, &mut rows[idx], column, &Cd1Value::Binary(id))
+                .map_err(|e| storage_err(&format!("table {} field {}", table.name, column), e))?;
+        }
+        if let Some(column) = &map.line_no_column {
+            let n = line_no.entry(movement.registrar.clone()).or_insert(0.0);
+            *n += 1.0;
+            let value = *n;
+            writer
+                .set_row_value(table, &mut rows[idx], column, &Cd1Value::Number(value))
+                .map_err(|e| storage_err(&format!("table {} field {}", table.name, column), e))?;
+        }
+        if let Some(column) = &map.active_column {
+            writer
+                .set_row_value(table, &mut rows[idx], column, &Cd1Value::Bool(true))
+                .map_err(|e| storage_err(&format!("table {} field {}", table.name, column), e))?;
+        }
+        if let Some(column) = &map.record_kind_column {
+            let kind = if map.totals.is_some() { 0.0 } else { 1.0 };
+            writer
+                .set_row_value(table, &mut rows[idx], column, &Cd1Value::Number(kind))
+                .map_err(|e| storage_err(&format!("table {} field {}", table.name, column), e))?;
+        }
+        for column in &map.columns {
+            let value = if column.is_dimension {
+                movement
+                    .dims
+                    .get(&column.attribute_name)
+                    .cloned()
+                    .unwrap_or_else(|| column.ty.default_value())
+            } else if matches!(column.ty, TypeDef::Number { .. }) {
+                Value::Number(
+                    movement
+                        .resources
+                        .get(&column.attribute_name)
+                        .copied()
+                        .unwrap_or(0.0),
+                )
+            } else {
+                continue;
+            };
+            set_typed(
+                writer,
+                table,
+                &mut rows[idx],
+                &column.physical_column,
+                &value,
+                &column.ty,
+                ref_ids,
+            )?;
+        }
+    }
+    for &i in existing.iter().skip(movements.len()) {
+        mark_empty(&mut rows[i]);
+    }
+    writer
+        .write_table_rows(table, &rows)
+        .map_err(|e| storage_err(&format!("table {}", table.name), e))?;
+
+    if let Some(totals) = &map.totals {
+        save_register_totals(file, writer, totals, movements, db, ref_ids, false)?;
+    }
+    if let Some(turnovers) = &map.turnovers {
+        save_register_totals(file, writer, turnovers, movements, db, ref_ids, true)?;
+    }
+    Ok(())
+}
+
+fn save_register_totals(
+    file: &Cd1File,
+    writer: &mut Cd1Writer,
+    map: &RegisterTotalsMapping,
+    movements: &[Movement],
+    db: &Db,
+    ref_ids: &HashMap<String, HashMap<String, Vec<u8>>>,
+    by_period: bool,
+) -> Result<(), DbError> {
+    let table = find_table(file, &map.physical_table)?;
+    let mut rows = writer
+        .table_rows(table)
+        .map_err(|e| storage_err(&format!("table {}", table.name), e))?;
+    // Totals are derived data: every existing row is rebuilt from movements.
+    for row in rows.iter_mut() {
+        if !row.is_empty() {
+            mark_empty(row);
+        }
+    }
+    #[derive(Default)]
+    struct Group {
+        dims: BTreeMap<String, Value>,
+        sums: BTreeMap<String, f64>,
+        period: Option<DateTime>,
+    }
+    let mut groups: BTreeMap<String, Group> = BTreeMap::new();
+    for movement in movements {
+        let period = registrar_period(db, &movement.registrar)
+            .and_then(|text| parse_date_text(&text).ok().flatten());
+        let period_key = if by_period {
+            period.map(|p| p.to_string()).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let key = format!(
+            "{}\u{1f}{}",
+            period_key,
+            dimension_key(&map.columns, &movement.dims)
+        );
+        let group = groups.entry(key).or_default();
+        for column in &map.columns {
+            if column.is_dimension {
+                if let Some(value) = movement.dims.get(&column.attribute_name) {
+                    group
+                        .dims
+                        .entry(column.attribute_name.clone())
+                        .or_insert_with(|| value.clone());
+                }
+            } else if let Some(n) = movement.resources.get(&column.attribute_name) {
+                *group.sums.entry(column.attribute_name.clone()).or_insert(0.0) += *n;
+            }
+        }
+        group.period = max_datetime(group.period, period);
+    }
+    for group in groups.values() {
+        let idx = alloc_row(&mut rows, table.row_length);
+        if let Some(column) = &map.period_column {
+            let value = match group.period {
+                Some(date) => Cd1Value::DateTime(date),
+                None => Cd1Value::Null,
+            };
+            writer
+                .set_row_value(table, &mut rows[idx], column, &value)
+                .map_err(|e| storage_err(&format!("table {} field {}", table.name, column), e))?;
+        }
+        for column in &map.columns {
+            let value = if column.is_dimension {
+                group
+                    .dims
+                    .get(&column.attribute_name)
+                    .cloned()
+                    .unwrap_or_else(|| column.ty.default_value())
+            } else if matches!(column.ty, TypeDef::Number { .. }) {
+                Value::Number(group.sums.get(&column.attribute_name).copied().unwrap_or(0.0))
+            } else {
+                continue;
+            };
+            set_typed(
+                writer,
+                table,
+                &mut rows[idx],
+                &column.physical_column,
+                &value,
+                &column.ty,
+                ref_ids,
+            )?;
+        }
+    }
+    writer
+        .write_table_rows(table, &rows)
+        .map_err(|e| storage_err(&format!("table {}", table.name), e))
+}
+
+fn save_information_register(
+    file: &Cd1File,
+    writer: &mut Cd1Writer,
+    map: &RegisterMapping,
+    records: &[InformationRecord],
+    ref_ids: &HashMap<String, HashMap<String, Vec<u8>>>,
+) -> Result<(), DbError> {
+    let table = register_table(file, writer, map)?;
+    let table = &table;
+    let mut rows = writer
+        .table_rows(table)
+        .map_err(|e| storage_err(&format!("table {}", table.name), e))?;
+    let existing: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| !r.is_empty())
+        .map(|(i, _)| i)
+        .collect();
+    for (i, record) in records.iter().enumerate() {
+        let idx = if i < existing.len() {
+            existing[i]
+        } else {
+            alloc_row(&mut rows, table.row_length)
+        };
+        if let Some(column) = &map.period_column {
+            writer
+                .set_row_value(
+                    table,
+                    &mut rows[idx],
+                    column,
+                    &period_to_cd1(record.period.as_deref()),
+                )
+                .map_err(|e| storage_err(&format!("table {} field {}", table.name, column), e))?;
+        }
+        if let Some(column) = &map.active_column {
+            writer
+                .set_row_value(table, &mut rows[idx], column, &Cd1Value::Bool(true))
+                .map_err(|e| storage_err(&format!("table {} field {}", table.name, column), e))?;
+        }
+        for column in &map.columns {
+            let value = if column.is_dimension {
+                record
+                    .dims
+                    .get(&column.attribute_name)
+                    .cloned()
+                    .unwrap_or_else(|| column.ty.default_value())
+            } else {
+                record
+                    .resources
+                    .get(&column.attribute_name)
+                    .cloned()
+                    .unwrap_or_else(|| column.ty.default_value())
+            };
+            set_typed(
+                writer,
+                table,
+                &mut rows[idx],
+                &column.physical_column,
+                &value,
+                &column.ty,
+                ref_ids,
+            )?;
+        }
+    }
+    for &i in existing.iter().skip(records.len()) {
+        mark_empty(&mut rows[i]);
+    }
+    writer
+        .write_table_rows(table, &rows)
+        .map_err(|e| storage_err(&format!("table {}", table.name), e))
+}
+
+fn load_registers(
+    file: &Cd1File,
+    db: &mut Db,
+    mappings: &[RegisterMapping],
+    ref_by_id: &HashMap<Vec<u8>, Ref>,
+    ref_maps: &HashMap<String, HashMap<Vec<u8>, String>>,
+) -> Result<(), DbError> {
+    for map in mappings {
+        let Some(table) = file.table(&map.physical_table) else {
+            continue;
+        };
+        let rows = non_empty_rows(file, table)?;
+        match &map.kind {
+            ObjectKind::AccumulationRegister => {
+                let mut movements = Vec::new();
+                for row in &rows {
+                    let registrar = match &map.recorder_column {
+                        Some(column) => match read_field(file, table, row, column)? {
+                            Cd1Value::Binary(bytes) if !is_zero_ref(&bytes) => ref_by_id
+                                .get(&bytes)
+                                .cloned()
+                                .unwrap_or_else(|| Ref::new("", "")),
+                            _ => Ref::new("", ""),
+                        },
+                        None => Ref::new("", ""),
+                    };
+                    let mut dims = BTreeMap::new();
+                    let mut resources = BTreeMap::new();
+                    for column in &map.columns {
+                        let value = read_typed_value(
+                            file,
+                            table,
+                            row,
+                            &column.physical_column,
+                            &column.ty,
+                            ref_maps,
+                        )?;
+                        if column.is_dimension {
+                            dims.insert(column.attribute_name.clone(), value);
+                        } else if let Some(n) = value.as_number() {
+                            resources.insert(column.attribute_name.clone(), n);
+                        }
+                    }
+                    movements.push(Movement {
+                        registrar,
+                        dims,
+                        resources,
+                    });
+                }
+                db.registers.insert(map.object_name.clone(), movements);
+            }
+            ObjectKind::InformationRegister => {
+                let mut records = Vec::new();
+                for row in &rows {
+                    let period = match &map.period_column {
+                        Some(column) => {
+                            let text = expect_date(&read_field(file, table, row, column)?, column)?;
+                            if text.is_empty() {
+                                None
+                            } else {
+                                Some(text)
+                            }
+                        }
+                        None => None,
+                    };
+                    let mut dims = BTreeMap::new();
+                    let mut resources = BTreeMap::new();
+                    for column in &map.columns {
+                        let value = read_typed_value(
+                            file,
+                            table,
+                            row,
+                            &column.physical_column,
+                            &column.ty,
+                            ref_maps,
+                        )?;
+                        if column.is_dimension {
+                            dims.insert(column.attribute_name.clone(), value);
+                        } else {
+                            resources.insert(column.attribute_name.clone(), value);
+                        }
+                    }
+                    records.push(InformationRecord {
+                        period,
+                        dims,
+                        resources,
+                    });
+                }
+                db.information_registers
+                    .insert(map.object_name.clone(), records);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -920,112 +2619,22 @@ pub fn save_database_copy(
 // BOM that prefixes the stored payload is stripped when reading and restored
 // when writing.
 
-const CONFIG_BUNDLE_BANNER: &str = "#CONFIG-BUNDLE 1";
-const CONFIG_FILE_PREFIX: &str = "#FILE ";
-const CONFIG_DATA_PREFIX: &str = "#DATA ";
 const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 
-fn escape_config_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-fn unescape_config_text(text: &str) -> Result<String, DbError> {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(ch) = chars.next() {
-        if ch != '\\' {
-            out.push(ch);
-            continue;
-        }
-        match chars.next() {
-            Some('\\') => out.push('\\'),
-            Some('n') => out.push('\n'),
-            Some('r') => out.push('\r'),
-            Some(other) => {
-                return Err(DbError::Storage(format!(
-                    "CONFIG bundle: unknown escape \\{}",
-                    other
-                )))
-            }
-            None => {
-                return Err(DbError::Storage(
-                    "CONFIG bundle: trailing backslash".to_string(),
-                ))
-            }
-        }
-    }
-    Ok(out)
-}
-
+/// Encode files as a CONFIG bundle (one implementation lives in
+/// [`crate::meta::config_edit::ConfigBundle`]).
 fn encode_config_bundle(files: &[(String, String)]) -> String {
-    let mut out = String::new();
-    out.push_str(CONFIG_BUNDLE_BANNER);
-    out.push('\n');
-    for (name, text) in files {
-        out.push_str(CONFIG_FILE_PREFIX);
-        out.push_str(name);
-        out.push('\n');
-        out.push_str(CONFIG_DATA_PREFIX);
-        out.push_str(&escape_config_text(text));
-        out.push('\n');
-    }
-    out
+    ConfigBundle::from_files(files.to_vec()).serialize()
 }
 
+/// Decode a CONFIG bundle into its ordered file pairs.
 fn decode_config_bundle(bundle: &str) -> Result<Vec<(String, String)>, DbError> {
-    let mut lines = bundle.lines();
-    match lines.next() {
-        Some(line) if line.trim_end_matches('\r') == CONFIG_BUNDLE_BANNER => {}
-        _ => {
-            return Err(DbError::Storage(format!(
-                "CONFIG bundle: expected first line {:?}",
-                CONFIG_BUNDLE_BANNER
-            )))
-        }
-    }
-    let mut out: Vec<(String, String)> = Vec::new();
-    let mut pending: Option<String> = None;
-    for line in lines {
-        let line = line.trim_end_matches('\r');
-        if let Some(name) = line.strip_prefix(CONFIG_FILE_PREFIX) {
-            if pending.is_some() {
-                return Err(DbError::Storage(
-                    "CONFIG bundle: #FILE without a following #DATA".to_string(),
-                ));
-            }
-            pending = Some(name.to_string());
-        } else if let Some(data) = line.strip_prefix(CONFIG_DATA_PREFIX) {
-            let name = pending.take().ok_or_else(|| {
-                DbError::Storage("CONFIG bundle: #DATA without #FILE".to_string())
-            })?;
-            out.push((name, unescape_config_text(data)?));
-        } else if line.is_empty() {
-            continue;
-        } else {
-            return Err(DbError::Storage(format!(
-                "CONFIG bundle: unexpected line {:?}",
-                line
-            )));
-        }
-    }
-    if pending.is_some() {
-        return Err(DbError::Storage(
-            "CONFIG bundle: #FILE without a following #DATA".to_string(),
-        ));
-    }
-    Ok(out)
+    ConfigBundle::parse(bundle)
+        .map(ConfigBundle::into_files)
+        .map_err(DbError::Storage)
 }
 
-fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+pub(crate) fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
     if a == b {
         return true;
     }
@@ -1037,7 +2646,7 @@ fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
 
 /// Replace `target` with `tmp` (on Windows a rename cannot overwrite, so an
 /// existing target is removed and the rename retried).
-fn replace_file(tmp: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
+pub(crate) fn replace_file(tmp: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
     match std::fs::rename(tmp, target) {
         Ok(()) => Ok(()),
         Err(first) => {
@@ -1194,6 +2803,7 @@ pub fn save_configuration_to_copy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::meta::config_edit::CONFIG_BUNDLE_BANNER;
     use crate::meta::loader::AttributeColumnMapping;
     use crate::storage::DateTime;
 
@@ -1653,5 +3263,996 @@ mod tests {
         assert_ne!(std::fs::read(&target).unwrap(), b"old contents");
         let config = load_configuration(&Cd1File::open(&target).unwrap()).unwrap();
         assert!(!config.objects.is_empty());
+    }
+
+    // ---- Register tables --------------------------------------------------
+
+    use crate::core::db::PostingRule;
+    use crate::storage::cd1::{Cd1Field, FieldType};
+
+    fn field_size(ftype: FieldType, length: u32) -> usize {
+        match ftype {
+            FieldType::Binary => length as usize,
+            FieldType::Bool => 1,
+            FieldType::Numeric => length as usize / 2 + 1,
+            FieldType::TextFixed => length as usize * 2,
+            FieldType::TextVar => length as usize * 2 + 2,
+            FieldType::Version => 16,
+            FieldType::Number64 | FieldType::Integer64 => 8,
+            FieldType::DateTime => 7,
+        }
+    }
+
+    fn test_table(name: &str, specs: &[(&str, FieldType, u32, u32)]) -> Cd1Table {
+        let mut offset = 1usize;
+        let mut fields = Vec::new();
+        for (field_name, ftype, length, precision) in specs {
+            let data_length = field_size(*ftype, *length);
+            fields.push(Cd1Field {
+                name: (*field_name).into(),
+                ftype: *ftype,
+                null_exists: false,
+                length: *length,
+                precision: *precision,
+                case_sensitive: true,
+                data_offset: offset,
+                data_length,
+            });
+            offset += data_length;
+        }
+        Cd1Table {
+            name: name.into(),
+            fields,
+            data_page: 0,
+            blob_page: 0,
+            index_page: 0,
+            row_length: offset.max(5),
+        }
+    }
+
+    fn type_code(ftype: FieldType) -> &'static str {
+        match ftype {
+            FieldType::Binary => "B",
+            FieldType::Bool => "L",
+            FieldType::Numeric => "N",
+            FieldType::TextFixed => "NC",
+            FieldType::TextVar => "NVC",
+            FieldType::Version => "RV",
+            FieldType::Number64 => "NT",
+            FieldType::Integer64 => "I",
+            FieldType::DateTime => "DT",
+        }
+    }
+
+    fn describe_table(table: &Cd1Table) -> String {
+        let fields: Vec<String> = table
+            .fields
+            .iter()
+            .map(|f| {
+                format!(
+                    "{{\"{}\",\"{}\",0,{},{},\"CS\"}}",
+                    f.name,
+                    type_code(f.ftype),
+                    f.length,
+                    f.precision
+                )
+            })
+            .collect();
+        format!(
+            "{{\"{}\",0,\n{{\"Fields\",\n{}}},\n{{\"Indexes\",\n}},\n{{\"Recordlock\",\"0\"}},\n{{\"Files\",{},0,0}}\n}}",
+            table.name,
+            fields.join(",\n"),
+            table.data_page
+        )
+    }
+
+    fn write_object_header(data: &mut [u8], page_size: usize, page: u32, length: usize, pages: &[u32]) {
+        let base = page as usize * page_size;
+        data[base] = 0x1C;
+        data[base + 1] = 0xFD;
+        data[base + 2..base + 4].copy_from_slice(&0u16.to_le_bytes());
+        data[base + 16..base + 24].copy_from_slice(&(length as u64).to_le_bytes());
+        for (i, p) in pages.iter().enumerate() {
+            let o = base + 24 + i * 4;
+            data[o..o + 4].copy_from_slice(&p.to_le_bytes());
+        }
+    }
+
+    /// Minimal valid `1Cv8.1CD` containing the given (initially empty) tables.
+    fn build_test_cd1(mut tables: Vec<Cd1Table>) -> Vec<u8> {
+        const PAGE: usize = 4096;
+        let mut next = 3u32; // 0 header, 1 unused, 2 root object header
+        for table in &mut tables {
+            table.data_page = next;
+            next += 1;
+        }
+        let descriptions: Vec<String> = tables.iter().map(describe_table).collect();
+        let dir_len = 36 + tables.len() * 4;
+        let dir_chunks = dir_len.div_ceil(250);
+        let mut offsets = Vec::new();
+        let mut chunk = 1 + dir_chunks;
+        for desc in &descriptions {
+            offsets.push(chunk as i32);
+            chunk += desc.len().div_ceil(250);
+        }
+        let mut directory = vec![0u8; dir_len];
+        directory[32..36].copy_from_slice(&(tables.len() as i32).to_le_bytes());
+        for (i, off) in offsets.iter().enumerate() {
+            directory[36 + i * 4..40 + i * 4].copy_from_slice(&off.to_le_bytes());
+        }
+        let mut root = vec![0u8; 256]; // chunk 0 is unused: the directory starts at chunk 1
+        root.resize(256 + dir_chunks * 256, 0);
+        for c in 0..dir_chunks {
+            let base = (1 + c) * 256;
+            let next_chunk = if c + 1 < dir_chunks {
+                (1 + c + 1) as u32
+            } else {
+                0
+            };
+            root[base..base + 4].copy_from_slice(&next_chunk.to_le_bytes());
+            let part = &directory[c * 250..((c + 1) * 250).min(directory.len())];
+            root[base + 4..base + 6].copy_from_slice(&(part.len() as i16).to_le_bytes());
+            root[base + 6..base + 6 + part.len()].copy_from_slice(part);
+        }
+        for desc in &descriptions {
+            let bytes = desc.as_bytes();
+            let chunks = bytes.len().div_ceil(250);
+            let start_chunk = root.len() / 256;
+            root.resize(root.len() + chunks * 256, 0);
+            for c in 0..chunks {
+                let base = (start_chunk + c) * 256;
+                let next_chunk = if c + 1 < chunks {
+                    (start_chunk + c + 1) as u32
+                } else {
+                    0
+                };
+                root[base..base + 4].copy_from_slice(&next_chunk.to_le_bytes());
+                let part = &bytes[c * 250..((c + 1) * 250).min(bytes.len())];
+                root[base + 4..base + 6].copy_from_slice(&(part.len() as i16).to_le_bytes());
+                root[base + 6..base + 6 + part.len()].copy_from_slice(part);
+            }
+        }
+        let root_pages = root.len().div_ceil(PAGE);
+        let root_data_pages: Vec<u32> =
+            (0..root_pages).map(|i| next + i as u32).collect();
+        next += root_pages as u32;
+        let total = next as usize;
+        let mut data = vec![0u8; total * PAGE];
+        data[0..8].copy_from_slice(b"1CDBMSV8");
+        data[8..12].copy_from_slice(&[8, 3, 8, 0]);
+        data[12..16].copy_from_slice(&(total as u32).to_le_bytes());
+        data[20..24].copy_from_slice(&(PAGE as u32).to_le_bytes());
+        write_object_header(&mut data, PAGE, 2, root.len(), &root_data_pages);
+        for (i, page) in root_data_pages.iter().enumerate() {
+            let start = i * PAGE;
+            let end = (start + PAGE).min(root.len());
+            let base = *page as usize * PAGE;
+            data[base..base + end - start].copy_from_slice(&root[start..end]);
+        }
+        for table in &tables {
+            write_object_header(&mut data, PAGE, table.data_page, 0, &[]);
+        }
+        data
+    }
+
+    fn open_test_file(tables: Vec<Cd1Table>) -> (TempDir, std::path::PathBuf, Cd1File) {
+        let dir = TempDir::new("register");
+        let path = dir.0.join("source.1CD");
+        std::fs::write(&path, build_test_cd1(tables)).unwrap();
+        let file = Cd1File::open(&path).unwrap();
+        (dir, path, file)
+    }
+
+    fn non_empty_rows_of(file: &Cd1File, table_name: &str) -> Vec<Cd1Row> {
+        let table = file.table(table_name).unwrap();
+        file.table_rows(table)
+            .unwrap()
+            .into_iter()
+            .filter(|r| !r.is_empty())
+            .collect()
+    }
+
+    fn register_mapping() -> RegisterMapping {
+        let columns = vec![
+            RegisterColumnMapping {
+                attribute_name: "Номенклатура".into(),
+                physical_column: "_FLD1RREF".into(),
+                ty: TypeDef::Ref {
+                    object: "Номенклатура".into(),
+                },
+                is_dimension: true,
+            },
+            RegisterColumnMapping {
+                attribute_name: "Количество".into(),
+                physical_column: "_FLD2".into(),
+                ty: TypeDef::Number {
+                    length: 15,
+                    precision: 0,
+                },
+                is_dimension: false,
+            },
+        ];
+        RegisterMapping {
+            object_name: "ОстаткиТоваров".into(),
+            kind: ObjectKind::AccumulationRegister,
+            physical_table: "_AccumRg1".into(),
+            period_column: Some("_PERIOD".into()),
+            recorder_column: Some("_RECORDER".into()),
+            line_no_column: Some("_LINENO".into()),
+            active_column: Some("_ACTIVE".into()),
+            record_kind_column: Some("_RECORDKIND".into()),
+            columns: columns.clone(),
+            totals: Some(RegisterTotalsMapping {
+                physical_table: "_AccumRgT1".into(),
+                period_column: Some("_PERIOD".into()),
+                columns,
+            }),
+            turnovers: None,
+            create_schema: None,
+        }
+    }
+
+    fn accumulation_tables() -> Vec<Cd1Table> {
+        vec![
+            test_table(
+                "_AccumRg1",
+                &[
+                    ("_PERIOD", FieldType::DateTime, 0, 0),
+                    ("_RECORDER", FieldType::Binary, 16, 0),
+                    ("_LINENO", FieldType::Numeric, 9, 0),
+                    ("_ACTIVE", FieldType::Bool, 0, 0),
+                    ("_RECORDKIND", FieldType::Numeric, 1, 0),
+                    ("_FLD1RREF", FieldType::Binary, 16, 0),
+                    ("_FLD2", FieldType::Numeric, 15, 0),
+                ],
+            ),
+            test_table(
+                "_AccumRgT1",
+                &[
+                    ("_PERIOD", FieldType::DateTime, 0, 0),
+                    ("_FLD1RREF", FieldType::Binary, 16, 0),
+                    ("_FLD2", FieldType::Numeric, 15, 0),
+                ],
+            ),
+        ]
+    }
+
+    /// Posted document with one movement, plus raw id maps for its catalog
+    /// item and document.
+    fn posted_db() -> (Db, Ref, String, Vec<u8>, Vec<u8>) {
+        let mut db = Db::new(crate::meta::demo::demo_configuration());
+        let item = db
+            .create_catalog_item("Номенклатура", "", "Товар")
+            .unwrap();
+        let mut doc = db.new_document("Заказы").unwrap();
+        doc.date = "15.12.2026 13:19:13".into();
+        let mut row = TabularRow::new();
+        row.insert("Номенклатура".into(), Value::Ref(item.clone()));
+        row.insert("Количество".into(), Value::Number(2.0));
+        doc.tabular_rows_mut("Товары").push(row);
+        let number = db.save_document("Заказы", doc).unwrap();
+        db.add_posting_rule(PostingRule {
+            document: "Заказы".into(),
+            tabular_section: "Товары".into(),
+            register: "ОстаткиТоваров".into(),
+            dim_map: vec![("Номенклатура".into(), "Номенклатура".into())],
+            resource_map: vec![("Количество".into(), "Количество".into())],
+        });
+        db.post_document("Заказы", &number).unwrap();
+        let doc_id = vec![0x11u8; 16];
+        let item_id = vec![0x22u8; 16];
+        (db, item, number, doc_id, item_id)
+    }
+
+    fn ref_ids_for(item: &Ref, number: &str, doc_id: &[u8], item_id: &[u8]) -> HashMap<String, HashMap<String, Vec<u8>>> {
+        let mut out = HashMap::new();
+        out.insert(
+            "заказы".to_string(),
+            HashMap::from([(number.to_string(), doc_id.to_vec())]),
+        );
+        out.insert(
+            "номенклатура".to_string(),
+            HashMap::from([(item.key.clone(), item_id.to_vec())]),
+        );
+        out
+    }
+
+    fn ref_maps_for(item: &Ref, item_id: &[u8]) -> HashMap<String, HashMap<Vec<u8>, String>> {
+        HashMap::from([(
+            "номенклатура".to_string(),
+            HashMap::from([(item_id.to_vec(), item.key.clone())]),
+        )])
+    }
+
+    fn save_registers_to(db: &Db, file: &Cd1File, target: &std::path::Path, mapping: &RegisterMapping, ref_ids: &HashMap<String, HashMap<String, Vec<u8>>>) {
+        let mut writer = Cd1Writer::new(file);
+        save_registers(file, &mut writer, db, std::slice::from_ref(mapping), ref_ids).unwrap();
+        writer.save(target).unwrap();
+    }
+
+    #[test]
+    fn register_movement_round_trips_through_cd1() {
+        let (_dir, _source_path, file) = open_test_file(accumulation_tables());
+        let target_dir = TempDir::new("register-target");
+        let target = target_dir.0.join("target.1CD");
+        let (db, item, number, doc_id, item_id) = posted_db();
+        let mapping = register_mapping();
+        let ref_ids = ref_ids_for(&item, &number, &doc_id, &item_id);
+        save_registers_to(&db, &file, &target, &mapping, &ref_ids);
+
+        let saved = Cd1File::open(&target).unwrap();
+        let mut reloaded = Db::new(crate::meta::demo::demo_configuration());
+        let ref_by_id = HashMap::from([
+            (doc_id.clone(), Ref::new("Заказы", &number)),
+            (item_id.clone(), item.clone()),
+        ]);
+        load_registers(&saved, &mut reloaded, &[mapping], &ref_by_id, &ref_maps_for(&item, &item_id)).unwrap();
+
+        let movements = reloaded.register_movements("ОстаткиТоваров");
+        assert_eq!(movements.len(), 1);
+        assert_eq!(movements[0].registrar, Ref::new("Заказы", &number));
+        assert_eq!(movements[0].dims.get("Номенклатура"), Some(&Value::Ref(item)));
+        assert_eq!(movements[0].resources.get("Количество"), Some(&2.0));
+    }
+
+    #[test]
+    fn register_period_registrar_and_balance_totals_are_written() {
+        let (_dir, _source_path, file) = open_test_file(accumulation_tables());
+        let target_dir = TempDir::new("register-period");
+        let target = target_dir.0.join("target.1CD");
+        let (db, item, number, doc_id, item_id) = posted_db();
+        let mapping = register_mapping();
+        save_registers_to(&db, &file, &target, &mapping, &ref_ids_for(&item, &number, &doc_id, &item_id));
+
+        let saved = Cd1File::open(&target).unwrap();
+        let table = saved.table("_AccumRg1").unwrap();
+        let rows = non_empty_rows_of(&saved, "_AccumRg1");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            saved.value(table, &rows[0], "_PERIOD").unwrap(),
+            Cd1Value::DateTime(parse_date_text("15.12.2026 13:19:13").unwrap().unwrap())
+        );
+        assert_eq!(
+            saved.value(table, &rows[0], "_RECORDER").unwrap(),
+            Cd1Value::Binary(doc_id)
+        );
+        assert_eq!(
+            saved.value(table, &rows[0], "_FLD1RREF").unwrap(),
+            Cd1Value::Binary(item_id)
+        );
+        assert_eq!(
+            saved.value(table, &rows[0], "_FLD2").unwrap(),
+            Cd1Value::Number(2.0)
+        );
+
+        let totals = saved.table("_AccumRgT1").unwrap();
+        let total_rows = non_empty_rows_of(&saved, "_AccumRgT1");
+        assert_eq!(total_rows.len(), 1, "one balance row per dimension set");
+        assert_eq!(
+            saved.value(totals, &total_rows[0], "_FLD2").unwrap(),
+            Cd1Value::Number(2.0)
+        );
+        assert_eq!(
+            saved.value(totals, &total_rows[0], "_PERIOD").unwrap(),
+            Cd1Value::DateTime(parse_date_text("15.12.2026 13:19:13").unwrap().unwrap())
+        );
+    }
+
+    #[test]
+    fn register_totals_sum_movements_of_the_same_dimension() {
+        let (_dir, _source_path, file) = open_test_file(accumulation_tables());
+        let target_dir = TempDir::new("register-sum");
+        let target = target_dir.0.join("target.1CD");
+        let (mut db, item, number, doc_id, item_id) = posted_db();
+        // A second movement for the same item (another document).
+        let mut doc = db.new_document("Заказы").unwrap();
+        doc.date = "16.12.2026 10:00:00".into();
+        let second = db.save_document("Заказы", doc).unwrap();
+        db.registers
+            .entry("ОстаткиТоваров".into())
+            .or_default()
+            .push(Movement {
+                registrar: Ref::new("Заказы", &second),
+                dims: BTreeMap::from([("Номенклатура".into(), Value::Ref(item.clone()))]),
+                resources: BTreeMap::from([("Количество".into(), 3.0)]),
+            });
+        let mapping = register_mapping();
+        let mut ref_ids = ref_ids_for(&item, &number, &doc_id, &item_id);
+        ref_ids
+            .get_mut("заказы")
+            .unwrap()
+            .insert(second.clone(), vec![0x33u8; 16]);
+        save_registers_to(&db, &file, &target, &mapping, &ref_ids);
+
+        let saved = Cd1File::open(&target).unwrap();
+        let totals = saved.table("_AccumRgT1").unwrap();
+        let rows = non_empty_rows_of(&saved, "_AccumRgT1");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            saved.value(totals, &rows[0], "_FLD2").unwrap(),
+            Cd1Value::Number(5.0)
+        );
+        // The totals period is the latest movement period.
+        assert_eq!(
+            saved.value(totals, &rows[0], "_PERIOD").unwrap(),
+            Cd1Value::DateTime(parse_date_text("16.12.2026 10:00:00").unwrap().unwrap())
+        );
+        // Both movement rows are kept in the main table.
+        assert_eq!(non_empty_rows_of(&saved, "_AccumRg1").len(), 2);
+    }
+
+    #[test]
+    fn information_register_rows_round_trip() {
+        let table = test_table(
+            "_InfoRg1",
+            &[
+                ("_PERIOD", FieldType::DateTime, 0, 0),
+                ("_ACTIVE", FieldType::Bool, 0, 0),
+                ("_FLD1", FieldType::TextVar, 10, 0),
+                ("_FLD2", FieldType::Numeric, 10, 4),
+            ],
+        );
+        let (_dir, _source_path, file) = open_test_file(vec![table]);
+        let target_dir = TempDir::new("info-register");
+        let target = target_dir.0.join("target.1CD");
+        let mut config = crate::meta::demo::demo_configuration();
+        config.objects.push(crate::meta::demo::demo_information_register());
+        let mut db = Db::new(config.clone());
+        db.write_information_record(
+            "КурсыВалют",
+            InformationRecord {
+                period: Some("01.02.2026 12:30:00".into()),
+                dims: BTreeMap::from([("Валюта".into(), Value::String("USD".into()))]),
+                resources: BTreeMap::from([("Курс".into(), Value::Number(90.5))]),
+            },
+        )
+        .unwrap();
+        let mapping = RegisterMapping {
+            object_name: "КурсыВалют".into(),
+            kind: ObjectKind::InformationRegister,
+            physical_table: "_InfoRg1".into(),
+            period_column: Some("_PERIOD".into()),
+            recorder_column: None,
+            line_no_column: None,
+            active_column: Some("_ACTIVE".into()),
+            record_kind_column: None,
+            columns: vec![
+                RegisterColumnMapping {
+                    attribute_name: "Валюта".into(),
+                    physical_column: "_FLD1".into(),
+                    ty: TypeDef::String { length: 10 },
+                    is_dimension: true,
+                },
+                RegisterColumnMapping {
+                    attribute_name: "Курс".into(),
+                    physical_column: "_FLD2".into(),
+                    ty: TypeDef::Number {
+                        length: 10,
+                        precision: 4,
+                    },
+                    is_dimension: false,
+                },
+            ],
+            totals: None,
+            turnovers: None,
+            create_schema: None,
+        };
+        let mut writer = Cd1Writer::new(&file);
+        save_registers(&file, &mut writer, &db, std::slice::from_ref(&mapping), &HashMap::new()).unwrap();
+        writer.save(&target).unwrap();
+
+        let saved = Cd1File::open(&target).unwrap();
+        let mut reloaded = Db::new(config);
+        load_registers(&saved, &mut reloaded, &[mapping], &HashMap::new(), &HashMap::new()).unwrap();
+        let records = reloaded.information_records("КурсыВалют");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].period.as_deref(), Some("01.02.2026 12:30:00"));
+        assert_eq!(records[0].dims.get("Валюта"), Some(&Value::String("USD".into())));
+        assert_eq!(records[0].resources.get("Курс"), Some(&Value::Number(90.5)));
+    }
+
+    #[test]
+    fn empty_register_writes_no_rows() {
+        let (_dir, _source_path, file) = open_test_file(accumulation_tables());
+        let target_dir = TempDir::new("register-empty");
+        let target = target_dir.0.join("target.1CD");
+        let db = Db::new(crate::meta::demo::demo_configuration());
+        assert!(db.register_movements("ОстаткиТоваров").is_empty());
+        save_registers_to(&db, &file, &target, &register_mapping(), &HashMap::new());
+        let saved = Cd1File::open(&target).unwrap();
+        assert!(non_empty_rows_of(&saved, "_AccumRg1").is_empty());
+        assert!(non_empty_rows_of(&saved, "_AccumRgT1").is_empty());
+    }
+
+    #[test]
+    fn saving_registers_does_not_modify_the_source_file() {
+        let (_dir, source_path, file) = open_test_file(accumulation_tables());
+        let before = std::fs::read(&source_path).unwrap();
+        let target_dir = TempDir::new("register-source");
+        let target = target_dir.0.join("target.1CD");
+        let (db, item, number, doc_id, item_id) = posted_db();
+        save_registers_to(&db, &file, &target, &register_mapping(), &ref_ids_for(&item, &number, &doc_id, &item_id));
+        assert_eq!(std::fs::read(&source_path).unwrap(), before);
+        assert_ne!(std::fs::read(&target).unwrap(), before);
+    }
+
+    #[test]
+    fn save_reload_save_is_idempotent() {
+        let (_dir, _source_path, file) = open_test_file(accumulation_tables());
+        let dir = TempDir::new("register-idempotent");
+        let first = dir.0.join("first.1CD");
+        let second = dir.0.join("second.1CD");
+        let (db, item, number, doc_id, item_id) = posted_db();
+        let mapping = register_mapping();
+        let ref_ids = ref_ids_for(&item, &number, &doc_id, &item_id);
+        save_registers_to(&db, &file, &first, &mapping, &ref_ids);
+
+        let first_file = Cd1File::open(&first).unwrap();
+        let mut reloaded = Db::new(crate::meta::demo::demo_configuration());
+        let ref_by_id = HashMap::from([
+            (doc_id.clone(), Ref::new("Заказы", &number)),
+            (item_id.clone(), item.clone()),
+        ]);
+        load_registers(&first_file, &mut reloaded, &[mapping.clone()], &ref_by_id, &ref_maps_for(&item, &item_id)).unwrap();
+        // A full reload also restores document headers; the movement period is
+        // derived from the registrar date, so add it before saving again.
+        reloaded
+            .save_document(
+                "Заказы",
+                DocumentObject {
+                    number: number.clone(),
+                    date: "15.12.2026 13:19:13".into(),
+                    posted: true,
+                    written: true,
+                    marked: false,
+                    attrs: BTreeMap::new(),
+                    tabular: BTreeMap::new(),
+                },
+            )
+            .unwrap();
+        save_registers_to(&reloaded, &first_file, &second, &mapping, &ref_ids);
+
+        let second_file = Cd1File::open(&second).unwrap();
+        let first_rows: Vec<Cd1Row> = non_empty_rows_of(&first_file, "_AccumRg1");
+        let second_rows: Vec<Cd1Row> = non_empty_rows_of(&second_file, "_AccumRg1");
+        assert_eq!(first_rows.len(), second_rows.len());
+        for (a, b) in first_rows.iter().zip(second_rows.iter()) {
+            assert_eq!(a.bytes, b.bytes);
+        }
+        let mut reloaded_again = Db::new(crate::meta::demo::demo_configuration());
+        load_registers(&second_file, &mut reloaded_again, &[mapping], &ref_by_id, &ref_maps_for(&item, &item_id)).unwrap();
+        assert_eq!(
+            reloaded_again.register_movements("ОстаткиТоваров").len(),
+            reloaded.register_movements("ОстаткиТоваров").len()
+        );
+    }
+
+    #[test]
+    fn save_to_cd1_skips_registers_without_physical_tables() {
+        let Some((_dir, source)) = copy_real_infobase("register-absent") else {
+            return;
+        };
+        let target = source.with_file_name("target.1CD");
+        let file = Cd1File::open(&source).unwrap();
+        let (_config, mut db) = load_from_cd1(&file).unwrap();
+        // The InfoBaseClone has no register tables; movements in Db must not
+        // make the save fail (the register is simply not persisted).
+        db.registers
+            .entry("ОстаткиТоваров".into())
+            .or_default()
+            .push(Movement {
+                registrar: Ref::new("Заказы", "000000001"),
+                dims: BTreeMap::from([("Номенклатура".into(), Value::Undefined)]),
+                resources: BTreeMap::from([("Количество".into(), 1.0)]),
+            });
+        save_to_cd1(&db, &file, &target).unwrap();
+        assert!(Cd1File::open(&target).is_ok());
+    }
+
+    #[test]
+    fn missing_register_table_is_created_and_movements_reload() {
+        let Some((_dir, source_path)) = copy_real_infobase("register-create") else {
+            return;
+        };
+        let target = source_path.with_file_name("target.1CD");
+        let file = Cd1File::open(&source_path).unwrap();
+        let (db, item, number, _doc_id, _item_id) = posted_db();
+        assert!(file.table("_AccumRg1").is_none(), "source has no register table");
+
+        save_to_cd1(&db, &file, &target).unwrap();
+
+        let saved = Cd1File::open(&target).unwrap();
+        let table = saved.table("_AccumRg1").expect("register table was created");
+        // Standard columns the reader expects plus Fld<id> attribute columns.
+        for column in [
+            "_PERIOD",
+            "_RECORDER",
+            "_LINENO",
+            "_ACTIVE",
+            "_RECORDKIND",
+            "_FLD1RREF",
+            "_FLD2",
+        ] {
+            assert!(table.field(column).is_some(), "missing column {}", column);
+        }
+        let rows = non_empty_rows_of(&saved, "_AccumRg1");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            saved.value(table, &rows[0], "_FLD2").unwrap(),
+            Cd1Value::Number(2.0)
+        );
+        match saved.value(table, &rows[0], "_FLD1RREF").unwrap() {
+            Cd1Value::Binary(bytes) => {
+                assert_eq!(bytes.len(), 16);
+                assert!(bytes.iter().any(|&b| b != 0), "dimension reference is empty");
+            }
+            other => panic!("expected binary dimension, got {:?}", other),
+        }
+
+        // The base's own CONFIG has no register, but it still loads.
+        let (_config, reloaded) = load_from_cd1(&saved).unwrap();
+        assert!(reloaded.document("Заказы", &number).is_some());
+
+        // The demo configuration knows the register: the same saved file
+        // reloads it with the movement (registrar, dimension, resource).
+        let demo = crate::meta::demo::demo_configuration();
+        let reloaded = load_demo(&saved, &demo).unwrap();
+        let movements = reloaded.register_movements("ОстаткиТоваров");
+        assert_eq!(movements.len(), 1);
+        assert_eq!(movements[0].registrar, Ref::new("Заказы", &number));
+        assert_eq!(
+            movements[0].dims.get("Номенклатура"),
+            Some(&Value::Ref(item))
+        );
+        assert_eq!(movements[0].resources.get("Количество"), Some(&2.0));
+    }
+
+    #[test]
+    fn creating_a_register_table_twice_does_not_duplicate_it() {
+        let Some((_dir, source_path)) = copy_real_infobase("register-idempotent-create") else {
+            return;
+        };
+        let first = source_path.with_file_name("first.1CD");
+        let second = source_path.with_file_name("second.1CD");
+        let file = Cd1File::open(&source_path).unwrap();
+        let (db, _item, _number, _doc_id, _item_id) = posted_db();
+        save_to_cd1(&db, &file, &first).unwrap();
+
+        let first_file = Cd1File::open(&first).unwrap();
+        save_to_cd1(&db, &first_file, &second).unwrap();
+        let second_file = Cd1File::open(&second).unwrap();
+
+        assert_eq!(
+            second_file
+                .tables
+                .iter()
+                .filter(|t| t.name.eq_ignore_ascii_case("_AccumRg1"))
+                .count(),
+            1,
+            "the second save must reuse the created table"
+        );
+        let first_rows = non_empty_rows_of(&first_file, "_AccumRg1");
+        let second_rows = non_empty_rows_of(&second_file, "_AccumRg1");
+        assert_eq!(first_rows.len(), second_rows.len());
+        for (a, b) in first_rows.iter().zip(second_rows.iter()) {
+            assert_eq!(a.bytes, b.bytes);
+        }
+    }
+
+    #[test]
+    fn existing_register_table_is_reused_and_other_tables_are_untouched() {
+        let (_dir, _source_path, file) = open_test_file(accumulation_tables());
+        let target_dir = TempDir::new("register-existing");
+        let target = target_dir.0.join("target.1CD");
+        let (db, item, number, doc_id, item_id) = posted_db();
+        save_registers_to(
+            &db,
+            &file,
+            &target,
+            &register_mapping(),
+            &ref_ids_for(&item, &number, &doc_id, &item_id),
+        );
+
+        let saved = Cd1File::open(&target).unwrap();
+        assert_eq!(saved.tables.len(), file.tables.len());
+        assert_eq!(
+            saved
+                .tables
+                .iter()
+                .filter(|t| t.name == "_AccumRg1")
+                .count(),
+            1
+        );
+        assert!(saved.table("_AccumRgT1").is_some());
+    }
+
+    #[test]
+    fn creating_a_register_table_does_not_modify_the_source_file() {
+        let Some((_dir, source_path)) = copy_real_infobase("register-create-source") else {
+            return;
+        };
+        let before = std::fs::read(&source_path).unwrap();
+        let target = source_path.with_file_name("target.1CD");
+        let file = Cd1File::open(&source_path).unwrap();
+        let (db, _item, _number, _doc_id, _item_id) = posted_db();
+        save_to_cd1(&db, &file, &target).unwrap();
+        assert_eq!(std::fs::read(&source_path).unwrap(), before);
+        assert!(Cd1File::open(&target).unwrap().table("_AccumRg1").is_some());
+    }
+
+    #[test]
+    fn posted_document_and_created_movements_both_survive() {
+        let Some((_dir, source_path)) = copy_real_infobase("register-posted") else {
+            return;
+        };
+        let target = source_path.with_file_name("target.1CD");
+        let file = Cd1File::open(&source_path).unwrap();
+        let (db, _item, number, _doc_id, _item_id) = posted_db();
+        assert!(db.document("Заказы", &number).unwrap().posted);
+        save_to_cd1(&db, &file, &target).unwrap();
+
+        let saved = Cd1File::open(&target).unwrap();
+        let (_config, reloaded) = load_from_cd1(&saved).unwrap();
+        assert!(reloaded.document("Заказы", &number).unwrap().posted);
+        let demo_reload =
+            load_demo(&saved, &crate::meta::demo::demo_configuration()).unwrap();
+        assert_eq!(demo_reload.register_movements("ОстаткиТоваров").len(), 1);
+    }
+
+    #[test]
+    fn register_without_movements_gets_an_empty_table() {
+        let Some((_dir, source_path)) = copy_real_infobase("register-empty-create") else {
+            return;
+        };
+        let target = source_path.with_file_name("target.1CD");
+        let file = Cd1File::open(&source_path).unwrap();
+        let db = Db::new(crate::meta::demo::demo_configuration());
+        assert!(db.register_movements("ОстаткиТоваров").is_empty());
+        save_to_cd1(&db, &file, &target).unwrap();
+
+        let saved = Cd1File::open(&target).unwrap();
+        let table = saved.table("_AccumRg1").expect("empty register table");
+        assert!(saved.table_rows(table).unwrap().iter().all(|r| r.is_empty()));
+    }
+
+    #[test]
+    fn information_register_table_is_created_and_reloads() {
+        let Some((_dir, source_path)) = copy_real_infobase("info-register-create") else {
+            return;
+        };
+        let target = source_path.with_file_name("target.1CD");
+        let file = Cd1File::open(&source_path).unwrap();
+        let mut config = crate::meta::demo::demo_configuration();
+        config.objects.push(crate::meta::demo::demo_information_register());
+        let mut db = Db::new(config.clone());
+        db.write_information_record(
+            "КурсыВалют",
+            InformationRecord {
+                period: Some("01.02.2026 12:30:00".into()),
+                dims: BTreeMap::from([("Валюта".into(), Value::String("USD".into()))]),
+                resources: BTreeMap::from([("Курс".into(), Value::Number(90.5))]),
+            },
+        )
+        .unwrap();
+        save_to_cd1(&db, &file, &target).unwrap();
+
+        let saved = Cd1File::open(&target).unwrap();
+        let table = saved.table("_InfoRg1").expect("information register table");
+        assert!(table.field("_PERIOD").is_some());
+        assert!(table.field("_FLD1").is_some());
+        assert!(table.field("_FLD2").is_some());
+        let reloaded = load_demo(&saved, &config).unwrap();
+        let records = reloaded.information_records("КурсыВалют");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].period.as_deref(), Some("01.02.2026 12:30:00"));
+        assert_eq!(
+            records[0].dims.get("Валюта"),
+            Some(&Value::String("USD".into()))
+        );
+        assert_eq!(records[0].resources.get("Курс"), Some(&Value::Number(90.5)));
+    }
+
+    #[test]
+    fn totals_tables_are_not_created_for_a_missing_register() {
+        let Some((_dir, source_path)) = copy_real_infobase("register-no-totals") else {
+            return;
+        };
+        let target = source_path.with_file_name("target.1CD");
+        let file = Cd1File::open(&source_path).unwrap();
+        let (db, _item, _number, _doc_id, _item_id) = posted_db();
+        save_to_cd1(&db, &file, &target).unwrap();
+
+        let saved = Cd1File::open(&target).unwrap();
+        assert!(saved.table("_AccumRg1").is_some());
+        // Modeled limitation: totals/turnover tables are derived data and are
+        // only rewritten when they already exist in the infobase.
+        assert!(saved.table("_AccumRgT1").is_none());
+        assert!(saved.table("_AccumRgTn1").is_none());
+    }
+
+    #[test]
+    fn register_attribute_roles_classify_dimensions_and_resources() {
+        let object = crate::meta::demo::demo_configuration()
+            .object("ОстаткиТоваров")
+            .unwrap()
+            .clone();
+        let schema_table = SchemaTable {
+            name: "AccumRg1".into(),
+            kind: "N".into(),
+            id: 1,
+            owner: String::new(),
+            fields: vec![
+                SchemaField {
+                    name: "Fld1".into(),
+                    nullable: false,
+                    types: vec![crate::meta::loader::SchemaType {
+                        code: "R".into(),
+                        size_raw: 0,
+                        length: 0,
+                        precision: 0,
+                        ref_table: "Reference53".into(),
+                        ref_kind: 2,
+                    }],
+                    default_value: String::new(),
+                    extra: 0,
+                },
+                SchemaField {
+                    name: "Fld2".into(),
+                    nullable: false,
+                    types: vec![],
+                    default_value: String::new(),
+                    extra: 0,
+                },
+            ],
+            sub_tables: vec![],
+            indexes: vec![],
+            category: "R".into(),
+            flags: 1,
+        };
+        let file_table = test_table(
+            "_AccumRg1",
+            &[
+                ("_FLD1RREF", FieldType::Binary, 16, 0),
+                ("_FLD2", FieldType::Numeric, 15, 0),
+            ],
+        );
+        let columns = map_register_columns(&file_table, &schema_table, &object, None, &[]);
+        assert_eq!(columns.len(), 2);
+        assert!(columns[0].is_dimension, "Номенклатура is a dimension");
+        assert!(!columns[1].is_dimension, "Количество is a resource");
+    }
+
+    // ---- Schema-aware save ------------------------------------------------
+
+    #[test]
+    fn schema_save_creates_new_tables_and_columns_with_values() {
+        let Some((_dir, source_path)) = copy_real_infobase("schema-save") else {
+            return;
+        };
+        let target = source_path.with_file_name("target.1CD");
+        let file = Cd1File::open(&source_path).unwrap();
+        let (config, mut db) = load_from_cd1(&file).unwrap();
+
+        // A new attribute on an existing catalog, with a stored value.
+        let catalog = config
+            .objects
+            .iter()
+            .find(|o| o.kind == ObjectKind::Catalog)
+            .unwrap()
+            .name
+            .clone();
+        let code = db.catalog_items(&catalog)[0].code.clone();
+        db.config
+            .objects
+            .iter_mut()
+            .find(|o| o.name == catalog)
+            .unwrap()
+            .attributes
+            .push(Attribute {
+                name: "Артикул".into(),
+                synonym: "Артикул".into(),
+                ty: TypeDef::String { length: 20 },
+                required: false,
+                role: AttributeRole::Attribute,
+            });
+        db.catalog_item_mut(&catalog, &code)
+            .unwrap()
+            .attrs
+            .insert("Артикул".into(), Value::String("A-1".into()));
+
+        // A whole catalog the infobase does not describe, with one row.
+        db.config.objects.push(MetadataObject {
+            name: "Валюты".into(),
+            synonym: "Валюты".into(),
+            kind: ObjectKind::Catalog,
+            attributes: vec![Attribute {
+                name: "Курс".into(),
+                synonym: "Курс".into(),
+                ty: TypeDef::Number {
+                    length: 10,
+                    precision: 2,
+                },
+                required: false,
+                role: AttributeRole::Attribute,
+            }],
+            tabular_sections: Vec::new(),
+            forms: Vec::new(),
+            module: String::new(),
+            posting: false,
+            number_length: 0,
+            number_auto: false,
+            periodic: false,
+        });
+        db.catalogs.insert("Валюты".into(), Vec::new());
+        db.create_catalog_item("Валюты", "", "Доллар").unwrap();
+        db.catalog_item_mut("Валюты", "000000001")
+            .unwrap()
+            .attrs
+            .insert("Курс".into(), Value::Number(91.5));
+
+        save_to_cd1_with_schema(&db, &file, &target).unwrap();
+
+        let saved = Cd1File::open(&target).unwrap();
+        // The existing table got exactly one new column and kept the value.
+        let source_table = file.table("_Reference53").unwrap();
+        let saved_table = saved.table("_Reference53").unwrap();
+        assert_eq!(saved_table.fields.len(), source_table.fields.len() + 1);
+        let column = saved_table
+            .fields
+            .iter()
+            .find(|f| source_table.field(&f.name).is_none())
+            .unwrap()
+            .name
+            .clone();
+        let row = non_empty_rows_of(&saved, "_Reference53")
+            .into_iter()
+            .find(|r| {
+                saved.value(saved_table, r, "_CODE").unwrap() == Cd1Value::Text(code.clone())
+            })
+            .expect("existing catalog row");
+        assert_eq!(
+            saved.value(saved_table, &row, &column).unwrap(),
+            Cd1Value::Text("A-1".into())
+        );
+
+        // The new catalog table exists with its row.
+        let new_table = saved
+            .tables
+            .iter()
+            .find(|t| t.name.starts_with("_Reference") && t.name != "_Reference53")
+            .expect("new catalog table")
+            .clone();
+        let rows = non_empty_rows_of(&saved, &new_table.name);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            saved.value(&new_table, &rows[0], "_CODE").unwrap(),
+            Cd1Value::Text("000000001".into())
+        );
+        assert_eq!(
+            saved.value(&new_table, &rows[0], "_FLD1").unwrap(),
+            Cd1Value::Number(91.5)
+        );
+
+        // Reloading through the same planned mapping shows the new object and
+        // attribute with their values.
+        let mut writer = Cd1Writer::new(&saved);
+        let (mapping, _register_maps) = prepare_schema(&db, &saved, &mut writer).unwrap();
+        let reloaded = load_with_mapping(&saved, &db.config, &mapping).unwrap();
+        assert_eq!(
+            reloaded
+                .catalog_item(&catalog, &code)
+                .unwrap()
+                .attrs
+                .get("Артикул"),
+            Some(&Value::String("A-1".into()))
+        );
+        assert_eq!(
+            reloaded
+                .catalog_item("Валюты", "000000001")
+                .unwrap()
+                .attrs
+                .get("Курс"),
+            Some(&Value::Number(91.5))
+        );
     }
 }

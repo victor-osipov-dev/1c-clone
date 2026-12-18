@@ -5,14 +5,14 @@
 // Optional env CLONE1C_BASE=<path to 1Cv8.1CD>: load catalogs/documents from
 // the real infobase via core::persist::load_from_cd1 and use that Db snapshot
 // for every fresh enterprise.open; otherwise sessions use demo_configuration.
-use clone1c_rust::api::{self, Session};
+use clone1c_rust::api::{self, ApplyMode, Session};
 use clone1c_rust::apply_config::ApplyReport;
 use clone1c_rust::core::Db;
-use clone1c_rust::designer::Project;
+use clone1c_rust::designer::{ConfigDiff, DiffEntry, Project};
 use clone1c_rust::jesc;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 fn pct_decode(s: &str) -> String {
@@ -147,8 +147,9 @@ fn json_error(message: &str) -> String {
 }
 
 /// JSON report of an applied configuration (names plus `[name, rows]` pairs of
-/// the migration plan).
-fn report_json(report: &ApplyReport) -> String {
+/// the migration plan). A merged apply also reports `keptObjects`; a full
+/// synchronization keeps the original shape.
+fn report_json(report: &ApplyReport, mode: ApplyMode) -> String {
     fn names(items: &[String]) -> String {
         items
             .iter()
@@ -170,13 +171,56 @@ fn report_json(report: &ApplyReport) -> String {
             .collect::<Vec<_>>()
             .join(",")
     }
+    let kept = if mode.is_merge() {
+        format!(",\"keptObjects\":{}", report.kept_objects)
+    } else {
+        String::new()
+    };
     format!(
-        "{{\"ok\":true,\"applied\":true,\"addedObjects\":[{}],\"removedObjects\":[{}],\"changedObjects\":[{}],\"changedAttributes\":[{}],\"droppedPostingRules\":{}}}",
+        "{{\"ok\":true,\"applied\":true,\"addedObjects\":[{}],\"removedObjects\":[{}],\"changedObjects\":[{}],\"changedAttributes\":[{}],\"droppedPostingRules\":{}{}}}",
         names(&report.migration.added_objects),
         pairs(&report.migration.removed_objects),
         names(&report.changed_objects),
         attrs(&report.changed_attributes),
-        report.migration.dropped_posting_rules
+        report.migration.dropped_posting_rules,
+        kept
+    )
+}
+
+/// JSON preview of a configuration apply: the diff summary, one array per
+/// change class and whether applying it would lose stored data.
+fn preview_json(diff: &ConfigDiff, db: &Db) -> String {
+    fn names(entries: &[DiffEntry]) -> String {
+        entries
+            .iter()
+            .map(|e| jesc(&e.object))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+    fn attrs(entries: &[DiffEntry]) -> String {
+        entries
+            .iter()
+            .map(|e| {
+                format!(
+                    "[{},{}]",
+                    jesc(&e.object),
+                    jesc(e.attribute.as_deref().unwrap_or(""))
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+    format!(
+        "{{\"ok\":true,\"summary\":{},\"addedObjects\":[{}],\"removedObjects\":[{}],\"changedObjects\":[{}],\"addedAttributes\":[{}],\"removedAttributes\":[{}],\"changedAttributes\":[{}],\"droppedPostingRules\":{},\"destructive\":{}}}",
+        jesc(&diff.summary()),
+        names(&diff.added_objects),
+        names(&diff.removed_objects),
+        names(&diff.changed_objects),
+        attrs(&diff.added_attributes),
+        attrs(&diff.removed_attributes),
+        attrs(&diff.changed_attributes),
+        diff.dropped_posting_rules,
+        diff.has_destructive_changes(db)
     )
 }
 
@@ -192,7 +236,25 @@ fn respond(stream: &mut TcpStream, code: u16, body: &str) {
     let _ = stream.flush();
 }
 
-fn handle(mut stream: TcpStream, app: &Mutex<Option<Session>>, base: &Option<Db>) {
+/// Session over the server's base snapshot (or the demo), remembering the
+/// base file so configuration export/save and write-back can use it.
+fn base_session(base: &Option<Db>, base_source: &Option<PathBuf>) -> Session {
+    let mut session = match base {
+        Some(db) => Session::with_db(db.clone()),
+        None => Session::new(),
+    };
+    if let Some(source) = base_source {
+        session.set_source_base(source.clone());
+    }
+    session
+}
+
+fn handle(
+    mut stream: TcpStream,
+    app: &Mutex<Option<Session>>,
+    base: &Option<Db>,
+    base_source: &Option<PathBuf>,
+) {
     let req = read_request(&mut stream);
     let (head, body) = match req.split_once("\r\n\r\n") {
         Some((head, body)) => (head, body),
@@ -221,10 +283,7 @@ fn handle(mut stream: TcpStream, app: &Mutex<Option<Session>>, base: &Option<Db>
             let mut a = app.lock().unwrap();
             let (ok, detail) = if op == "enterprise.open" {
                 // Reset to a fresh session over the same base snapshot (or demo).
-                *a = Some(match base {
-                    Some(db) => Session::with_db(db.clone()),
-                    None => Session::new(),
-                });
+                *a = Some(base_session(base, base_source));
                 (true, "enterprise-opened".to_string())
             } else {
                 match a.as_mut() {
@@ -239,6 +298,47 @@ fn handle(mut stream: TcpStream, app: &Mutex<Option<Session>>, base: &Option<Db>
                 jesc(&detail)
             );
             respond(&mut stream, 200, &body);
+        }
+        "/designer/apply/preview" => {
+            if method != "POST" {
+                respond(
+                    &mut stream,
+                    405,
+                    "{\"ok\":false,\"error\":\"use POST /designer/apply/preview\"}",
+                );
+                return;
+            }
+            let Some(project_path) = json_string(body, "project") else {
+                respond(
+                    &mut stream,
+                    400,
+                    &json_error("expected a JSON body {\"project\": \"<path>\"}"),
+                );
+                return;
+            };
+            let mode = match ApplyMode::parse(json_string(body, "mode").as_deref()) {
+                Ok(mode) => mode,
+                Err(e) => {
+                    respond(&mut stream, 400, &json_error(&e));
+                    return;
+                }
+            };
+            let project = match Project::open(&project_path) {
+                Ok(project) => project,
+                Err(e) => {
+                    respond(&mut stream, 400, &json_error(&e.to_string()));
+                    return;
+                }
+            };
+            let mut guard = app.lock().unwrap();
+            if guard.is_none() {
+                *guard = Some(base_session(base, base_source));
+            }
+            let session = guard.as_mut().unwrap();
+            match session.preview_configuration_apply(&project.model, mode) {
+                Ok(diff) => respond(&mut stream, 200, &preview_json(&diff, &session.db)),
+                Err(e) => respond(&mut stream, 200, &json_error(&e)),
+            }
         }
         "/designer/apply" => {
             if method != "POST" {
@@ -257,6 +357,13 @@ fn handle(mut stream: TcpStream, app: &Mutex<Option<Session>>, base: &Option<Db>
                 );
                 return;
             };
+            let mode = match ApplyMode::parse(json_string(body, "mode").as_deref()) {
+                Ok(mode) => mode,
+                Err(e) => {
+                    respond(&mut stream, 400, &json_error(&e));
+                    return;
+                }
+            };
             let project = match Project::open(&project_path) {
                 Ok(project) => project,
                 Err(e) => {
@@ -268,15 +375,80 @@ fn handle(mut stream: TcpStream, app: &Mutex<Option<Session>>, base: &Option<Db>
             if guard.is_none() {
                 // No enterprise session yet: apply to a fresh one (the base
                 // snapshot when CLONE1C_BASE is set, otherwise the demo).
-                *guard = Some(match base {
-                    Some(db) => Session::with_db(db.clone()),
-                    None => Session::new(),
-                });
+                *guard = Some(base_session(base, base_source));
             }
             let session = guard.as_mut().unwrap();
-            match session.apply_configuration(&project.model) {
-                Ok(report) => respond(&mut stream, 200, &report_json(&report)),
-                Err(e) => respond(&mut stream, 200, &json_error(&e.to_string())),
+            let result = match mode {
+                ApplyMode::Full => session
+                    .apply_configuration(&project.model)
+                    .map_err(|e| e.to_string()),
+                ApplyMode::Merge => session.apply_configuration_merged(&project.model),
+            };
+            match result {
+                Ok(report) => respond(&mut stream, 200, &report_json(&report, mode)),
+                Err(e) => respond(&mut stream, 200, &json_error(&e)),
+            }
+        }
+        "/designer/config/export" => {
+            if method != "POST" {
+                respond(
+                    &mut stream,
+                    405,
+                    "{\"ok\":false,\"error\":\"use POST /designer/config/export\"}",
+                );
+                return;
+            }
+            let mut guard = app.lock().unwrap();
+            if guard.is_none() {
+                *guard = Some(base_session(base, base_source));
+            }
+            let session = guard.as_mut().unwrap();
+            // A session created from the base snapshot (or by /designer/launch)
+            // may not know the source file yet; the server's base is it.
+            if session.source_base().is_none() {
+                if let Some(source) = base_source {
+                    session.set_source_base(source.clone());
+                }
+            }
+            match session.configuration_bundle() {
+                Ok(bundle) => respond(
+                    &mut stream,
+                    200,
+                    &format!("{{\"ok\":true,\"bundle\":{}}}", jesc(&bundle)),
+                ),
+                Err(e) => respond(&mut stream, 400, &json_error(&e)),
+            }
+        }
+        "/designer/config/save" => {
+            if method != "POST" {
+                respond(
+                    &mut stream,
+                    405,
+                    "{\"ok\":false,\"error\":\"use POST /designer/config/save\"}",
+                );
+                return;
+            }
+            let expected =
+                "expected a JSON body {\"path\": \"<target>\", \"bundle\": \"<text>\"}";
+            let (Some(target), Some(bundle)) =
+                (json_string(body, "path"), json_string(body, "bundle"))
+            else {
+                respond(&mut stream, 400, &json_error(expected));
+                return;
+            };
+            let mut guard = app.lock().unwrap();
+            if guard.is_none() {
+                *guard = Some(base_session(base, base_source));
+            }
+            let session = guard.as_mut().unwrap();
+            if session.source_base().is_none() {
+                if let Some(source) = base_source {
+                    session.set_source_base(source.clone());
+                }
+            }
+            match session.save_configuration_bundle(Path::new(&target), &bundle) {
+                Ok(()) => respond(&mut stream, 200, "{\"ok\":true}"),
+                Err(e) => respond(&mut stream, 400, &json_error(&e)),
             }
         }
         "/designer/launch" => {
@@ -337,26 +509,30 @@ fn main() {
     }
 
     // Optional real base snapshot for CLONE1C_BASE; fall back to demo on error.
-    let base: Option<Db> = match std::env::var("CLONE1C_BASE") {
-        Ok(p) if !p.trim().is_empty() => match Session::open_base(Path::new(p.trim())) {
-            Ok(session) => {
-                eprintln!("loaded base {} ({} catalogs, {} documents)", p.trim(), session.db.catalogs.len(), session.db.documents.len());
-                Some(session.db)
-            }
-            Err(e) => {
-                eprintln!("warning: failed to load CLONE1C_BASE={}: {}; using demo", p, e);
-                None
-            }
-        },
-        _ => None,
-    };
+    // The source file is kept next to the snapshot so sessions can export and
+    // write back the configuration.
+    let (base, base_source): (Option<Db>, Option<PathBuf>) =
+        match std::env::var("CLONE1C_BASE") {
+            Ok(p) if !p.trim().is_empty() => match Session::open_base(Path::new(p.trim())) {
+                Ok(session) => {
+                    eprintln!("loaded base {} ({} catalogs, {} documents)", p.trim(), session.db.catalogs.len(), session.db.documents.len());
+                    let source = session.source_base().map(|s| s.to_path_buf());
+                    (Some(session.db), source)
+                }
+                Err(e) => {
+                    eprintln!("warning: failed to load CLONE1C_BASE={}: {}; using demo", p, e);
+                    (None, None)
+                }
+            },
+            _ => (None, None),
+        };
 
     let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind failed");
     eprintln!("1c-clone-rust (headless) listening on 127.0.0.1:{}", port);
     let app: Mutex<Option<Session>> = Mutex::new(None);
     for stream in listener.incoming() {
         if let Ok(s) = stream {
-            handle(s, &app, &base);
+            handle(s, &app, &base, &base_source);
         }
     }
 }

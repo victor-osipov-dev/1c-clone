@@ -11,11 +11,12 @@
 //! * table description lists fields `{"Name","Type",null,length,precision,"CS"|"CI"}`
 //!   and `{"Files",data_page,blob_page,index_page}`. Row layout starts at offset 1,
 //!   or 17 when an `RV` version field exists (its 16 bytes sit at offset 1..17);
-//! * value encodings: `B` raw bytes, `L` 1 byte bool, `N` packed BCD nibbles
-//!   (first nibble sign: 0 = negative, 1 = positive), `NVC` u16 char count +
-//!   UTF-16LE, `NC` fixed UTF-16LE, `DT` 7 bytes BCD `YYYYMMDDHHMMSS`,
-//!   `RV` four i32 numbers, `NT`/`I` 8-byte blob reference (offset,size) into the
-//!   table blob object;
+//! * value encodings: `B` raw bytes, `VB` u16 byte count + raw bytes
+//!   (variable-length binary, max length from the description), `L` 1 byte
+//!   bool, `N` packed BCD nibbles (first nibble sign: 0 = negative, 1 =
+//!   positive), `NVC` u16 char count + UTF-16LE, `NC` fixed UTF-16LE, `DT` 7
+//!   bytes BCD `YYYYMMDDHHMMSS`, `RV` four i32 numbers, `NT`/`I` 8-byte blob
+//!   reference (offset,size) into the table blob object;
 //! * optional NULL prefix byte for fields with the null flag (0 = NULL).
 
 use std::fmt;
@@ -136,6 +137,94 @@ pub enum FieldType {
     DateTime,
 }
 
+/// Schema of one field for [`Cd1Writer::create_table_with_schema`].
+///
+/// The field carries everything the table description needs: the physical
+/// column name, the 1CD type code and its length/precision. `null_exists`
+/// adds the one-byte NULL prefix used by many real 1C fields; the row layout is
+/// computed from the same rules as when reading an existing table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldSpec {
+    pub name: String,
+    pub ftype: FieldType,
+    pub length: u32,
+    pub precision: u32,
+    pub null_exists: bool,
+    pub case_sensitive: bool,
+}
+
+impl FieldSpec {
+    pub fn new(name: impl Into<String>, ftype: FieldType, length: u32, precision: u32) -> FieldSpec {
+        FieldSpec {
+            name: name.into(),
+            ftype,
+            length,
+            precision,
+            null_exists: false,
+            case_sensitive: true,
+        }
+    }
+
+    /// Add (or remove) the NULL prefix byte of the field.
+    pub fn nullable(mut self, null_exists: bool) -> FieldSpec {
+        self.null_exists = null_exists;
+        self
+    }
+
+    /// Mark the field as case-insensitive (`CI` in the table description).
+    pub fn case_insensitive(mut self) -> FieldSpec {
+        self.case_sensitive = false;
+        self
+    }
+
+    fn type_code(&self) -> &'static str {
+        match self.ftype {
+            FieldType::Binary => "B",
+            FieldType::Bool => "L",
+            FieldType::Numeric => "N",
+            FieldType::TextFixed => "NC",
+            FieldType::TextVar => "NVC",
+            FieldType::Version => "RV",
+            FieldType::Number64 => "NT",
+            FieldType::Integer64 => "I",
+            FieldType::DateTime => "DT",
+        }
+    }
+}
+
+/// Default schema of [`Cd1Writer::create_table`].
+fn default_field_specs() -> Vec<FieldSpec> {
+    vec![
+        FieldSpec::new("_IDRREF", FieldType::Binary, 16, 0),
+        FieldSpec::new("_MARKED", FieldType::Bool, 0, 0),
+        FieldSpec::new("_VALUE", FieldType::TextVar, 100, 0).case_insensitive(),
+    ]
+}
+
+fn validate_field_specs(fields: &[FieldSpec]) -> Result<()> {
+    for (i, field) in fields.iter().enumerate() {
+        if field.name.is_empty() {
+            return Err(Cd1Error::BadValue(format!("field {} has an empty name", i)));
+        }
+        if field.name.chars().any(|c| c == '"' || c.is_control()) {
+            return Err(Cd1Error::BadValue(format!(
+                "field name {:?} contains a quote or control character",
+                field.name
+            )));
+        }
+        if fields[..i]
+            .iter()
+            .any(|other| other.name.eq_ignore_ascii_case(&field.name))
+        {
+            return Err(Cd1Error::BadValue(format!(
+                "duplicate field name {:?}",
+                field.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct Cd1Field {
     pub name: String,
@@ -148,6 +237,20 @@ pub struct Cd1Field {
     pub data_offset: usize,
     /// Total bytes occupied by the field in a row.
     pub data_length: usize,
+}
+
+impl Cd1Field {
+    /// True for a `VB` (variable-length binary) field.
+    ///
+    /// `VB` keeps [`FieldType::Binary`] as its value kind (so the enum stays
+    /// compatible with the rest of the project) but occupies a two-byte-longer
+    /// row slot: a little-endian `u16` byte count followed by the data. A fixed
+    /// `B(n)` field occupies exactly `n` bytes, so the slot size is what tells
+    /// the two apart: `n + 2` for `VB(n)` (plus the NULL byte when present).
+    pub fn is_variable_binary(&self) -> bool {
+        self.ftype == FieldType::Binary
+            && self.data_length == self.length as usize + 2 + self.null_exists as usize
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -163,6 +266,13 @@ pub struct Cd1Table {
 impl Cd1Table {
     pub fn field(&self, name: &str) -> Option<&Cd1Field> {
         self.fields.iter().find(|f| f.name == name)
+    }
+
+    /// Build the in-memory description of a table with the given schema but no
+    /// file pages. Useful to plan or map a table before it is created.
+    pub fn from_schema(name: &str, fields: &[FieldSpec]) -> Result<Cd1Table> {
+        validate_field_specs(fields)?;
+        Cd1Table::parse(&table_description(name, 0, 0, fields))
     }
 
     fn parse(desc: &str) -> Result<Cd1Table> {
@@ -210,16 +320,18 @@ impl Cd1Table {
                 .ok_or_else(|| {
                     Cd1Error::BadTableDescription(format!("{}: bad field line {}", name, line))
                 })?;
-            let ftype = match ftype_code.as_str() {
-                "B" => FieldType::Binary,
-                "L" => FieldType::Bool,
-                "N" => FieldType::Numeric,
-                "NC" => FieldType::TextFixed,
-                "NVC" => FieldType::TextVar,
-                "RV" => FieldType::Version,
-                "NT" => FieldType::Number64,
-                "I" => FieldType::Integer64,
-                "DT" => FieldType::DateTime,
+            let (ftype, base_size) = match ftype_code.as_str() {
+                "B" => (FieldType::Binary, field_base_size(FieldType::Binary, length)?),
+                // VB(n): u16 length prefix + up to n data bytes.
+                "VB" => (FieldType::Binary, length as usize + 2),
+                "L" => (FieldType::Bool, field_base_size(FieldType::Bool, length)?),
+                "N" => (FieldType::Numeric, field_base_size(FieldType::Numeric, length)?),
+                "NC" => (FieldType::TextFixed, field_base_size(FieldType::TextFixed, length)?),
+                "NVC" => (FieldType::TextVar, field_base_size(FieldType::TextVar, length)?),
+                "RV" => (FieldType::Version, field_base_size(FieldType::Version, length)?),
+                "NT" => (FieldType::Number64, field_base_size(FieldType::Number64, length)?),
+                "I" => (FieldType::Integer64, field_base_size(FieldType::Integer64, length)?),
+                "DT" => (FieldType::DateTime, field_base_size(FieldType::DateTime, length)?),
                 other => {
                     return Err(Cd1Error::BadTableDescription(format!(
                         "{}: unknown field type {}",
@@ -227,7 +339,6 @@ impl Cd1Table {
                     )))
                 }
             };
-            let base_size = field_base_size(ftype, length)?;
             let data_length = if null_flag { 1 + base_size } else { base_size };
             let data_offset = if ftype == FieldType::Version {
                 1
@@ -391,33 +502,7 @@ impl Cd1File {
     }
 
     fn read_root_blob(&self, offset: usize) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
-        let mut pos = offset;
-        for _ in 0..1_000_000 {
-            let start = pos
-                .checked_mul(BLOB_CHUNK)
-                .ok_or(Cd1Error::Truncated)?;
-            let end = start + BLOB_CHUNK;
-            if end > self.root_obj.len() {
-                return Err(Cd1Error::Truncated);
-            }
-            let block = &self.root_obj[start..end];
-            let next = u32::from_le_bytes([block[0], block[1], block[2], block[3]]);
-            let size = i16::from_le_bytes([block[4], block[5]]);
-            if size < 0 {
-                return Err(Cd1Error::BadValue("negative blob chunk size".into()));
-            }
-            let size = size as usize;
-            if 6 + size > block.len() {
-                return Err(Cd1Error::Truncated);
-            }
-            out.extend_from_slice(&block[6..6 + size]);
-            if next == 0 {
-                return Ok(out);
-            }
-            pos = next as usize;
-        }
-        Err(Cd1Error::BadValue("blob chain too long".into()))
+        read_blob_chain(&self.root_obj, offset)
     }
 
     fn read_root(&mut self) -> Result<()> {
@@ -507,20 +592,31 @@ impl Cd1File {
     }
 
     /// Read a blob (256-byte chunk chain) from a table's blob object.
+    ///
+    /// The blob object is addressed page by page instead of being read into
+    /// memory first: real infobases keep this object huge (the accounting
+    /// base's `CONFIG` blob object is ~557 MB) and resolving one small blob
+    /// would otherwise copy all of it. Each 256-byte chunk lies inside one
+    /// page because the page size is a multiple of 256.
     pub fn read_blob_data(&self, blob_page: u32, chunk_offset: u32, size: u32) -> Result<Vec<u8>> {
         if size == 0 {
             return Ok(Vec::new());
         }
-        let obj = self.read_object(blob_page)?;
+        let (_fat_level, length, pages) =
+            object_page_list(&self.data, self.page_size, blob_page)?;
+        let page_size = self.page_size as usize;
         let mut out = Vec::with_capacity(size as usize);
         let mut pos = chunk_offset as usize;
         for _ in 0..1_000_000 {
             let start = pos.checked_mul(BLOB_CHUNK).ok_or(Cd1Error::Truncated)?;
-            let end = start + BLOB_CHUNK;
-            if end > obj.len() {
+            if start + BLOB_CHUNK > length {
                 return Err(Cd1Error::Truncated);
             }
-            let block = &obj[start..end];
+            let page_index = start / page_size;
+            let within = start % page_size;
+            let page_num = *pages.get(page_index).ok_or(Cd1Error::Truncated)?;
+            let page = page_at(&self.data, self.page_size, page_num)?;
+            let block = &page[within..within + BLOB_CHUNK];
             let next = u32::from_le_bytes([block[0], block[1], block[2], block[3]]);
             let chunk_size = i16::from_le_bytes([block[4], block[5]]);
             if chunk_size < 0 {
@@ -626,27 +722,117 @@ fn read_object_from(data: &[u8], page_size: u32, page_num: u32) -> Result<Vec<u8
     Ok(out)
 }
 
+/// Payload bytes of one 256-byte blob chunk (`next:u32, size:i16, data[250]`).
+const BLOB_PAYLOAD: usize = BLOB_CHUNK - 6;
+
+/// Follow a `next/size` chunk chain of a blob object starting at `offset`
+/// (chunk units) and return the concatenated payload.
+fn read_blob_chain(obj: &[u8], offset: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = offset;
+    for _ in 0..1_000_000 {
+        let start = pos.checked_mul(BLOB_CHUNK).ok_or(Cd1Error::Truncated)?;
+        let end = start + BLOB_CHUNK;
+        if end > obj.len() {
+            return Err(Cd1Error::Truncated);
+        }
+        let block = &obj[start..end];
+        let next = u32::from_le_bytes([block[0], block[1], block[2], block[3]]);
+        let size = i16::from_le_bytes([block[4], block[5]]);
+        if size < 0 {
+            return Err(Cd1Error::BadValue("negative blob chunk size".into()));
+        }
+        let size = size as usize;
+        if 6 + size > block.len() {
+            return Err(Cd1Error::Truncated);
+        }
+        out.extend_from_slice(&block[6..6 + size]);
+        if next == 0 {
+            return Ok(out);
+        }
+        pos = next as usize;
+    }
+    Err(Cd1Error::BadValue("blob chain too long".into()))
+}
+
+/// Write `payload` as a chunk chain of a blob object at `offset` (chunk
+/// units), growing `obj` with zero chunks as needed.
+fn write_blob_chain(obj: &mut Vec<u8>, offset: usize, payload: &[u8]) {
+    let chunks = payload.len().div_ceil(BLOB_PAYLOAD).max(1);
+    let end = (offset + chunks) * BLOB_CHUNK;
+    if obj.len() < end {
+        obj.resize(end, 0);
+    }
+    for c in 0..chunks {
+        let base = (offset + c) * BLOB_CHUNK;
+        let next = if c + 1 < chunks {
+            (offset + c + 1) as u32
+        } else {
+            0
+        };
+        let part = &payload[(c * BLOB_PAYLOAD).min(payload.len())..((c + 1) * BLOB_PAYLOAD).min(payload.len())];
+        obj[base..base + 4].copy_from_slice(&next.to_le_bytes());
+        obj[base + 4..base + 6].copy_from_slice(&(part.len() as i16).to_le_bytes());
+        obj[base + 6..base + 6 + part.len()].copy_from_slice(part);
+    }
+}
+
+/// Page signature of a reclaimed page (as found in real infobases: the
+/// otherwise unused page 1 of the demo base is marked `1C FF`).
+const FREE_PAGE_SIGNATURE: [u8; 2] = [0x1C, 0xFF];
+/// File header field holding the number of free pages (u32). In the demo
+/// infobase (441 pages) and the snapshot base (14 pages) it equals the number
+/// of `1C FF` pages found in the file, so it is treated as the free-page count.
+const FREE_PAGE_COUNT_OFFSET: usize = 0x10;
+
+/// Collect the pages marked free (`1C FF` signature, payload zeroed).
+///
+/// Free pages are recovered by scanning the file instead of trusting a chain
+/// head: the observed header only stores the count, and existing free pages
+/// have a zero "next" pointer. A page only counts as free when everything
+/// after the 8-byte header is zero, so data pages cannot be mistaken for free
+/// ones by a chance signature.
+fn scan_free_pages(data: &[u8], page_size: u32, total_pages: u32) -> Vec<u32> {
+    let ps = page_size as usize;
+    let mut out = Vec::new();
+    for n in 0..total_pages {
+        let start = n as usize * ps;
+        let page = &data[start..start + ps];
+        if page[0] == FREE_PAGE_SIGNATURE[0] && page[1] == FREE_PAGE_SIGNATURE[1] {
+            if page[8..].iter().all(|&b| b == 0) {
+                out.push(n);
+            }
+        }
+    }
+    out
+}
+
 /// Mutable copy of a `1Cv8.1CD` file used for write-back.
 ///
-/// Only the *data objects* of existing tables are rewritten. New pages are
-/// appended at the end of the file and the header page count is updated;
-/// objects with FAT level 1 cannot grow (a clear error is returned) and
-/// indexes/blobs are left untouched (see the module-level limitations in the
-/// project docs).
+/// Only the *data objects* of existing tables are rewritten. Pages that an
+/// object no longer needs are reclaimed: they are marked free (`1C FF`
+/// signature, header free count updated) and reused by later writes before
+/// the file is extended. Objects with FAT level 1 cannot grow (a clear error is
+/// returned) and indexes/blobs are left untouched (see the module-level
+/// limitations in the project docs).
 pub struct Cd1Writer {
     data: Vec<u8>,
     page_size: u32,
     total_pages: u32,
+    /// Pages available for reuse, in no particular order (LIFO).
+    free_pages: Vec<u32>,
 }
 
 impl Cd1Writer {
     /// Clone the raw bytes of an opened file into a writable buffer.
     pub fn new(file: &Cd1File) -> Cd1Writer {
         let total_pages = (file.data.len() / file.page_size as usize) as u32;
+        let free_pages = scan_free_pages(&file.data, file.page_size, total_pages);
         Cd1Writer {
             data: file.data.clone(),
             page_size: file.page_size,
             total_pages,
+            free_pages,
         }
     }
 
@@ -698,10 +884,33 @@ impl Cd1Writer {
         Ok(out)
     }
 
+    /// Number of pages currently available for reuse.
+    pub fn free_page_count(&self) -> usize {
+        self.free_pages.len()
+    }
+
+    /// Keep the header free-page count in sync with the in-memory free list.
+    fn sync_free_count(&mut self) {
+        self.data[FREE_PAGE_COUNT_OFFSET..FREE_PAGE_COUNT_OFFSET + 4]
+            .copy_from_slice(&(self.free_pages.len() as u32).to_le_bytes());
+    }
+
+    /// Mark `page` free and remember it for reuse.
+    fn release_page(&mut self, page: u32) -> Result<()> {
+        let p = self.page_mut(page)?;
+        p.fill(0);
+        p[0] = FREE_PAGE_SIGNATURE[0];
+        p[1] = FREE_PAGE_SIGNATURE[1];
+        self.free_pages.push(page);
+        Ok(())
+    }
+
     /// Replace the content of the object whose header lives at `page_num`.
     ///
-    /// Existing data pages are reused when the new content fits; otherwise
-    /// new pages are appended. Only FAT level 0 objects are supported.
+    /// Existing data pages are reused when the new content fits; surplus pages
+    /// are returned to the free list. When the object grows, pages from the
+    /// free list are used before the file is extended. Only FAT level 0 objects
+    /// are supported.
     pub fn write_object(&mut self, page_num: u32, content: &[u8]) -> Result<()> {
         let page_size = self.page_size as usize;
         let header = self.page(page_num)?.to_vec();
@@ -743,14 +952,36 @@ impl Cd1Writer {
                 needed, entries
             )));
         }
+        let mut free_changed = false;
         let pages: Vec<u32> = if needed <= existing.len() {
-            existing[..needed].to_vec()
+            // Keep the object's own pages, reclaim the surplus.
+            let keep = existing[..needed].to_vec();
+            for &p in &existing[needed..] {
+                self.release_page(p)?;
+                free_changed = true;
+            }
+            keep
         } else {
             let mut p = existing;
             let extra = needed - p.len();
-            p.extend(self.append_pages(extra)?);
+            let mut to_append = 0;
+            for _ in 0..extra {
+                match self.free_pages.pop() {
+                    Some(free) => {
+                        p.push(free);
+                        free_changed = true;
+                    }
+                    None => to_append += 1,
+                }
+            }
+            if to_append > 0 {
+                p.extend(self.append_pages(to_append)?);
+            }
             p
         };
+        if free_changed {
+            self.sync_free_count();
+        }
         for (i, &p) in pages.iter().enumerate() {
             let start = i * page_size;
             let end = (start + page_size).min(content.len());
@@ -806,6 +1037,296 @@ impl Cd1Writer {
             content.extend_from_slice(&row.bytes);
         }
         self.write_object(table.data_page, &content)
+    }
+
+    // -- creating tables ----------------------------------------------------
+    //
+    // Research notes on the root object (page 2):
+    // * the root object is a plain byte blob; its chunk 0 is unused (zero in
+    //   both the demo infobase and the synthetic test files), chunk 1 starts
+    //   the *directory* chain `next:u32, size:i16, data[250]`;
+    // * the directory payload is `locale[32]`, `tables_count:i32`, then one
+    //   `i32` chunk offset per table description (offsets are in 256-byte
+    //   chunk units and may appear in any order - the demo base stores its
+    //   second directory chunk at offset 110 while descriptions start at 2);
+    // * every table description is itself a chunk chain in the same root
+    //   object, holding the UTF-8 text `{"NAME",0,{"Fields",...},{"Indexes"...},
+    //   {"Recordlock",...},{"Files",data_page,blob_page,index_page}}`;
+    // * there is no explicit "free space" bookkeeping inside the root object:
+    //   a description simply starts on the next free 256-byte chunk, and the
+    //   whole object is rewritten as a unit. Growth of the root object is
+    //   handled by [`Cd1Writer::write_object`], which reuses the object's own
+    //   pages, then free pages, then appends at EOF.
+    //
+    // A new table therefore gets its own data and blob object pages and a new
+    // description chunk chain; the directory is rebuilt (locale and existing
+    // description bytes are copied verbatim, only the offsets change) and the
+    // root object is written back through the normal page machinery.
+
+    /// Take `count` pages from the free list, or append them at EOF.
+    fn alloc_pages(&mut self, count: usize) -> Result<Vec<u32>> {
+        let mut out = Vec::with_capacity(count);
+        while out.len() < count {
+            match self.free_pages.pop() {
+                Some(p) => out.push(p),
+                None => {
+                    let need = count - out.len();
+                    out.extend(self.append_pages(need)?);
+                }
+            }
+        }
+        self.sync_free_count();
+        for &p in &out {
+            self.page_mut(p)?.fill(0);
+        }
+        Ok(out)
+    }
+
+    /// Turn `page` into an empty FAT level 0 object header (`1C FD`, length 0).
+    fn init_object_page(&mut self, page: u32) -> Result<()> {
+        let p = self.page_mut(page)?;
+        p.fill(0);
+        p[0] = 0x1C;
+        p[1] = 0xFD;
+        // FAT level 0 (u16 @2), object length 0 (u64 @16), no FAT entries.
+        Ok(())
+    }
+
+    /// Create a new empty table called `name` with the default schema
+    /// `_IDRREF B(16)`, `_MARKED L`, `_VALUE NVC(100)` and return its
+    /// description. See [`Cd1Writer::create_table_with_schema`].
+    pub fn create_table(&mut self, name: &str) -> Result<Cd1Table> {
+        self.create_table_with_schema(name, &default_field_specs())
+    }
+
+    /// Create a new empty table called `name` with the given field schema.
+    ///
+    /// The returned [`Cd1Table`] is the parsed description of the new table and
+    /// can be passed to [`Cd1Writer::write_row`] / [`Cd1Writer::write_table_rows`].
+    /// Every field keeps the row layout rules of existing tables (byte 0 is
+    /// the row state marker, fields follow in declaration order, a nullable
+    /// field starts with a one-byte NULL prefix).
+    ///
+    /// Duplicate table names are rejected case-insensitively, matching
+    /// [`Cd1File::table`]; field names must be non-empty, unique
+    /// case-insensitively and free of quotes/control characters.
+    pub fn create_table_with_schema(
+        &mut self,
+        name: &str,
+        fields: &[FieldSpec],
+    ) -> Result<Cd1Table> {
+        if name.is_empty() {
+            return Err(Cd1Error::BadValue("table name is empty".into()));
+        }
+        if name.chars().any(|c| c == '"' || c.is_control()) {
+            return Err(Cd1Error::BadValue(format!(
+                "table name {:?} contains a quote or control character",
+                name
+            )));
+        }
+        validate_field_specs(fields)?;
+        let root = self.read_object(ROOT_OBJECT_PAGE as u32)?;
+        let dir = read_blob_chain(&root, 1)?;
+        if dir.len() < 36 {
+            return Err(Cd1Error::Truncated);
+        }
+        let mut locale = [0u8; 32];
+        locale.copy_from_slice(&dir[..32]);
+        let count = i32::from_le_bytes([dir[32], dir[33], dir[34], dir[35]]);
+        if count < 0 || count as usize > 100_000 {
+            return Err(Cd1Error::BadValue(format!("bad table count {}", count)));
+        }
+        if dir.len() < 36 + count as usize * 4 {
+            return Err(Cd1Error::Truncated);
+        }
+        let mut descriptions = Vec::with_capacity(count as usize + 1);
+        for i in 0..count as usize {
+            let o = 36 + i * 4;
+            let off =
+                i32::from_le_bytes([dir[o], dir[o + 1], dir[o + 2], dir[o + 3]]) as usize;
+            let raw = read_blob_chain(&root, off)?;
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            let table = Cd1Table::parse(&text)?;
+            if table.name.eq_ignore_ascii_case(name) {
+                return Err(Cd1Error::BadValue(format!(
+                    "table {} already exists",
+                    table.name
+                )));
+            }
+            descriptions.push(raw);
+        }
+
+        let pages = self.alloc_pages(2)?;
+        let (data_page, blob_page) = (pages[0], pages[1]);
+        self.init_object_page(data_page)?;
+        self.init_object_page(blob_page)?;
+        let description = table_description(name, data_page, blob_page, fields);
+        descriptions.push(description.clone().into_bytes());
+
+        let new_root = build_root_object(&root, &locale, &descriptions);
+        self.write_object(ROOT_OBJECT_PAGE as u32, &new_root)?;
+        Cd1Table::parse(&description)
+    }
+
+    /// Append one field to an existing table and migrate its rows.
+    ///
+    /// The table description in the root object is rewritten with the new
+    /// field at the end of its `Fields` array (before the `Indexes`,
+    /// `Recordlock` and `Files` sections), and every row of the data object is
+    /// read with the old description and rewritten with the new one. The new
+    /// field holds its type default, which is the all-zero encoding: `0` for
+    /// numbers, `false`, an empty string, a null blob reference, or `NULL` for
+    /// a nullable field (its one-byte NULL prefix stays 0). Empty row slots
+    /// remain empty.
+    ///
+    /// Order/layout rules:
+    /// * fields are laid out in declaration order after the one-byte row state
+    ///   marker, so appending a field grows [`Cd1Table::row_length`] and leaves
+    ///   every existing field offset unchanged;
+    /// * `RV` (`FieldType::Version`) is the one field pinned by the layout: it
+    ///   always occupies bytes 1..17 and moves all other fields to offset 17,
+    ///   wherever it appears in the list. A table keeps its existing `RV`
+    ///   field untouched, but adding a new one is rejected
+    ///   ([`Cd1Error::BadValue`]) because it would shift the row start of all
+    ///   existing data;
+    /// * a nullable field starts with a one-byte NULL prefix, so its default is
+    ///   `NULL`.
+    ///
+    /// The data object and the root object are written back through
+    /// [`Cd1Writer::write_object`], so FAT chains and the header page/free
+    /// counts stay consistent. The source [`Cd1File`] is only read. The index
+    /// object (if any) is not rebuilt, like the other write paths of this
+    /// module.
+    pub fn add_field(&mut self, table_name: &str, field: FieldSpec) -> Result<Cd1Table> {
+        validate_field_specs(std::slice::from_ref(&field))?;
+        if field.ftype == FieldType::Version {
+            return Err(Cd1Error::BadValue(format!(
+                "{}.{}: adding an RV field is not supported (it would move the row start)",
+                table_name, field.name
+            )));
+        }
+        let root = self.read_object(ROOT_OBJECT_PAGE as u32)?;
+        let dir = read_blob_chain(&root, 1)?;
+        if dir.len() < 36 {
+            return Err(Cd1Error::Truncated);
+        }
+        let mut locale = [0u8; 32];
+        locale.copy_from_slice(&dir[..32]);
+        let count = i32::from_le_bytes([dir[32], dir[33], dir[34], dir[35]]);
+        if count < 0 || count as usize > 100_000 {
+            return Err(Cd1Error::BadValue(format!("bad table count {}", count)));
+        }
+        let count = count as usize;
+        if dir.len() < 36 + count * 4 {
+            return Err(Cd1Error::Truncated);
+        }
+        let mut descriptions = Vec::with_capacity(count);
+        let mut target: Option<(usize, Cd1Table, String)> = None;
+        for i in 0..count {
+            let o = 36 + i * 4;
+            let off = i32::from_le_bytes([dir[o], dir[o + 1], dir[o + 2], dir[o + 3]]) as usize;
+            let raw = read_blob_chain(&root, off)?;
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            let table = Cd1Table::parse(&text)?;
+            if target.is_none() && table.name.eq_ignore_ascii_case(table_name) {
+                target = Some((i, table, text));
+            }
+            descriptions.push(raw);
+        }
+        let Some((index, old_table, old_text)) = target else {
+            return Err(Cd1Error::BadValue(format!(
+                "table {} does not exist",
+                table_name
+            )));
+        };
+        if old_table
+            .fields
+            .iter()
+            .any(|f| f.name.eq_ignore_ascii_case(&field.name))
+        {
+            return Err(Cd1Error::BadValue(format!(
+                "{}.{}: field already exists",
+                old_table.name, field.name
+            )));
+        }
+
+        let new_text = append_field_to_description(&old_text, &field)?;
+        let new_table = Cd1Table::parse(&new_text)?;
+        for f in &old_table.fields {
+            match new_table.field(&f.name) {
+                Some(nf) if nf.data_offset == f.data_offset && nf.data_length == f.data_length => {}
+                _ => {
+                    return Err(Cd1Error::BadValue(format!(
+                        "{}: existing field {} changed layout",
+                        old_table.name, f.name
+                    )))
+                }
+            }
+        }
+        let new_field = new_table
+            .field(&field.name)
+            .ok_or_else(|| Cd1Error::BadTableDescription(format!("{}: new field missing", table_name)))?
+            .clone();
+        let default = encode_field(&new_field, &Cd1Value::Null)?;
+
+        let old_rows = self.table_rows(&old_table)?;
+        let mut content = Vec::with_capacity(old_rows.len() * new_table.row_length);
+        for row in &old_rows {
+            let mut bytes = vec![0u8; new_table.row_length];
+            if row.is_empty() {
+                bytes[0] = 1;
+            } else {
+                for f in &old_table.fields {
+                    let nf = new_table.field(&f.name).ok_or_else(|| {
+                        Cd1Error::BadTableDescription(format!("{}: field {} lost", table_name, f.name))
+                    })?;
+                    if nf.data_length != f.data_length {
+                        return Err(Cd1Error::BadValue(format!(
+                            "{}: field {} has a different size in the new layout",
+                            table_name, f.name
+                        )));
+                    }
+                    let src_end = f.data_offset + f.data_length;
+                    if src_end > row.bytes.len() {
+                        return Err(Cd1Error::Truncated);
+                    }
+                    let dst = nf.data_offset;
+                    bytes[dst..dst + nf.data_length]
+                        .copy_from_slice(&row.bytes[f.data_offset..src_end]);
+                }
+                let dst = new_field.data_offset;
+                bytes[dst..dst + new_field.data_length].copy_from_slice(&default);
+            }
+            content.extend_from_slice(&bytes);
+        }
+
+        descriptions[index] = new_text.into_bytes();
+        let new_root = build_root_object(&root, &locale, &descriptions);
+        self.write_object(old_table.data_page, &content)?;
+        self.write_object(ROOT_OBJECT_PAGE as u32, &new_root)?;
+        Ok(new_table)
+    }
+
+    /// Append one live row to `table`, setting the given named fields.
+    ///
+    /// The row starts zeroed (byte 0 = 0, i.e. not an empty slot) and is
+    /// written together with the existing rows through
+    /// [`Cd1Writer::write_table_rows`].
+    pub fn write_row(
+        &mut self,
+        table: &Cd1Table,
+        values: &[(&str, Cd1Value)],
+    ) -> Result<Cd1Row> {
+        let mut rows = self.table_rows(table)?;
+        let mut row = Cd1Row {
+            bytes: vec![0u8; table.row_length],
+        };
+        for (name, value) in values {
+            self.set_row_value(table, &mut row, name, value)?;
+        }
+        rows.push(row.clone());
+        self.write_table_rows(table, &rows)?;
+        Ok(row)
     }
 
     /// Encode `value` into `row` at the position of `field_name`.
@@ -924,6 +1445,102 @@ impl Cd1Writer {
     }
 }
 
+/// One `{"Name","Type",null_flag,length,precision,"CS"|"CI"}` line.
+fn field_line(f: &FieldSpec) -> String {
+    format!(
+        "{{\"{}\",\"{}\",{}, {}, {}, \"{}\"}}",
+        f.name,
+        f.type_code(),
+        if f.null_exists { 1 } else { 0 },
+        f.length,
+        f.precision,
+        if f.case_sensitive { "CS" } else { "CI" }
+    )
+}
+
+/// Description text of a newly created table from its field schema.
+fn table_description(name: &str, data_page: u32, blob_page: u32, fields: &[FieldSpec]) -> String {
+    let field_lines: Vec<String> = fields.iter().map(field_line).collect();
+    format!(
+        "{{\"{}\",0,\n{{\"Fields\",\n{}}},\n{{\"Indexes\"}},\n{{\"Recordlock\",\"0\"}},\n{{\"Files\",{}, {},0}}\n}}",
+        name,
+        field_lines.join(",\n"),
+        data_page,
+        blob_page
+    )
+}
+
+/// Insert `field` at the end of the `Fields` array of an existing table
+/// description. Everything else (indexes, record lock, files) is kept as is.
+fn append_field_to_description(desc: &str, field: &FieldSpec) -> Result<String> {
+    let marker = desc
+        .find("{\"Fields\"")
+        .ok_or_else(|| Cd1Error::BadTableDescription("no Fields".into()))?;
+    let mut depth = 0i32;
+    let mut close = None;
+    for (i, ch) in desc[marker..].char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(marker + i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close =
+        close.ok_or_else(|| Cd1Error::BadTableDescription("unterminated Fields".into()))?;
+    let after_marker = marker + "{\"Fields\"".len();
+    let mut lines: Vec<String> = desc[after_marker..close]
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with('{'))
+        .map(|l| l.trim_end_matches(',').to_string())
+        .collect();
+    lines.push(field_line(field));
+    let mut out = String::with_capacity(desc.len() + field_line(field).len() + 2);
+    out.push_str(&desc[..after_marker]);
+    out.push_str(",\n");
+    out.push_str(&lines.join(",\n"));
+    out.push('\n');
+    out.push_str(&desc[close..]);
+    Ok(out)
+}
+
+/// Rebuild the root object: keep chunk 0, lay the directory out from chunk 1,
+/// then place every description chain after it. Existing description bytes are
+/// copied verbatim, only their chunk offsets change.
+fn build_root_object(old_root: &[u8], locale: &[u8; 32], descriptions: &[Vec<u8>]) -> Vec<u8> {
+    let count = descriptions.len();
+    let dir_len = 36 + count * 4;
+    let dir_chunks = dir_len.div_ceil(BLOB_PAYLOAD);
+    let mut offsets = Vec::with_capacity(count);
+    let mut cursor = 1 + dir_chunks;
+    for d in descriptions {
+        offsets.push(cursor as i32);
+        cursor += d.len().div_ceil(BLOB_PAYLOAD).max(1);
+    }
+    let mut dir = Vec::with_capacity(dir_len);
+    dir.extend_from_slice(locale);
+    dir.extend_from_slice(&(count as i32).to_le_bytes());
+    for o in &offsets {
+        dir.extend_from_slice(&o.to_le_bytes());
+    }
+
+    let mut root = vec![0u8; BLOB_CHUNK];
+    if old_root.len() >= BLOB_CHUNK {
+        root[..BLOB_CHUNK].copy_from_slice(&old_root[..BLOB_CHUNK]);
+    }
+    write_blob_chain(&mut root, 1, &dir);
+    for (i, d) in descriptions.iter().enumerate() {
+        write_blob_chain(&mut root, offsets[i] as usize, d);
+    }
+    root
+}
+
 /// Inverse of [`decode_field`]: produce exactly `field.data_length` bytes,
 /// including the optional NULL prefix byte.
 fn encode_field(field: &Cd1Field, value: &Cd1Value) -> Result<Vec<u8>> {
@@ -945,15 +1562,29 @@ fn encode_field(field: &Cd1Field, value: &Cd1Value) -> Result<Vec<u8>> {
                     field.name, value
                 )));
             };
-            if bytes.len() > base.len() {
+            let payload = if field.is_variable_binary() {
+                if bytes.len() > field.length as usize || bytes.len() > base.len() - 2 {
+                    return Err(Cd1Error::BadValue(format!(
+                        "{}: {} bytes do not fit VB({})",
+                        field.name,
+                        bytes.len(),
+                        field.length
+                    )));
+                }
+                base[0..2].copy_from_slice(&(bytes.len() as u16).to_le_bytes());
+                &mut base[2..]
+            } else {
+                base
+            };
+            if bytes.len() > payload.len() {
                 return Err(Cd1Error::BadValue(format!(
                     "{}: {} bytes do not fit {}",
                     field.name,
                     bytes.len(),
-                    base.len()
+                    payload.len()
                 )));
             }
-            base[..bytes.len()].copy_from_slice(bytes);
+            payload[..bytes.len()].copy_from_slice(bytes);
         }
         FieldType::Bool => {
             let Cd1Value::Bool(b) = value else {
@@ -1109,7 +1740,26 @@ fn encode_bcd(value: f64, field: &Cd1Field) -> Result<Vec<u8>> {
 
 fn decode_field(field: &Cd1Field, buf: &[u8]) -> Result<Cd1Value> {
     match field.ftype {
-        FieldType::Binary => Ok(Cd1Value::Binary(buf.to_vec())),
+        FieldType::Binary => {
+            if field.is_variable_binary() {
+                if buf.len() < 2 {
+                    return Err(Cd1Error::Truncated);
+                }
+                let n = u16::from_le_bytes([buf[0], buf[1]]) as usize;
+                if n > field.length as usize || 2 + n > buf.len() {
+                    return Err(Cd1Error::BadValue(format!(
+                        "{}: bad VB length {} (max {}, slot {})",
+                        field.name,
+                        n,
+                        field.length,
+                        buf.len()
+                    )));
+                }
+                Ok(Cd1Value::Binary(buf[2..2 + n].to_vec()))
+            } else {
+                Ok(Cd1Value::Binary(buf.to_vec()))
+            }
+        }
         FieldType::Bool => Ok(Cd1Value::Bool(buf.first().copied().unwrap_or(0) != 0)),
         FieldType::Numeric => {
             let hex: String = buf.iter().map(|b| format!("{:02X}", b)).collect();
@@ -1313,6 +1963,73 @@ mod tests {
     }
 
     #[test]
+    fn parses_vb_field_layout() {
+        // Real shape from the accounting infobase's BINARYDATA table.
+        let desc = "{\"BINARYDATA\",0,\n{\"Fields\",\n{\"F_KEY\",\"VB\",0,16,0,\"CS\"},\n{\"F_OFF\",\"N\",0,18,0,\"CS\"},\n{\"F_DATA\",\"I\",0,0,0,\"CS\"}\n},\n{\"Indexes\"},\n{\"Recordlock\",\"0\"},\n{\"Files\",10,11,12}\n}";
+        let t = Cd1Table::parse(desc).unwrap();
+        assert_eq!(t.row_length, 37);
+        let key = t.field("F_KEY").unwrap();
+        assert_eq!(key.ftype, FieldType::Binary);
+        assert!(key.is_variable_binary());
+        assert_eq!((key.data_offset, key.data_length), (1, 18));
+        let off = t.field("F_OFF").unwrap();
+        assert!(!off.is_variable_binary());
+        assert_eq!((off.data_offset, off.data_length), (19, 10));
+        assert_eq!(t.field("F_DATA").unwrap().data_offset, 29);
+    }
+
+    #[test]
+    fn decodes_and_encodes_vb() {
+        let field = Cd1Field {
+            name: "F_KEY".into(),
+            ftype: FieldType::Binary,
+            null_exists: false,
+            length: 16,
+            precision: 0,
+            case_sensitive: true,
+            data_offset: 0,
+            data_length: 18,
+        };
+        // u16 length prefix 3, then three bytes, then padding.
+        let buf = [
+            0x03, 0x00, 0xAA, 0xBB, 0xCC, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        assert_eq!(
+            decode_field(&field, &buf).unwrap(),
+            Cd1Value::Binary(vec![0xAA, 0xBB, 0xCC])
+        );
+        // Empty value: prefix 0.
+        assert_eq!(
+            decode_field(&field, &[0u8; 18]).unwrap(),
+            Cd1Value::Binary(Vec::new())
+        );
+        // Prefix larger than the field's max length is rejected.
+        let mut bad = [0u8; 18];
+        bad[0] = 17;
+        assert!(decode_field(&field, &bad).is_err());
+
+        let encoded = encode_field(&field, &Cd1Value::Binary(vec![1, 2, 3])).unwrap();
+        assert_eq!(&encoded[..5], &[3, 0, 1, 2, 3]);
+        assert_eq!(
+            decode_field(&field, &encoded).unwrap(),
+            Cd1Value::Binary(vec![1, 2, 3])
+        );
+        assert!(encode_field(&field, &Cd1Value::Binary(vec![0; 17])).is_err());
+
+        // A fixed B(16) field is not treated as VB: no prefix is stripped.
+        let fixed = Cd1Field {
+            length: 16,
+            data_length: 16,
+            ..field.clone()
+        };
+        assert!(!fixed.is_variable_binary());
+        assert_eq!(
+            decode_field(&fixed, &[0x03, 0x00, 0xAA, 0xBB]).unwrap(),
+            Cd1Value::Binary(vec![0x03, 0x00, 0xAA, 0xBB])
+        );
+    }
+
+    #[test]
     fn encodes_values_back_to_field_bytes() {
         let num = Cd1Field {
             name: "N".into(),
@@ -1374,5 +2091,964 @@ mod tests {
             Cd1Value::Text("000000123".into())
         );
         assert!(encode_field(&text, &Cd1Value::Text("1234567890".into())).is_err());
+    }
+
+    // -- page reuse / space reclamation -------------------------------------
+
+    const TEST_PAGE: usize = 4096;
+
+    /// Table description with a 16-byte binary id and a 9-char text field
+    /// (row length 37), pointing `Files` at `data_page`.
+    fn describe_test_table(name: &str, data_page: u32) -> String {
+        format!(
+            "{{\"{}\",0,\n{{\"Fields\",\n{{\"_IDRREF\",\"B\",0,16,0,\"CS\"}},\n{{\"_NUMBER\",\"NVC\",0,9,0,\"CI\"}}\n}},\n{{\"Indexes\",\n{{\"_IDRREFIDX\",1,\n{{\"_IDRREF\",16}}\n}}\n}},\n{{\"Recordlock\",\"0\"}},\n{{\"Files\",{},0,0}}\n}}",
+            name, data_page
+        )
+    }
+
+    fn write_test_object_header(data: &mut [u8], page: u32, length: usize, pages: &[u32]) {
+        let base = page as usize * TEST_PAGE;
+        data[base] = 0x1C;
+        data[base + 1] = 0xFD;
+        data[base + 16..base + 24].copy_from_slice(&(length as u64).to_le_bytes());
+        for (i, p) in pages.iter().enumerate() {
+            let o = base + 24 + i * 4;
+            data[o..o + 4].copy_from_slice(&p.to_le_bytes());
+        }
+    }
+
+    /// Minimal valid `1Cv8.1CD` (4096-byte pages) with one empty data object
+    /// per table name.
+    fn build_test_file(table_names: &[&str]) -> Vec<u8> {
+        const PAGE: usize = TEST_PAGE;
+        let mut next = 3u32; // 0 header, 1 unused, 2 root object header
+        let data_pages: Vec<u32> = (0..table_names.len())
+            .map(|_| {
+                let p = next;
+                next += 1;
+                p
+            })
+            .collect();
+        let descriptions: Vec<String> = table_names
+            .iter()
+            .zip(&data_pages)
+            .map(|(name, &page)| describe_test_table(name, page))
+            .collect();
+
+        let dir_len = 36 + descriptions.len() * 4;
+        let dir_chunks = dir_len.div_ceil(250);
+        let mut offsets = Vec::new();
+        let mut chunk = 1 + dir_chunks;
+        for desc in &descriptions {
+            offsets.push(chunk as i32);
+            chunk += desc.len().div_ceil(250);
+        }
+        let mut directory = vec![0u8; dir_len];
+        directory[32..36].copy_from_slice(&(descriptions.len() as i32).to_le_bytes());
+        for (i, off) in offsets.iter().enumerate() {
+            directory[36 + i * 4..40 + i * 4].copy_from_slice(&off.to_le_bytes());
+        }
+        let mut root = vec![0u8; 256]; // chunk 0 unused: directory starts at chunk 1
+        root.resize(256 + dir_chunks * 256, 0);
+        for c in 0..dir_chunks {
+            let base = (1 + c) * 256;
+            let next_chunk = if c + 1 < dir_chunks {
+                (1 + c + 1) as u32
+            } else {
+                0
+            };
+            root[base..base + 4].copy_from_slice(&next_chunk.to_le_bytes());
+            let part = &directory[c * 250..((c + 1) * 250).min(directory.len())];
+            root[base + 4..base + 6].copy_from_slice(&(part.len() as i16).to_le_bytes());
+            root[base + 6..base + 6 + part.len()].copy_from_slice(part);
+        }
+        for desc in &descriptions {
+            let bytes = desc.as_bytes();
+            let chunks = bytes.len().div_ceil(250);
+            let start_chunk = root.len() / 256;
+            root.resize(root.len() + chunks * 256, 0);
+            for c in 0..chunks {
+                let base = (start_chunk + c) * 256;
+                let next_chunk = if c + 1 < chunks {
+                    (start_chunk + c + 1) as u32
+                } else {
+                    0
+                };
+                root[base..base + 4].copy_from_slice(&next_chunk.to_le_bytes());
+                let part = &bytes[c * 250..((c + 1) * 250).min(bytes.len())];
+                root[base + 4..base + 6].copy_from_slice(&(part.len() as i16).to_le_bytes());
+                root[base + 6..base + 6 + part.len()].copy_from_slice(part);
+            }
+        }
+        let root_pages_count = root.len().div_ceil(PAGE);
+        let root_data_pages: Vec<u32> = (0..root_pages_count).map(|i| next + i as u32).collect();
+        next += root_pages_count as u32;
+        let total = next as usize;
+        let mut data = vec![0u8; total * PAGE];
+        data[0..8].copy_from_slice(b"1CDBMSV8");
+        data[8..12].copy_from_slice(&[8, 3, 8, 0]);
+        data[12..16].copy_from_slice(&(total as u32).to_le_bytes());
+        data[20..24].copy_from_slice(&(PAGE as u32).to_le_bytes());
+        write_test_object_header(&mut data, 2, root.len(), &root_data_pages);
+        for (i, page) in root_data_pages.iter().enumerate() {
+            let start = i * PAGE;
+            let end = (start + PAGE).min(root.len());
+            let base = *page as usize * PAGE;
+            data[base..base + end - start].copy_from_slice(&root[start..end]);
+        }
+        for &page in &data_pages {
+            write_test_object_header(&mut data, page, 0, &[]);
+        }
+        data
+    }
+
+    fn open_test_file(table_names: &[&str]) -> Cd1File {
+        Cd1File::from_bytes(build_test_file(table_names)).unwrap()
+    }
+
+    fn test_table(file: &Cd1File, name: &str) -> Cd1Table {
+        file.table(name).unwrap_or_else(|| {
+            panic!(
+                "table {} in test file (have {:?})",
+                name,
+                file.tables.iter().map(|t| &t.name).collect::<Vec<_>>()
+            )
+        })
+        .clone()
+    }
+
+    fn test_rows(table: &Cd1Table, count: usize, seed: u8) -> Vec<Cd1Row> {
+        (0..count)
+            .map(|i| {
+                let mut bytes = vec![0u8; table.row_length];
+                for (j, b) in bytes.iter_mut().enumerate() {
+                    *b = seed.wrapping_add((i * 31 + j) as u8);
+                }
+                Cd1Row { bytes }
+            })
+            .collect()
+    }
+
+    fn row_bytes(rows: &[Cd1Row]) -> Vec<Vec<u8>> {
+        rows.iter().map(|r| r.bytes.clone()).collect()
+    }
+
+    fn header_free_count(w: &Cd1Writer) -> u32 {
+        u32::from_le_bytes(w.bytes()[0x10..0x14].try_into().unwrap())
+    }
+
+    fn marked_free_pages(w: &Cd1Writer) -> usize {
+        w.bytes()
+            .chunks_exact(w.page_size() as usize)
+            .filter(|p| p[0] == 0x1C && p[1] == 0xFF)
+            .count()
+    }
+
+    #[test]
+    fn repeated_saves_do_not_grow_the_file() {
+        let file = open_test_file(&["_T1"]);
+        let table = test_table(&file, "_T1");
+        let mut w = Cd1Writer::new(&file);
+        w.write_object(table.data_page, &vec![0xABu8; TEST_PAGE * 4 + 17])
+            .unwrap();
+        let small = vec![0xCDu8; TEST_PAGE + 3];
+        w.write_object(table.data_page, &small).unwrap();
+        let after_second = w.bytes().len();
+        w.write_object(table.data_page, &small).unwrap();
+        assert_eq!(after_second, w.bytes().len());
+        assert_eq!(w.read_object(table.data_page).unwrap(), small);
+    }
+
+    #[test]
+    fn reader_still_loads_all_tables_after_reuse() {
+        let file = open_test_file(&["_T1", "_T2"]);
+        let t1 = test_table(&file, "_T1");
+        let t2 = test_table(&file, "_T2");
+        let mut w = Cd1Writer::new(&file);
+        w.write_object(t1.data_page, &vec![1u8; TEST_PAGE * 2]).unwrap();
+        w.write_object(t2.data_page, &vec![2u8; TEST_PAGE * 3]).unwrap();
+        w.write_object(t1.data_page, &vec![3u8; 10]).unwrap();
+        w.write_object(t2.data_page, &vec![4u8; TEST_PAGE * 4]).unwrap();
+
+        let reloaded = Cd1File::from_bytes(w.bytes().to_vec()).unwrap();
+        assert_eq!(reloaded.tables.len(), 2);
+        assert!(reloaded.table("_T1").is_some());
+        assert!(reloaded.table("_T2").is_some());
+        assert_eq!(reloaded.read_object(t1.data_page).unwrap(), vec![3u8; 10]);
+        assert_eq!(
+            reloaded.read_object(t2.data_page).unwrap(),
+            vec![4u8; TEST_PAGE * 4]
+        );
+    }
+
+    #[test]
+    fn shrink_then_grow_reuses_pages() {
+        let file = open_test_file(&["_T1", "_T2"]);
+        let t1 = test_table(&file, "_T1");
+        let t2 = test_table(&file, "_T2");
+        let mut w = Cd1Writer::new(&file);
+        w.write_object(t1.data_page, &vec![1u8; TEST_PAGE * 5]).unwrap();
+        let grown = w.total_pages();
+        w.write_object(t1.data_page, &vec![2u8; TEST_PAGE]).unwrap();
+        w.write_object(t2.data_page, &vec![3u8; TEST_PAGE * 4]).unwrap();
+        assert_eq!(w.total_pages(), grown, "4 freed pages cover the growth");
+        assert_eq!(w.read_object(t2.data_page).unwrap(), vec![3u8; TEST_PAGE * 4]);
+    }
+
+    #[test]
+    fn free_list_persists_across_writer_instances() {
+        let file = open_test_file(&["_T1", "_T2"]);
+        let t1 = test_table(&file, "_T1");
+        let mut w1 = Cd1Writer::new(&file);
+        w1.write_object(t1.data_page, &vec![1u8; TEST_PAGE * 4]).unwrap();
+        w1.write_object(t1.data_page, &vec![2u8; TEST_PAGE]).unwrap();
+        assert_eq!(w1.free_page_count(), 3);
+
+        let reopened = Cd1File::from_bytes(w1.bytes().to_vec()).unwrap();
+        let t2 = test_table(&reopened, "_T2");
+        let mut w2 = Cd1Writer::new(&reopened);
+        assert_eq!(w2.free_page_count(), 3, "free pages recovered from the file");
+        let before = w2.total_pages();
+        w2.write_object(t2.data_page, &vec![9u8; TEST_PAGE * 3]).unwrap();
+        assert_eq!(w2.total_pages(), before, "growth came from the free list");
+        assert_eq!(w2.free_page_count(), 0);
+    }
+
+    #[test]
+    fn mixed_objects_share_the_free_list() {
+        let file = open_test_file(&["_T1", "_T2", "_T3"]);
+        let (t1, t2, t3) = (
+            test_table(&file, "_T1"),
+            test_table(&file, "_T2"),
+            test_table(&file, "_T3"),
+        );
+        let mut w = Cd1Writer::new(&file);
+        for t in [&t1, &t2, &t3] {
+            w.write_object(t.data_page, &vec![7u8; TEST_PAGE * 2]).unwrap();
+        }
+        let grown = w.total_pages();
+        w.write_object(t1.data_page, &vec![1u8; TEST_PAGE]).unwrap();
+        w.write_object(t3.data_page, &vec![3u8; TEST_PAGE]).unwrap();
+        w.write_object(t2.data_page, &vec![2u8; TEST_PAGE * 4]).unwrap();
+        assert_eq!(w.total_pages(), grown);
+        assert_eq!(w.read_object(t1.data_page).unwrap(), vec![1u8; TEST_PAGE]);
+        assert_eq!(w.read_object(t2.data_page).unwrap(), vec![2u8; TEST_PAGE * 4]);
+        assert_eq!(w.read_object(t3.data_page).unwrap(), vec![3u8; TEST_PAGE]);
+    }
+
+    #[test]
+    fn source_file_is_not_modified() {
+        let file = open_test_file(&["_T1"]);
+        let table = test_table(&file, "_T1");
+        let original = file.read_object(table.data_page).unwrap();
+        let mut w = Cd1Writer::new(&file);
+        w.write_object(table.data_page, &vec![5u8; TEST_PAGE * 3]).unwrap();
+        w.write_object(table.data_page, &vec![6u8; 1]).unwrap();
+        assert_eq!(file.read_object(table.data_page).unwrap(), original);
+    }
+
+    #[test]
+    fn reload_equals_expected_rows_after_shrink_and_grow() {
+        let file = open_test_file(&["_T1"]);
+        let table = test_table(&file, "_T1");
+        let mut w = Cd1Writer::new(&file);
+        w.write_table_rows(&table, &test_rows(&table, 20, 1)).unwrap();
+        w.write_table_rows(&table, &test_rows(&table, 5, 2)).unwrap();
+        let expected = test_rows(&table, 12, 3);
+        w.write_table_rows(&table, &expected).unwrap();
+
+        let reloaded = Cd1File::from_bytes(w.bytes().to_vec()).unwrap();
+        let table2 = reloaded.table("_T1").unwrap();
+        assert_eq!(row_bytes(&reloaded.table_rows(table2).unwrap()), row_bytes(&expected));
+    }
+
+    #[test]
+    fn header_free_count_matches_marked_pages() {
+        let file = open_test_file(&["_T1", "_T2"]);
+        let t1 = test_table(&file, "_T1");
+        let t2 = test_table(&file, "_T2");
+        let mut w = Cd1Writer::new(&file);
+        w.write_object(t1.data_page, &vec![1u8; TEST_PAGE * 4]).unwrap();
+        w.write_object(t1.data_page, &vec![2u8; TEST_PAGE]).unwrap();
+        let count = w.free_page_count();
+        assert_eq!(count, 3);
+        assert_eq!(marked_free_pages(&w), count);
+        assert_eq!(header_free_count(&w) as usize, count);
+
+        w.write_object(t2.data_page, &vec![3u8; TEST_PAGE * 2]).unwrap();
+        assert_eq!(w.free_page_count(), 1);
+        assert_eq!(marked_free_pages(&w), 1);
+        assert_eq!(header_free_count(&w), 1);
+    }
+
+    #[test]
+    fn shrinking_to_empty_releases_every_page() {
+        let file = open_test_file(&["_T1"]);
+        let table = test_table(&file, "_T1");
+        let mut w = Cd1Writer::new(&file);
+        w.write_object(table.data_page, &vec![1u8; TEST_PAGE * 3]).unwrap();
+        w.write_object(table.data_page, &[]).unwrap();
+        assert!(w.read_object(table.data_page).unwrap().is_empty());
+        assert!(w.free_page_count() >= 3);
+        assert_eq!(w.free_page_count(), marked_free_pages(&w));
+    }
+
+    #[test]
+    fn free_list_has_no_duplicate_pages() {
+        let file = open_test_file(&["_T1", "_T2"]);
+        let t1 = test_table(&file, "_T1");
+        let t2 = test_table(&file, "_T2");
+        let mut w = Cd1Writer::new(&file);
+        w.write_object(t1.data_page, &vec![1u8; TEST_PAGE * 3]).unwrap();
+        w.write_object(t2.data_page, &vec![2u8; TEST_PAGE * 3]).unwrap();
+        w.write_object(t1.data_page, &vec![3u8; TEST_PAGE]).unwrap();
+        w.write_object(t2.data_page, &vec![4u8; TEST_PAGE]).unwrap();
+        let mut pages = w.free_pages.clone();
+        assert_eq!(pages.len(), 4);
+        pages.sort_unstable();
+        pages.dedup();
+        assert_eq!(pages.len(), 4);
+    }
+
+    #[test]
+    fn real_infobase_rewrite_is_stable() {
+        // Optional: only runs where the demo infobase copy is available.
+        let path = std::path::Path::new(r"C:\Users\victor\Documents\InfoBaseClone\1Cv8.1CD");
+        if !path.exists() {
+            return;
+        }
+        let file = Cd1File::open(path).unwrap();
+        let mut w = Cd1Writer::new(&file);
+        let initial_free = w.free_page_count();
+        assert_eq!(
+            initial_free,
+            marked_free_pages(&w),
+            "the demo base has one marked free page"
+        );
+        // Smallest non-empty FAT level 0 data object keeps the test quick.
+        let target = file
+            .tables
+            .iter()
+            .filter_map(|t| match object_page_list(&file.data, file.page_size, t.data_page) {
+                Ok((0, len, _)) if len > 0 => Some((len, t.clone())),
+                _ => None,
+            })
+            .min_by_key(|(len, _)| *len)
+            .map(|(_, t)| t);
+        let Some(table) = target else { return };
+        let content = w.read_object(table.data_page).unwrap();
+        let pages_before = w.total_pages();
+        w.write_object(table.data_page, &content).unwrap();
+        w.write_object(table.data_page, &content).unwrap();
+        assert_eq!(w.total_pages(), pages_before);
+        assert_eq!(w.free_page_count(), initial_free);
+        let reloaded = Cd1File::from_bytes(w.bytes().to_vec()).unwrap();
+        assert_eq!(reloaded.tables.len(), file.tables.len());
+        assert_eq!(reloaded.read_object(table.data_page).unwrap(), content);
+    }
+
+    // -- creating tables ----------------------------------------------------
+
+    #[test]
+    fn create_table_appends_an_empty_table() {
+        let file = open_test_file(&["_T1"]);
+        let mut w = Cd1Writer::new(&file);
+        let created = w.create_table("_NEW").unwrap();
+        assert_eq!(created.name, "_NEW");
+        assert_eq!(created.row_length, 220);
+        assert_ne!(created.data_page, 0);
+        assert_ne!(created.blob_page, 0);
+        assert_eq!(created.index_page, 0);
+
+        let reloaded = Cd1File::from_bytes(w.bytes().to_vec()).unwrap();
+        assert_eq!(reloaded.tables.len(), 2);
+        let table = test_table(&reloaded, "_NEW");
+        assert!(reloaded.table_rows(&table).unwrap().is_empty());
+        assert!(reloaded.table("_T1").is_some());
+        assert_eq!(reloaded.read_object(table.data_page).unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn create_table_leaves_existing_tables_unchanged() {
+        let file = open_test_file(&["_T1", "_T2"]);
+        let (t1, t2) = (test_table(&file, "_T1"), test_table(&file, "_T2"));
+        let mut w = Cd1Writer::new(&file);
+        w.write_table_rows(&t1, &test_rows(&t1, 7, 1)).unwrap();
+        w.write_table_rows(&t2, &test_rows(&t2, 3, 2)).unwrap();
+        w.create_table("_NEW").unwrap();
+
+        let reloaded = Cd1File::from_bytes(w.bytes().to_vec()).unwrap();
+        let r1 = test_table(&reloaded, "_T1");
+        let r2 = test_table(&reloaded, "_T2");
+        assert_eq!(reloaded.table_rows(&r1).unwrap().len(), 7);
+        assert_eq!(reloaded.table_rows(&r2).unwrap().len(), 3);
+        assert_eq!(r1.row_length, t1.row_length);
+        assert_eq!(r2.row_length, t2.row_length);
+    }
+
+    #[test]
+    fn write_row_into_created_table_survives_reload() {
+        let file = open_test_file(&["_T1"]);
+        let mut w = Cd1Writer::new(&file);
+        let table = w.create_table("_NEW").unwrap();
+        w.write_row(&table, &[("_VALUE", Cd1Value::Text("hello".into()))])
+            .unwrap();
+        w.write_row(
+            &table,
+            &[
+                ("_VALUE", Cd1Value::Text("world".into())),
+                ("_MARKED", Cd1Value::Bool(true)),
+            ],
+        )
+        .unwrap();
+
+        let reloaded = Cd1File::from_bytes(w.bytes().to_vec()).unwrap();
+        let t = test_table(&reloaded, "_NEW");
+        let rows = reloaded.table_rows(&t).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            reloaded.value(&t, &rows[0], "_VALUE").unwrap(),
+            Cd1Value::Text("hello".into())
+        );
+        assert_eq!(
+            reloaded.value(&t, &rows[1], "_VALUE").unwrap(),
+            Cd1Value::Text("world".into())
+        );
+        assert_eq!(
+            reloaded.value(&t, &rows[1], "_MARKED").unwrap(),
+            Cd1Value::Bool(true)
+        );
+    }
+
+    #[test]
+    fn create_table_with_schema_uses_custom_fields_and_layout() {
+        let file = open_test_file(&["_T1"]);
+        let mut w = Cd1Writer::new(&file);
+        let specs = vec![
+            FieldSpec::new("_PERIOD", FieldType::DateTime, 0, 0),
+            FieldSpec::new("_ACTIVE", FieldType::Bool, 0, 0),
+            FieldSpec::new("_FLD1RREF", FieldType::Binary, 16, 0),
+            FieldSpec::new("_FLD2", FieldType::Numeric, 15, 2),
+            FieldSpec::new("_VALUE", FieldType::TextVar, 10, 0).nullable(true),
+        ];
+        let table = w.create_table_with_schema("_REG", &specs).unwrap();
+        assert_eq!(table.name, "_REG");
+        assert_eq!(table.fields.len(), 5);
+        assert_eq!(table.field("_FLD2").unwrap().ftype, FieldType::Numeric);
+        assert!(table.field("_VALUE").unwrap().null_exists);
+        // row state byte + DT(7) + L(1) + B(16) + N(15 -> 8) + nullable NVC(10)
+        assert_eq!(table.row_length, 1 + 7 + 1 + 16 + 8 + (1 + 10 * 2 + 2));
+
+        w.write_row(
+            &table,
+            &[
+                (
+                    "_PERIOD",
+                    Cd1Value::DateTime(DateTime {
+                        year: 2026,
+                        month: 12,
+                        day: 17,
+                        hour: 10,
+                        minute: 20,
+                        second: 30,
+                    }),
+                ),
+                ("_ACTIVE", Cd1Value::Bool(true)),
+                ("_FLD1RREF", Cd1Value::Binary(vec![7; 16])),
+                ("_FLD2", Cd1Value::Number(12.5)),
+                ("_VALUE", Cd1Value::Text("ok".into())),
+            ],
+        )
+        .unwrap();
+
+        let reloaded = Cd1File::from_bytes(w.bytes().to_vec()).unwrap();
+        let t = test_table(&reloaded, "_REG");
+        let rows = reloaded.table_rows(&t).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            reloaded.value(&t, &rows[0], "_FLD2").unwrap(),
+            Cd1Value::Number(12.5)
+        );
+        assert_eq!(
+            reloaded.value(&t, &rows[0], "_VALUE").unwrap(),
+            Cd1Value::Text("ok".into())
+        );
+        assert_eq!(
+            reloaded.value(&t, &rows[0], "_ACTIVE").unwrap(),
+            Cd1Value::Bool(true)
+        );
+    }
+
+    #[test]
+    fn create_table_with_schema_rejects_bad_fields_without_changes() {
+        let file = open_test_file(&["_T1"]);
+        let mut w = Cd1Writer::new(&file);
+        let duplicate = [
+            FieldSpec::new("_A", FieldType::Binary, 4, 0),
+            FieldSpec::new("_a", FieldType::Bool, 0, 0),
+        ];
+        assert!(w.create_table_with_schema("_X", &duplicate).is_err());
+        assert!(w
+            .create_table_with_schema("_X", &[FieldSpec::new("", FieldType::Bool, 0, 0)])
+            .is_err());
+        assert!(w
+            .create_table_with_schema(
+                "_X",
+                &[FieldSpec::new("bad\"name", FieldType::Bool, 0, 0)]
+            )
+            .is_err());
+        assert_eq!(w.bytes(), &file.data[..]);
+    }
+
+    #[test]
+    fn create_two_tables_with_distinct_objects() {
+        let file = open_test_file(&["_T1"]);
+        let mut w = Cd1Writer::new(&file);
+        let a = w.create_table("_A").unwrap();
+        let b = w.create_table("_B").unwrap();
+        assert_ne!(a.data_page, b.data_page);
+        assert_ne!(a.blob_page, b.blob_page);
+        assert_ne!(a.data_page, a.blob_page);
+
+        let reloaded = Cd1File::from_bytes(w.bytes().to_vec()).unwrap();
+        assert_eq!(reloaded.tables.len(), 3);
+        assert!(reloaded.table_rows(&test_table(&reloaded, "_A")).unwrap().is_empty());
+        assert!(reloaded.table_rows(&test_table(&reloaded, "_B")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn duplicate_table_name_is_rejected_without_changes() {
+        let file = open_test_file(&["_T1"]);
+        let mut w = Cd1Writer::new(&file);
+        let err = w.create_table("_T1").unwrap_err();
+        assert!(matches!(err, Cd1Error::BadValue(_)));
+        // Matching is case-insensitive, like Cd1File::table.
+        assert!(w.create_table("_t1").is_err());
+        assert_eq!(w.bytes(), &file.data[..]);
+    }
+
+    #[test]
+    fn invalid_table_names_are_rejected() {
+        let file = open_test_file(&["_T1"]);
+        let mut w = Cd1Writer::new(&file);
+        assert!(w.create_table("").is_err());
+        assert!(w.create_table("bad\"name").is_err());
+        assert!(w.create_table("bad\nname").is_err());
+        assert_eq!(w.bytes(), &file.data[..]);
+    }
+
+    #[test]
+    fn create_table_does_not_touch_the_source_file() {
+        let file = open_test_file(&["_T1"]);
+        let original = file.data.clone();
+        let tables_before = file.tables.len();
+        let mut w = Cd1Writer::new(&file);
+        w.create_table("_NEW").unwrap();
+        assert_eq!(file.data, original);
+        assert_eq!(file.tables.len(), tables_before);
+    }
+
+    #[test]
+    fn header_page_count_is_consistent_after_create_table() {
+        let file = open_test_file(&["_T1"]);
+        let mut w = Cd1Writer::new(&file);
+        w.create_table("_NEW").unwrap();
+        let total = w.total_pages();
+        let header = u32::from_le_bytes(w.bytes()[0x0C..0x10].try_into().unwrap());
+        assert_eq!(header, total);
+        assert_eq!(w.bytes().len(), total as usize * w.page_size() as usize);
+        // The root object and both new objects are readable from the header.
+        let reloaded = Cd1File::from_bytes(w.bytes().to_vec()).unwrap();
+        let t = test_table(&reloaded, "_NEW");
+        reloaded.read_object(t.data_page).unwrap();
+        reloaded.read_object(t.blob_page).unwrap();
+    }
+
+    #[test]
+    fn create_table_reuses_free_pages() {
+        let file = open_test_file(&["_T1"]);
+        let table = test_table(&file, "_T1");
+        let mut w = Cd1Writer::new(&file);
+        w.write_object(table.data_page, &vec![1u8; TEST_PAGE * 4])
+            .unwrap();
+        w.write_object(table.data_page, &vec![2u8; TEST_PAGE])
+            .unwrap();
+        assert_eq!(w.free_page_count(), 3);
+        let before = w.total_pages();
+        w.create_table("_NEW").unwrap();
+        assert_eq!(w.total_pages(), before, "new objects came from the free list");
+        assert_eq!(w.free_page_count(), 1);
+        assert_eq!(marked_free_pages(&w), 1);
+        assert_eq!(header_free_count(&w), 1);
+    }
+
+    #[test]
+    fn real_infobase_create_table_keeps_reader_working() {
+        // Optional: only runs where the demo infobase copy is available.
+        let path = std::path::Path::new(r"C:\Users\victor\Documents\InfoBaseClone\1Cv8.1CD");
+        if !path.exists() {
+            return;
+        }
+        let file = Cd1File::open(path).unwrap();
+        let before: Vec<String> = file.tables.iter().map(|t| t.name.clone()).collect();
+        let mut w = Cd1Writer::new(&file);
+        w.create_table("_AGENT_C_NEW_TABLE").unwrap();
+
+        let reloaded = Cd1File::from_bytes(w.bytes().to_vec()).unwrap();
+        assert_eq!(reloaded.tables.len(), before.len() + 1);
+        for name in &before {
+            assert!(reloaded.table(name).is_some(), "table {} disappeared", name);
+        }
+        let created = test_table(&reloaded, "_AGENT_C_NEW_TABLE");
+        assert!(reloaded.table_rows(&created).unwrap().is_empty());
+        // Every existing table still loads through the normal reader path.
+        for t in &reloaded.tables {
+            reloaded.table_rows(t).unwrap();
+        }
+    }
+
+    // -- adding fields to existing tables -----------------------------------
+
+    #[test]
+    fn add_field_appends_and_migrates_existing_rows() {
+        let file = open_test_file(&["_T1"]);
+        let table = test_table(&file, "_T1");
+        let mut w = Cd1Writer::new(&file);
+        w.write_row(&table, &[("_NUMBER", Cd1Value::Text("001".into()))])
+            .unwrap();
+        w.write_row(&table, &[("_NUMBER", Cd1Value::Text("002".into()))])
+            .unwrap();
+
+        let updated = w
+            .add_field("_T1", FieldSpec::new("_FLAG", FieldType::Bool, 0, 0))
+            .unwrap();
+        assert_eq!(updated.fields.len(), 3);
+        assert_eq!(updated.fields.last().unwrap().name, "_FLAG");
+        assert_eq!(updated.field("_FLAG").unwrap().data_offset, table.row_length);
+        assert_eq!(updated.row_length, table.row_length + 1);
+        // Existing offsets do not move.
+        for f in &table.fields {
+            assert_eq!(updated.field(&f.name).unwrap().data_offset, f.data_offset);
+        }
+
+        let reloaded = Cd1File::from_bytes(w.bytes().to_vec()).unwrap();
+        let t = test_table(&reloaded, "_T1");
+        assert_eq!(t.row_length, updated.row_length);
+        let rows = reloaded.table_rows(&t).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            reloaded.value(&t, &rows[0], "_NUMBER").unwrap(),
+            Cd1Value::Text("001".into())
+        );
+        assert_eq!(
+            reloaded.value(&t, &rows[1], "_NUMBER").unwrap(),
+            Cd1Value::Text("002".into())
+        );
+        assert_eq!(
+            reloaded.value(&t, &rows[0], "_FLAG").unwrap(),
+            Cd1Value::Bool(false)
+        );
+        // A binary default is the null reference.
+        assert_eq!(
+            reloaded.value(&t, &rows[0], "_IDRREF").unwrap(),
+            Cd1Value::Binary(vec![0; 16])
+        );
+    }
+
+    #[test]
+    fn add_field_defaults_and_new_values() {
+        let file = open_test_file(&["_T1"]);
+        let table = test_table(&file, "_T1");
+        let mut w = Cd1Writer::new(&file);
+        w.write_row(&table, &[("_NUMBER", Cd1Value::Text("A".into()))])
+            .unwrap();
+        let updated = w
+            .add_field(
+                "_T1",
+                FieldSpec::new("_NOTE", FieldType::TextVar, 5, 0).nullable(true),
+            )
+            .unwrap();
+        assert!(updated.field("_NOTE").unwrap().null_exists);
+        assert_eq!(updated.field("_NOTE").unwrap().data_length, 1 + 12);
+        assert_eq!(updated.row_length, table.row_length + 13);
+        // A live row can carry the new field.
+        w.write_row(&updated, &[("_NOTE", Cd1Value::Text("hi".into()))])
+            .unwrap();
+
+        let reloaded = Cd1File::from_bytes(w.bytes().to_vec()).unwrap();
+        let t = test_table(&reloaded, "_T1");
+        let rows = reloaded.table_rows(&t).unwrap();
+        assert_eq!(rows.len(), 2);
+        // Existing row: NULL default, other fields intact.
+        assert_eq!(reloaded.value(&t, &rows[0], "_NOTE").unwrap(), Cd1Value::Null);
+        assert_eq!(
+            reloaded.value(&t, &rows[0], "_NUMBER").unwrap(),
+            Cd1Value::Text("A".into())
+        );
+        assert_eq!(
+            reloaded.value(&t, &rows[1], "_NOTE").unwrap(),
+            Cd1Value::Text("hi".into())
+        );
+    }
+
+    #[test]
+    fn add_two_fields_sequentially() {
+        let file = open_test_file(&["_T1"]);
+        let table = test_table(&file, "_T1");
+        let mut w = Cd1Writer::new(&file);
+        let first = w
+            .add_field("_T1", FieldSpec::new("_A", FieldType::Bool, 0, 0))
+            .unwrap();
+        let second = w
+            .add_field("_T1", FieldSpec::new("_B", FieldType::Numeric, 5, 0))
+            .unwrap();
+        assert_eq!(first.row_length, table.row_length + 1);
+        assert_eq!(second.fields.len(), 4);
+        assert_eq!(second.field("_A").unwrap().data_offset, table.row_length);
+        assert_eq!(second.field("_B").unwrap().data_offset, table.row_length + 1);
+        assert_eq!(second.row_length, table.row_length + 1 + 3);
+
+        let reloaded = Cd1File::from_bytes(w.bytes().to_vec()).unwrap();
+        let t = test_table(&reloaded, "_T1");
+        assert_eq!(t.fields.len(), 4);
+        assert_eq!(t.row_length, second.row_length);
+    }
+
+    #[test]
+    fn add_field_leaves_other_tables_unchanged() {
+        let file = open_test_file(&["_T1", "_T2"]);
+        let t2 = test_table(&file, "_T2");
+        let mut w = Cd1Writer::new(&file);
+        w.write_row(&t2, &[("_NUMBER", Cd1Value::Text("keep".into()))])
+            .unwrap();
+        w.add_field("_T1", FieldSpec::new("_X", FieldType::Bool, 0, 0))
+            .unwrap();
+
+        let reloaded = Cd1File::from_bytes(w.bytes().to_vec()).unwrap();
+        let r2 = test_table(&reloaded, "_T2");
+        assert_eq!(r2.row_length, t2.row_length);
+        assert_eq!(
+            r2.fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+            vec!["_IDRREF", "_NUMBER"]
+        );
+        assert_eq!((r2.data_page, r2.blob_page, r2.index_page), (t2.data_page, t2.blob_page, t2.index_page));
+        let rows = reloaded.table_rows(&r2).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            reloaded.value(&r2, &rows[0], "_NUMBER").unwrap(),
+            Cd1Value::Text("keep".into())
+        );
+        assert!(test_table(&reloaded, "_T1").field("_X").is_some());
+    }
+
+    #[test]
+    fn add_field_rejects_duplicate_name() {
+        let file = open_test_file(&["_T1"]);
+        let mut w = Cd1Writer::new(&file);
+        // Field lookup is case-insensitive for duplicates.
+        let err = w
+            .add_field("_T1", FieldSpec::new("_number", FieldType::Bool, 0, 0))
+            .unwrap_err();
+        assert!(matches!(err, Cd1Error::BadValue(_)));
+        assert!(w
+            .add_field("_T1", FieldSpec::new("_NUMBER", FieldType::Bool, 0, 0))
+            .is_err());
+        assert_eq!(w.bytes(), &file.data[..]);
+    }
+
+    #[test]
+    fn add_field_rejects_invalid_type_and_name() {
+        let file = open_test_file(&["_T1"]);
+        let mut w = Cd1Writer::new(&file);
+        // RV is pinned to bytes 1..17 and cannot be added to existing data.
+        let err = w
+            .add_field("_T1", FieldSpec::new("_V", FieldType::Version, 0, 0))
+            .unwrap_err();
+        assert!(matches!(err, Cd1Error::BadValue(_)));
+        assert!(w
+            .add_field("_T1", FieldSpec::new("", FieldType::Bool, 0, 0))
+            .is_err());
+        assert!(w
+            .add_field("_T1", FieldSpec::new("bad\"name", FieldType::Bool, 0, 0))
+            .is_err());
+        assert_eq!(w.bytes(), &file.data[..]);
+    }
+
+    #[test]
+    fn add_field_rejects_unknown_table() {
+        let file = open_test_file(&["_T1"]);
+        let mut w = Cd1Writer::new(&file);
+        let err = w
+            .add_field("_NOPE", FieldSpec::new("_X", FieldType::Bool, 0, 0))
+            .unwrap_err();
+        assert!(matches!(err, Cd1Error::BadValue(_)));
+        assert_eq!(w.bytes(), &file.data[..]);
+    }
+
+    #[test]
+    fn add_field_does_not_touch_the_source_file() {
+        let file = open_test_file(&["_T1"]);
+        let original = file.data.clone();
+        let tables_before = file.tables.len();
+        let mut w = Cd1Writer::new(&file);
+        w.add_field("_T1", FieldSpec::new("_X", FieldType::Bool, 0, 0))
+            .unwrap();
+        assert_eq!(file.data, original);
+        assert_eq!(file.tables.len(), tables_before);
+    }
+
+    #[test]
+    fn add_field_keeps_header_and_object_chains_consistent() {
+        let file = open_test_file(&["_T1", "_T2"]);
+        let t2 = test_table(&file, "_T2");
+        let mut w = Cd1Writer::new(&file);
+        w.write_object(t2.data_page, &vec![9u8; TEST_PAGE * 2])
+            .unwrap();
+        w.write_object(t2.data_page, &vec![8u8; TEST_PAGE])
+            .unwrap();
+        w.add_field("_T1", FieldSpec::new("_X", FieldType::Bool, 0, 0))
+            .unwrap();
+        let header = u32::from_le_bytes(w.bytes()[0x0C..0x10].try_into().unwrap());
+        assert_eq!(header, w.total_pages());
+        assert_eq!(
+            w.bytes().len(),
+            w.total_pages() as usize * w.page_size() as usize
+        );
+        assert_eq!(header_free_count(&w), marked_free_pages(&w) as u32);
+        assert_eq!(w.free_page_count(), marked_free_pages(&w));
+        let reloaded = Cd1File::from_bytes(w.bytes().to_vec()).unwrap();
+        for t in &reloaded.tables {
+            reloaded.table_rows(t).unwrap();
+        }
+        assert_eq!(reloaded.read_object(t2.data_page).unwrap(), vec![8u8; TEST_PAGE]);
+    }
+
+    #[test]
+    fn add_field_keeps_empty_slots_empty() {
+        let file = open_test_file(&["_T1"]);
+        let table = test_table(&file, "_T1");
+        let mut w = Cd1Writer::new(&file);
+        for text in ["r0", "r1", "r2"] {
+            w.write_row(&table, &[("_NUMBER", Cd1Value::Text(text.into()))])
+                .unwrap();
+        }
+        let mut rows = w.table_rows(&table).unwrap();
+        rows[1].bytes.fill(0);
+        rows[1].bytes[0] = 1;
+        w.write_table_rows(&table, &rows).unwrap();
+
+        w.add_field("_T1", FieldSpec::new("_X", FieldType::Bool, 0, 0))
+            .unwrap();
+        let reloaded = Cd1File::from_bytes(w.bytes().to_vec()).unwrap();
+        let t = test_table(&reloaded, "_T1");
+        let rows = reloaded.table_rows(&t).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(rows[1].is_empty());
+        assert_eq!(rows[1].bytes.len(), t.row_length);
+        assert_eq!(
+            reloaded.value(&t, &rows[0], "_NUMBER").unwrap(),
+            Cd1Value::Text("r0".into())
+        );
+        assert_eq!(
+            reloaded.value(&t, &rows[2], "_NUMBER").unwrap(),
+            Cd1Value::Text("r2".into())
+        );
+    }
+
+    #[test]
+    fn add_field_with_version_field_keeps_fixed_slot() {
+        let file = open_test_file(&["_T1"]);
+        let mut w = Cd1Writer::new(&file);
+        let base = w
+            .create_table_with_schema(
+                "_DOC",
+                &[
+                    FieldSpec::new("_IDRREF", FieldType::Binary, 16, 0),
+                    FieldSpec::new("_VERSION", FieldType::Version, 0, 0),
+                    FieldSpec::new("_MARKED", FieldType::Bool, 0, 0),
+                ],
+            )
+            .unwrap();
+        assert_eq!(base.field("_VERSION").unwrap().data_offset, 1);
+        assert_eq!(base.field("_IDRREF").unwrap().data_offset, 17);
+        assert_eq!(base.row_length, 34);
+        w.write_row(
+            &base,
+            &[
+                ("_IDRREF", Cd1Value::Binary(vec![5; 16])),
+                ("_MARKED", Cd1Value::Bool(true)),
+            ],
+        )
+        .unwrap();
+
+        let updated = w
+            .add_field("_DOC", FieldSpec::new("_POSTED", FieldType::Bool, 0, 0))
+            .unwrap();
+        assert_eq!(updated.field("_VERSION").unwrap().data_offset, 1);
+        assert_eq!(updated.field("_MARKED").unwrap().data_offset, 33);
+        assert_eq!(updated.field("_POSTED").unwrap().data_offset, 34);
+        assert_eq!(updated.row_length, 35);
+
+        let reloaded = Cd1File::from_bytes(w.bytes().to_vec()).unwrap();
+        let t = test_table(&reloaded, "_DOC");
+        let rows = reloaded.table_rows(&t).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            reloaded.value(&t, &rows[0], "_MARKED").unwrap(),
+            Cd1Value::Bool(true)
+        );
+        assert_eq!(
+            reloaded.value(&t, &rows[0], "_IDRREF").unwrap(),
+            Cd1Value::Binary(vec![5; 16])
+        );
+        assert_eq!(
+            reloaded.value(&t, &rows[0], "_POSTED").unwrap(),
+            Cd1Value::Bool(false)
+        );
+    }
+
+    #[test]
+    fn real_infobase_add_field_keeps_reader_working() {
+        // Optional: only runs where the demo infobase copy is available.
+        let path = std::path::Path::new(r"C:\Users\victor\Documents\InfoBaseClone\1Cv8.1CD");
+        if !path.exists() {
+            return;
+        }
+        let file = Cd1File::open(path).unwrap();
+        let target = file
+            .tables
+            .iter()
+            .filter_map(|t| match object_page_list(&file.data, file.page_size, t.data_page) {
+                Ok((0, len, _)) if len > 0 => Some((len, t.clone())),
+                _ => None,
+            })
+            .min_by_key(|(len, _)| *len)
+            .map(|(_, t)| t);
+        let Some(table) = target else { return };
+        let old_rows = file.table_rows(&table).unwrap();
+        let Some(live) = old_rows.iter().position(|r| !r.is_empty()) else {
+            return;
+        };
+        let mut w = Cd1Writer::new(&file);
+        let updated = w
+            .add_field(
+                &table.name,
+                FieldSpec::new("_AGENT_A_EXTRA", FieldType::Bool, 0, 0),
+            )
+            .unwrap();
+        assert_eq!(updated.row_length, table.row_length + 1);
+
+        let reloaded = Cd1File::from_bytes(w.bytes().to_vec()).unwrap();
+        assert_eq!(reloaded.tables.len(), file.tables.len());
+        for t in &reloaded.tables {
+            reloaded.table_rows(t).unwrap();
+        }
+        let t = reloaded.table(&table.name).unwrap();
+        let rows = reloaded.table_rows(t).unwrap();
+        assert_eq!(rows.len(), old_rows.len());
+        assert_eq!(
+            reloaded.value(t, &rows[live], "_AGENT_A_EXTRA").unwrap(),
+            Cd1Value::Bool(false)
+        );
     }
 }

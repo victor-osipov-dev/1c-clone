@@ -4,9 +4,11 @@
 //! # Scope
 //!
 //! The model holds what the designer can currently edit: the configuration
-//! name/synonym and the catalogs and documents with their attributes, tabular
-//! sections, forms (and form elements) and object/form modules. Other metadata
-//! object kinds (registers, reports, enumerations...) are not modeled yet.
+//! name/synonym, the catalogs and documents with their attributes, tabular
+//! sections, forms (and form elements) and object/form modules, and the
+//! accumulation and information registers with their dimensions and
+//! resources. Other metadata object kinds (reports, enumerations...) are not
+//! modeled yet.
 //!
 //! # Text format
 //!
@@ -16,6 +18,7 @@
 //! synonym Клон 1С
 //! catalog Номенклатура
 //!   synonym Номенклатура
+//!   code_length 9
 //!   module &НаКлиенте\\nПроцедура Тест()\\nКонецПроцедуры
 //!   attribute Наименование
 //!     synonym Наименование
@@ -32,12 +35,29 @@
 //! document Заказы
 //!   synonym Заказы
 //!   posting true
+//!   number_length 9
+//!   number_auto true
+//!   number_periodicity none
 //!   tabular Товары
 //!     synonym Товары
 //!     attribute Номенклатура
 //!       synonym Номенклатура
 //!       type ref Номенклатура
 //!       required false
+//! accumulation_register ОстаткиТоваров
+//!   synonym Остатки товаров
+//!   kind balances
+//!   dimension Номенклатура
+//!     synonym Номенклатура
+//!     type ref Номенклатура
+//!     required false
+//!   resource Количество
+//!     synonym Количество
+//!     type number 15 0
+//!     required false
+//! information_register КурсыВалют
+//!   synonym Курсы валют
+//!   periodic true
 //! ```
 //!
 //! Indentation is cosmetic. The first content line is the header; every other
@@ -46,7 +66,17 @@
 //! and `\r` escapes. Blank lines and `#` comments are ignored. Order of
 //! objects, attributes, tabular sections, forms and form elements is preserved.
 //! Files saved before forms and modules existed still load: those sections are
-//! simply absent and default to empty.
+//! simply absent and default to empty. The same holds for the numbering lines
+//! (`code_length`, `number_length`, `number_auto`, `number_periodicity`): an
+//! old file without them loads with a length of 0 (platform default),
+//! automatic numbering off and non-periodic numbering.
+//!
+//! # Numbering
+//!
+//! `number_length`/`code_length` are digit/character counts, `0` meaning the
+//! platform default. `number_periodicity` uses the 1C numerator periodicity
+//! values: `none` (`Непериодический`), `year` (`Год`), `quarter` (`Квартал`),
+//! `month` (`Месяц`) and `day` (`День`).
 
 use std::fmt;
 use std::path::Path;
@@ -175,6 +205,39 @@ pub struct CatalogDef {
     pub attributes: Vec<AttrDef>,
     pub tabular_sections: Vec<TabularDef>,
     pub forms: Vec<FormDef>,
+    /// Code length in characters; `0` means the platform default.
+    ///
+    /// `meta::MetadataObject` has a single `number_length` field shared by all
+    /// object kinds, so for a catalog it carries the code length and is
+    /// imported/exported through this field.
+    pub code_length: usize,
+}
+
+/// Periodicity of document numbering.
+///
+/// Mirrors 1C's numerator periodicity; the designer text format uses the
+/// tokens in parentheses:
+///
+/// | 1C value          | text       |
+/// |-------------------|------------|
+/// | `Непериодический` | `none`     |
+/// | `Год`             | `year`     |
+/// | `Квартал`         | `quarter`  |
+/// | `Месяц`           | `month`    |
+/// | `День`            | `day`      |
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NumberPeriodicity {
+    /// No period in the number (1C `Непериодический`).
+    #[default]
+    NonPeriodic,
+    /// Number restarts every year (1C `Год`).
+    Year,
+    /// Number restarts every quarter (1C `Квартал`).
+    Quarter,
+    /// Number restarts every month (1C `Месяц`).
+    Month,
+    /// Number restarts every day (1C `День`).
+    Day,
 }
 
 /// Document definition in the editable model.
@@ -189,15 +252,88 @@ pub struct DocumentDef {
     pub forms: Vec<FormDef>,
     /// Posting is allowed for this document.
     pub posting: bool,
+    /// Number length in digits; `0` means the platform default.
+    pub number_length: usize,
+    /// Numbers are assigned automatically on write.
+    pub number_auto: bool,
+    /// Periodicity of the numbering.
+    pub number_periodicity: NumberPeriodicity,
 }
 
-/// Editable configuration: name, synonym and the catalog/document collections.
+/// Largest accepted code/number length (`0` means the platform default).
+///
+/// This is a sanity bound for the editing API and the text parser, not a 1C
+/// limit: the real infobase may store a wider number field.
+pub const MAX_NUMBER_LENGTH: usize = 32;
+
+/// Kind of an accumulation register.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccKind {
+    /// Remains ("balances"): keeps the current balance of the resources.
+    Balances,
+    /// Turnovers: keeps only movements for a period.
+    Turnovers,
+}
+
+/// Accumulation register definition in the editable model.
+///
+/// `dimensions` identify a record and `resources` hold the accumulated values.
+/// The register's forms, module and tabular sections are not modeled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccumulationRegisterDef {
+    pub name: String,
+    pub synonym: String,
+    pub kind: AccKind,
+    pub dimensions: Vec<AttrDef>,
+    pub resources: Vec<AttrDef>,
+}
+
+impl AccumulationRegisterDef {
+    pub fn new(name: impl Into<String>, synonym: impl Into<String>, kind: AccKind) -> Self {
+        AccumulationRegisterDef {
+            name: name.into(),
+            synonym: synonym.into(),
+            kind,
+            dimensions: Vec::new(),
+            resources: Vec::new(),
+        }
+    }
+}
+
+/// Information register definition in the editable model.
+///
+/// A periodic register exposes the standard `Период` field; `periodic` keeps
+/// that flag. Forms, module and tabular sections are not modeled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InformationRegisterDef {
+    pub name: String,
+    pub synonym: String,
+    pub periodic: bool,
+    pub dimensions: Vec<AttrDef>,
+    pub resources: Vec<AttrDef>,
+}
+
+impl InformationRegisterDef {
+    pub fn new(name: impl Into<String>, synonym: impl Into<String>, periodic: bool) -> Self {
+        InformationRegisterDef {
+            name: name.into(),
+            synonym: synonym.into(),
+            periodic,
+            dimensions: Vec::new(),
+            resources: Vec::new(),
+        }
+    }
+}
+
+/// Editable configuration: name, synonym and the object collections.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConfigModel {
     pub name: String,
     pub synonym: String,
     pub catalogs: Vec<CatalogDef>,
     pub documents: Vec<DocumentDef>,
+    pub accumulation_registers: Vec<AccumulationRegisterDef>,
+    pub information_registers: Vec<InformationRegisterDef>,
 }
 
 /// Which object an attribute-editing call addresses.
@@ -216,12 +352,32 @@ impl ObjectRef {
     }
 }
 
+/// Which register a dimension/resource-editing call addresses.
+///
+/// Registers are separate from [`ObjectRef`] because they have their own
+/// collections and no forms, modules or tabular sections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegisterRef {
+    Accumulation(String),
+    Information(String),
+}
+
+impl RegisterRef {
+    pub fn accumulation(name: impl Into<String>) -> Self {
+        RegisterRef::Accumulation(name.into())
+    }
+    pub fn information(name: impl Into<String>) -> Self {
+        RegisterRef::Information(name.into())
+    }
+}
+
 /// Errors of the editing API.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelError {
     EmptyName,
     DuplicateName { kind: &'static str, name: String },
     NotFound { kind: &'static str, name: String },
+    InvalidValue { field: &'static str, value: String },
 }
 
 impl ModelError {
@@ -247,6 +403,9 @@ impl fmt::Display for ModelError {
                 write!(f, "duplicate {} name '{}'", kind, name)
             }
             ModelError::NotFound { kind, name } => write!(f, "{} '{}' not found", kind, name),
+            ModelError::InvalidValue { field, value } => {
+                write!(f, "invalid {} '{}'", field, value)
+            }
         }
     }
 }
@@ -302,9 +461,45 @@ impl ObjectDef for DocumentDef {
     }
 }
 
+/// Dimension/resource access shared by the two register kinds.
+trait RegisterFields {
+    fn fields_mut(&mut self) -> (&mut Vec<AttrDef>, &mut Vec<AttrDef>);
+}
+
+impl RegisterFields for AccumulationRegisterDef {
+    fn fields_mut(&mut self) -> (&mut Vec<AttrDef>, &mut Vec<AttrDef>) {
+        (&mut self.dimensions, &mut self.resources)
+    }
+}
+
+impl RegisterFields for InformationRegisterDef {
+    fn fields_mut(&mut self) -> (&mut Vec<AttrDef>, &mut Vec<AttrDef>) {
+        (&mut self.dimensions, &mut self.resources)
+    }
+}
+
+fn register_field_kind(resource: bool) -> &'static str {
+    if resource {
+        "resource"
+    } else {
+        "dimension"
+    }
+}
+
 fn check_name(name: &str) -> Result<(), ModelError> {
     if name.trim().is_empty() {
         Err(ModelError::EmptyName)
+    } else {
+        Ok(())
+    }
+}
+
+fn check_number_length(field: &'static str, length: usize) -> Result<(), ModelError> {
+    if length > MAX_NUMBER_LENGTH {
+        Err(ModelError::InvalidValue {
+            field,
+            value: length.to_string(),
+        })
     } else {
         Ok(())
     }
@@ -327,6 +522,17 @@ fn find_attr_mut<'a>(attrs: &'a mut [AttrDef], name: &str) -> Result<&'a mut Att
         .iter_mut()
         .find(|a| a.name == name)
         .ok_or_else(|| ModelError::not_found("attribute", name))
+}
+
+fn find_field_mut<'a>(
+    fields: &'a mut [AttrDef],
+    name: &str,
+    kind: &'static str,
+) -> Result<&'a mut AttrDef, ModelError> {
+    fields
+        .iter_mut()
+        .find(|a| a.name == name)
+        .ok_or_else(|| ModelError::not_found(kind, name))
 }
 
 fn find_tabular_mut<'a>(
@@ -376,6 +582,34 @@ impl ConfigModel {
         self.documents.iter().find(|d| d.name == name)
     }
 
+    pub fn accumulation_register(&self, name: &str) -> Option<&AccumulationRegisterDef> {
+        self.accumulation_registers.iter().find(|r| r.name == name)
+    }
+
+    pub fn information_register(&self, name: &str) -> Option<&InformationRegisterDef> {
+        self.information_registers.iter().find(|r| r.name == name)
+    }
+
+    fn register_mut(
+        &mut self,
+        register: &RegisterRef,
+    ) -> Result<&mut dyn RegisterFields, ModelError> {
+        match register {
+            RegisterRef::Accumulation(name) => self
+                .accumulation_registers
+                .iter_mut()
+                .find(|r| &r.name == name)
+                .map(|r| r as &mut dyn RegisterFields)
+                .ok_or_else(|| ModelError::not_found("accumulation register", name)),
+            RegisterRef::Information(name) => self
+                .information_registers
+                .iter_mut()
+                .find(|r| &r.name == name)
+                .map(|r| r as &mut dyn RegisterFields)
+                .ok_or_else(|| ModelError::not_found("information register", name)),
+        }
+    }
+
     fn object_mut(&mut self, object: &ObjectRef) -> Result<&mut dyn ObjectDef, ModelError> {
         match object {
             ObjectRef::Catalog(name) => self
@@ -410,6 +644,7 @@ impl ConfigModel {
             attributes: Vec::new(),
             tabular_sections: Vec::new(),
             forms: Vec::new(),
+            code_length: 0,
         });
         Ok(())
     }
@@ -464,6 +699,9 @@ impl ConfigModel {
             tabular_sections: Vec::new(),
             forms: Vec::new(),
             posting: false,
+            number_length: 0,
+            number_auto: false,
+            number_periodicity: NumberPeriodicity::NonPeriodic,
         });
         Ok(())
     }
@@ -508,6 +746,68 @@ impl ConfigModel {
         Ok(())
     }
 
+    /// Set the number length of a document (`0` = platform default).
+    pub fn set_document_number_length(
+        &mut self,
+        name: &str,
+        length: usize,
+    ) -> Result<(), ModelError> {
+        check_number_length("number length", length)?;
+        let doc = self
+            .documents
+            .iter_mut()
+            .find(|d| d.name == name)
+            .ok_or_else(|| ModelError::not_found("document", name))?;
+        doc.number_length = length;
+        Ok(())
+    }
+
+    /// Set whether a document is numbered automatically on write.
+    pub fn set_document_number_auto(
+        &mut self,
+        name: &str,
+        auto: bool,
+    ) -> Result<(), ModelError> {
+        let doc = self
+            .documents
+            .iter_mut()
+            .find(|d| d.name == name)
+            .ok_or_else(|| ModelError::not_found("document", name))?;
+        doc.number_auto = auto;
+        Ok(())
+    }
+
+    /// Set the numbering periodicity of a document.
+    pub fn set_document_number_periodicity(
+        &mut self,
+        name: &str,
+        periodicity: NumberPeriodicity,
+    ) -> Result<(), ModelError> {
+        let doc = self
+            .documents
+            .iter_mut()
+            .find(|d| d.name == name)
+            .ok_or_else(|| ModelError::not_found("document", name))?;
+        doc.number_periodicity = periodicity;
+        Ok(())
+    }
+
+    /// Set the code length of a catalog (`0` = platform default).
+    pub fn set_catalog_code_length(
+        &mut self,
+        name: &str,
+        length: usize,
+    ) -> Result<(), ModelError> {
+        check_number_length("code length", length)?;
+        let catalog = self
+            .catalogs
+            .iter_mut()
+            .find(|c| c.name == name)
+            .ok_or_else(|| ModelError::not_found("catalog", name))?;
+        catalog.code_length = length;
+        Ok(())
+    }
+
     /// Rewrite `Ref { to: old }` to `new` in all attributes of all objects and
     /// tabular sections.
     fn rename_refs(&mut self, old: &str, new: &str) {
@@ -532,6 +832,300 @@ impl ConfigModel {
                 rewrite(&mut section.attributes, old, new);
             }
         }
+        for register in &mut self.accumulation_registers {
+            rewrite(&mut register.dimensions, old, new);
+            rewrite(&mut register.resources, old, new);
+        }
+        for register in &mut self.information_registers {
+            rewrite(&mut register.dimensions, old, new);
+            rewrite(&mut register.resources, old, new);
+        }
+    }
+
+    // -- registers ----------------------------------------------------------
+
+    pub fn add_accumulation_register(
+        &mut self,
+        name: impl Into<String>,
+        synonym: impl Into<String>,
+        kind: AccKind,
+    ) -> Result<(), ModelError> {
+        let name = name.into();
+        check_name(&name)?;
+        ensure_unique(
+            self.accumulation_registers.iter().map(|r| r.name.as_str()),
+            &name,
+            "accumulation register",
+        )?;
+        self.accumulation_registers
+            .push(AccumulationRegisterDef::new(name, synonym, kind));
+        Ok(())
+    }
+
+    pub fn remove_accumulation_register(&mut self, name: &str) -> Result<(), ModelError> {
+        let pos = self
+            .accumulation_registers
+            .iter()
+            .position(|r| r.name == name)
+            .ok_or_else(|| ModelError::not_found("accumulation register", name))?;
+        self.accumulation_registers.remove(pos);
+        Ok(())
+    }
+
+    /// Rename an accumulation register and update every `Ref` pointing to it.
+    pub fn rename_accumulation_register(
+        &mut self,
+        old: &str,
+        new: &str,
+    ) -> Result<(), ModelError> {
+        check_name(new)?;
+        let pos = self
+            .accumulation_registers
+            .iter()
+            .position(|r| r.name == old)
+            .ok_or_else(|| ModelError::not_found("accumulation register", old))?;
+        if old != new {
+            ensure_unique(
+                self.accumulation_registers.iter().map(|r| r.name.as_str()),
+                new,
+                "accumulation register",
+            )?;
+        }
+        self.accumulation_registers[pos].name = new.to_string();
+        self.rename_refs(old, new);
+        Ok(())
+    }
+
+    pub fn set_accumulation_register_kind(
+        &mut self,
+        name: &str,
+        kind: AccKind,
+    ) -> Result<(), ModelError> {
+        let register = self
+            .accumulation_registers
+            .iter_mut()
+            .find(|r| r.name == name)
+            .ok_or_else(|| ModelError::not_found("accumulation register", name))?;
+        register.kind = kind;
+        Ok(())
+    }
+
+    pub fn add_information_register(
+        &mut self,
+        name: impl Into<String>,
+        synonym: impl Into<String>,
+        periodic: bool,
+    ) -> Result<(), ModelError> {
+        let name = name.into();
+        check_name(&name)?;
+        ensure_unique(
+            self.information_registers.iter().map(|r| r.name.as_str()),
+            &name,
+            "information register",
+        )?;
+        self.information_registers
+            .push(InformationRegisterDef::new(name, synonym, periodic));
+        Ok(())
+    }
+
+    pub fn remove_information_register(&mut self, name: &str) -> Result<(), ModelError> {
+        let pos = self
+            .information_registers
+            .iter()
+            .position(|r| r.name == name)
+            .ok_or_else(|| ModelError::not_found("information register", name))?;
+        self.information_registers.remove(pos);
+        Ok(())
+    }
+
+    /// Rename an information register and update every `Ref` pointing to it.
+    pub fn rename_information_register(&mut self, old: &str, new: &str) -> Result<(), ModelError> {
+        check_name(new)?;
+        let pos = self
+            .information_registers
+            .iter()
+            .position(|r| r.name == old)
+            .ok_or_else(|| ModelError::not_found("information register", old))?;
+        if old != new {
+            ensure_unique(
+                self.information_registers.iter().map(|r| r.name.as_str()),
+                new,
+                "information register",
+            )?;
+        }
+        self.information_registers[pos].name = new.to_string();
+        self.rename_refs(old, new);
+        Ok(())
+    }
+
+    pub fn set_information_register_periodic(
+        &mut self,
+        name: &str,
+        periodic: bool,
+    ) -> Result<(), ModelError> {
+        let register = self
+            .information_registers
+            .iter_mut()
+            .find(|r| r.name == name)
+            .ok_or_else(|| ModelError::not_found("information register", name))?;
+        register.periodic = periodic;
+        Ok(())
+    }
+
+    // Dimensions and resources share the register's field namespace, so a name
+    // must be unique across both collections (as 1C requires for record fields).
+
+    pub fn add_register_dimension(
+        &mut self,
+        register: &RegisterRef,
+        dimension: AttrDef,
+    ) -> Result<(), ModelError> {
+        self.add_register_field(register, dimension, false)
+    }
+
+    pub fn add_register_resource(
+        &mut self,
+        register: &RegisterRef,
+        resource: AttrDef,
+    ) -> Result<(), ModelError> {
+        self.add_register_field(register, resource, true)
+    }
+
+    pub fn remove_register_dimension(
+        &mut self,
+        register: &RegisterRef,
+        name: &str,
+    ) -> Result<(), ModelError> {
+        self.remove_register_field(register, name, false)
+    }
+
+    pub fn remove_register_resource(
+        &mut self,
+        register: &RegisterRef,
+        name: &str,
+    ) -> Result<(), ModelError> {
+        self.remove_register_field(register, name, true)
+    }
+
+    pub fn rename_register_dimension(
+        &mut self,
+        register: &RegisterRef,
+        old: &str,
+        new: &str,
+    ) -> Result<(), ModelError> {
+        self.rename_register_field(register, old, new, false)
+    }
+
+    pub fn rename_register_resource(
+        &mut self,
+        register: &RegisterRef,
+        old: &str,
+        new: &str,
+    ) -> Result<(), ModelError> {
+        self.rename_register_field(register, old, new, true)
+    }
+
+    pub fn set_register_dimension_type(
+        &mut self,
+        register: &RegisterRef,
+        name: &str,
+        ty: TypeDef,
+    ) -> Result<(), ModelError> {
+        self.set_register_field_type(register, name, ty, false)
+    }
+
+    pub fn set_register_resource_type(
+        &mut self,
+        register: &RegisterRef,
+        name: &str,
+        ty: TypeDef,
+    ) -> Result<(), ModelError> {
+        self.set_register_field_type(register, name, ty, true)
+    }
+
+    fn add_register_field(
+        &mut self,
+        register: &RegisterRef,
+        field: AttrDef,
+        resource: bool,
+    ) -> Result<(), ModelError> {
+        check_name(&field.name)?;
+        let kind = register_field_kind(resource);
+        let reg = self.register_mut(register)?;
+        let (dimensions, resources) = reg.fields_mut();
+        ensure_unique(
+            dimensions
+                .iter()
+                .chain(resources.iter())
+                .map(|a| a.name.as_str()),
+            &field.name,
+            kind,
+        )?;
+        if resource {
+            resources.push(field);
+        } else {
+            dimensions.push(field);
+        }
+        Ok(())
+    }
+
+    fn remove_register_field(
+        &mut self,
+        register: &RegisterRef,
+        name: &str,
+        resource: bool,
+    ) -> Result<(), ModelError> {
+        let kind = register_field_kind(resource);
+        let reg = self.register_mut(register)?;
+        let (dimensions, resources) = reg.fields_mut();
+        let fields = if resource { resources } else { dimensions };
+        let pos = fields
+            .iter()
+            .position(|a| a.name == name)
+            .ok_or_else(|| ModelError::not_found(kind, name))?;
+        fields.remove(pos);
+        Ok(())
+    }
+
+    fn rename_register_field(
+        &mut self,
+        register: &RegisterRef,
+        old: &str,
+        new: &str,
+        resource: bool,
+    ) -> Result<(), ModelError> {
+        check_name(new)?;
+        let kind = register_field_kind(resource);
+        let reg = self.register_mut(register)?;
+        let (dimensions, resources) = reg.fields_mut();
+        if old != new {
+            ensure_unique(
+                dimensions
+                    .iter()
+                    .chain(resources.iter())
+                    .map(|a| a.name.as_str()),
+                new,
+                kind,
+            )?;
+        }
+        let fields = if resource { resources } else { dimensions };
+        find_field_mut(fields, old, kind)?.name = new.to_string();
+        Ok(())
+    }
+
+    fn set_register_field_type(
+        &mut self,
+        register: &RegisterRef,
+        name: &str,
+        ty: TypeDef,
+        resource: bool,
+    ) -> Result<(), ModelError> {
+        let kind = register_field_kind(resource);
+        let reg = self.register_mut(register)?;
+        let (dimensions, resources) = reg.fields_mut();
+        let fields = if resource { resources } else { dimensions };
+        find_field_mut(fields, name, kind)?.ty = ty;
+        Ok(())
     }
 
     // -- attributes ---------------------------------------------------------
@@ -893,11 +1487,18 @@ impl ConfigModel {
 
     /// Import the real or demo configuration into the editable model.
     ///
-    /// Only catalogs and documents are imported; other object kinds are
-    /// dropped. Object modules and forms are imported. Within an object the
-    /// following `meta` fields are dropped: attribute `role`, `number_length`,
-    /// `number_auto`, `periodic`, and string lengths / number lengths (see
-    /// [`TypeDef`]). `meta::FormMeta` only carries a form name and kind, so an
+    /// Catalogs, documents, accumulation registers and information registers
+    /// are imported; other object kinds are dropped. Object modules and forms
+    /// are imported. Register attributes become dimensions/resources (see
+    /// [`register_fields_from_meta`]); an accumulation register's kind cannot be
+    /// recovered and defaults to [`AccKind::Balances`], and register forms,
+    /// modules and tabular sections are dropped. Document `number_length` and
+    /// `number_auto` and catalog `number_length` (as the code length) are kept;
+    /// the numbering periodicity is not in `meta` and defaults to
+    /// [`NumberPeriodicity::NonPeriodic`]. Within an object the following
+    /// `meta` fields are dropped: attribute `role`, `periodic`, and string
+    /// lengths / number lengths (see [`TypeDef`]). `meta::FormMeta` only
+    /// carries a form name and kind, so an
     /// imported form gets an empty synonym, module and element list; the
     /// configuration `version` and `subsystems` are not modeled either.
     pub fn from_configuration(config: &meta::Configuration) -> ConfigModel {
@@ -918,6 +1519,7 @@ impl ConfigModel {
                     attributes,
                     tabular_sections,
                     forms,
+                    code_length: object.number_length as usize,
                 }),
                 ObjectKind::Document => model.documents.push(DocumentDef {
                     name: object.name.clone(),
@@ -927,7 +1529,33 @@ impl ConfigModel {
                     tabular_sections,
                     forms,
                     posting: object.posting,
+                    number_length: object.number_length as usize,
+                    number_auto: object.number_auto,
+                    // `meta::MetadataObject` has no numbering periodicity.
+                    number_periodicity: NumberPeriodicity::NonPeriodic,
                 }),
+                ObjectKind::AccumulationRegister => {
+                    let (dimensions, resources) = register_fields_from_meta(&object.attributes);
+                    model.accumulation_registers.push(AccumulationRegisterDef {
+                        name: object.name.clone(),
+                        synonym: object.synonym.clone(),
+                        // `meta::MetadataObject` has no accumulation kind, so
+                        // the original Balances/Turnovers setting is lost.
+                        kind: AccKind::Balances,
+                        dimensions,
+                        resources,
+                    });
+                }
+                ObjectKind::InformationRegister => {
+                    let (dimensions, resources) = register_fields_from_meta(&object.attributes);
+                    model.information_registers.push(InformationRegisterDef {
+                        name: object.name.clone(),
+                        synonym: object.synonym.clone(),
+                        periodic: object.periodic,
+                        dimensions,
+                        resources,
+                    });
+                }
                 _ => {}
             }
         }
@@ -936,10 +1564,16 @@ impl ConfigModel {
 
     /// Export the editable model to `meta::Configuration` (best effort).
     ///
-    /// Catalogs are emitted before documents, so the original interleaved
-    /// object order of an imported configuration is not restored. `version`
+    /// Catalogs are emitted before documents, then accumulation and
+    /// information registers, so the original interleaved object order of an
+    /// imported configuration is not restored. Register dimensions are emitted
+    /// before resources with explicit roles, losing their original
+    /// interleaving; the accumulation kind is dropped because
+    /// `meta::MetadataObject` has no field for it. `version`
     /// and `subsystems` are empty, and object flags other than document
-    /// `posting` are reset to their defaults. Object modules and form names and
+    /// `posting`, `number_length`, `number_auto` and catalog `code_length`
+    /// (exported as `number_length`) are reset to their defaults. Object
+    /// modules and form names and
     /// kinds are exported; a form's synonym, module and elements cannot
     /// round-trip because `meta::FormMeta` has no fields for them, and
     /// [`FormKind::Other`] is mapped to the closest standard kind by name.
@@ -959,7 +1593,7 @@ impl ConfigModel {
                 forms: catalog.forms.iter().map(form_to_meta).collect(),
                 module: catalog.module.clone(),
                 posting: false,
-                number_length: 0,
+                number_length: catalog.code_length as u32,
                 number_auto: false,
                 periodic: false,
             });
@@ -978,9 +1612,40 @@ impl ConfigModel {
                 forms: document.forms.iter().map(form_to_meta).collect(),
                 module: document.module.clone(),
                 posting: document.posting,
+                number_length: document.number_length as u32,
+                number_auto: document.number_auto,
+                periodic: false,
+            });
+        }
+        for register in &self.accumulation_registers {
+            objects.push(meta::MetadataObject {
+                name: register.name.clone(),
+                synonym: register.synonym.clone(),
+                kind: ObjectKind::AccumulationRegister,
+                attributes: register_attributes_to_meta(&register.dimensions, &register.resources),
+                tabular_sections: Vec::new(),
+                forms: Vec::new(),
+                module: String::new(),
+                posting: false,
                 number_length: 0,
                 number_auto: false,
+                // The accumulation kind cannot be represented.
                 periodic: false,
+            });
+        }
+        for register in &self.information_registers {
+            objects.push(meta::MetadataObject {
+                name: register.name.clone(),
+                synonym: register.synonym.clone(),
+                kind: ObjectKind::InformationRegister,
+                attributes: register_attributes_to_meta(&register.dimensions, &register.resources),
+                tabular_sections: Vec::new(),
+                forms: Vec::new(),
+                module: String::new(),
+                posting: false,
+                number_length: 0,
+                number_auto: false,
+                periodic: register.periodic,
             });
         }
         meta::Configuration {
@@ -1004,6 +1669,7 @@ impl ConfigModel {
         for catalog in &self.catalogs {
             out.push_str(&format!("catalog {}\n", escape(&catalog.name)));
             out.push_str(&format!("  synonym {}\n", escape(&catalog.synonym)));
+            out.push_str(&format!("  code_length {}\n", catalog.code_length));
             write_module(&mut out, "  ", &catalog.module);
             for attribute in &catalog.attributes {
                 write_attr(&mut out, "  ", attribute);
@@ -1019,6 +1685,12 @@ impl ConfigModel {
             out.push_str(&format!("document {}\n", escape(&document.name)));
             out.push_str(&format!("  synonym {}\n", escape(&document.synonym)));
             out.push_str(&format!("  posting {}\n", document.posting));
+            out.push_str(&format!("  number_length {}\n", document.number_length));
+            out.push_str(&format!("  number_auto {}\n", document.number_auto));
+            out.push_str(&format!(
+                "  number_periodicity {}\n",
+                number_periodicity_to_text(document.number_periodicity)
+            ));
             write_module(&mut out, "  ", &document.module);
             for attribute in &document.attributes {
                 write_attr(&mut out, "  ", attribute);
@@ -1029,6 +1701,12 @@ impl ConfigModel {
             for form in &document.forms {
                 write_form(&mut out, "  ", form);
             }
+        }
+        for register in &self.accumulation_registers {
+            write_accumulation_register(&mut out, register);
+        }
+        for register in &self.information_registers {
+            write_information_register(&mut out, register);
         }
         out
     }
@@ -1096,13 +1774,56 @@ fn attr_from_meta(attr: &meta::Attribute) -> AttrDef {
 }
 
 fn attr_to_meta(attr: &AttrDef) -> meta::Attribute {
+    attr_to_meta_with_role(attr, meta::AttributeRole::Attribute)
+}
+
+fn attr_to_meta_with_role(attr: &AttrDef, role: meta::AttributeRole) -> meta::Attribute {
     meta::Attribute {
         name: attr.name.clone(),
         synonym: attr.synonym.clone(),
         ty: type_to_meta(&attr.ty),
         required: attr.required,
-        role: meta::AttributeRole::Attribute,
+        role,
     }
+}
+
+/// Split register attributes into dimensions and resources.
+///
+/// An explicit `Dimension`/`Resource` role wins. Attributes with the default
+/// `Attribute` role (as the 1CD loader leaves them) fall back to the modeled
+/// rule "non-numeric = dimension, numeric = resource".
+fn register_fields_from_meta(attributes: &[meta::Attribute]) -> (Vec<AttrDef>, Vec<AttrDef>) {
+    let mut dimensions = Vec::new();
+    let mut resources = Vec::new();
+    for attribute in attributes {
+        let def = attr_from_meta(attribute);
+        match attribute.role {
+            meta::AttributeRole::Dimension => dimensions.push(def),
+            meta::AttributeRole::Resource => resources.push(def),
+            meta::AttributeRole::Attribute => match attribute.ty {
+                meta::TypeDef::Number { .. } => resources.push(def),
+                _ => dimensions.push(def),
+            },
+        }
+    }
+    (dimensions, resources)
+}
+
+/// Flatten register dimensions then resources into `meta` attributes with
+/// explicit roles (the original interleaving is not preserved).
+fn register_attributes_to_meta(
+    dimensions: &[AttrDef],
+    resources: &[AttrDef],
+) -> Vec<meta::Attribute> {
+    dimensions
+        .iter()
+        .map(|a| attr_to_meta_with_role(a, meta::AttributeRole::Dimension))
+        .chain(
+            resources
+                .iter()
+                .map(|a| attr_to_meta_with_role(a, meta::AttributeRole::Resource)),
+        )
+        .collect()
 }
 
 fn tabular_from_meta(section: &meta::TabularSection) -> TabularDef {
@@ -1214,10 +1935,101 @@ fn unescape(text: &str, line: usize) -> Result<String, String> {
 }
 
 fn write_attr(out: &mut String, indent: &str, attr: &AttrDef) {
-    out.push_str(&format!("{indent}attribute {}\n", escape(&attr.name)));
+    write_named_attr(out, indent, "attribute", attr);
+}
+
+/// Write an attribute-like block with `keyword` (`attribute`, `dimension` or
+/// `resource`) as the opening line.
+fn write_named_attr(out: &mut String, indent: &str, keyword: &str, attr: &AttrDef) {
+    out.push_str(&format!("{indent}{keyword} {}\n", escape(&attr.name)));
     out.push_str(&format!("{indent}  synonym {}\n", escape(&attr.synonym)));
     out.push_str(&format!("{indent}  type {}\n", type_to_text(&attr.ty)));
     out.push_str(&format!("{indent}  required {}\n", attr.required));
+}
+
+fn acc_kind_to_text(kind: AccKind) -> &'static str {
+    match kind {
+        AccKind::Balances => "balances",
+        AccKind::Turnovers => "turnovers",
+    }
+}
+
+fn acc_kind_from_text(text: &str, line: usize) -> Result<AccKind, String> {
+    match text {
+        "balances" => Ok(AccKind::Balances),
+        "turnovers" => Ok(AccKind::Turnovers),
+        _ => Err(line_error(
+            line,
+            format!("unknown accumulation register kind '{}'", text),
+        )),
+    }
+}
+
+fn number_periodicity_to_text(periodicity: NumberPeriodicity) -> &'static str {
+    match periodicity {
+        NumberPeriodicity::NonPeriodic => "none",
+        NumberPeriodicity::Year => "year",
+        NumberPeriodicity::Quarter => "quarter",
+        NumberPeriodicity::Month => "month",
+        NumberPeriodicity::Day => "day",
+    }
+}
+
+fn number_periodicity_from_text(text: &str, line: usize) -> Result<NumberPeriodicity, String> {
+    match text {
+        "none" => Ok(NumberPeriodicity::NonPeriodic),
+        "year" => Ok(NumberPeriodicity::Year),
+        "quarter" => Ok(NumberPeriodicity::Quarter),
+        "month" => Ok(NumberPeriodicity::Month),
+        "day" => Ok(NumberPeriodicity::Day),
+        _ => Err(line_error(
+            line,
+            format!("unknown number periodicity '{}'", text),
+        )),
+    }
+}
+
+fn parse_number_length(value: &str, line: usize) -> Result<usize, String> {
+    let length = value
+        .parse::<usize>()
+        .map_err(|_| line_error(line, format!("invalid length '{}'", value)))?;
+    if length > MAX_NUMBER_LENGTH {
+        return Err(line_error(
+            line,
+            format!("length {} exceeds the maximum {}", length, MAX_NUMBER_LENGTH),
+        ));
+    }
+    Ok(length)
+}
+
+fn write_accumulation_register(out: &mut String, register: &AccumulationRegisterDef) {
+    out.push_str(&format!(
+        "accumulation_register {}\n",
+        escape(&register.name)
+    ));
+    out.push_str(&format!("  synonym {}\n", escape(&register.synonym)));
+    out.push_str(&format!("  kind {}\n", acc_kind_to_text(register.kind)));
+    for dimension in &register.dimensions {
+        write_named_attr(out, "  ", "dimension", dimension);
+    }
+    for resource in &register.resources {
+        write_named_attr(out, "  ", "resource", resource);
+    }
+}
+
+fn write_information_register(out: &mut String, register: &InformationRegisterDef) {
+    out.push_str(&format!(
+        "information_register {}\n",
+        escape(&register.name)
+    ));
+    out.push_str(&format!("  synonym {}\n", escape(&register.synonym)));
+    out.push_str(&format!("  periodic {}\n", register.periodic));
+    for dimension in &register.dimensions {
+        write_named_attr(out, "  ", "dimension", dimension);
+    }
+    for resource in &register.resources {
+        write_named_attr(out, "  ", "resource", resource);
+    }
 }
 
 fn write_tabular(out: &mut String, indent: &str, section: &TabularDef) {
@@ -1394,6 +2206,22 @@ enum Ctx {
         form: usize,
         element: usize,
     },
+    AccumulationRegister {
+        register: usize,
+    },
+    AccumulationField {
+        register: usize,
+        field: usize,
+        resource: bool,
+    },
+    InformationRegister {
+        register: usize,
+    },
+    InformationField {
+        register: usize,
+        field: usize,
+        resource: bool,
+    },
 }
 
 impl Ctx {
@@ -1406,7 +2234,11 @@ impl Ctx {
             | Ctx::TabularAttr { catalog, object, .. }
             | Ctx::Form { catalog, object, .. }
             | Ctx::FormElement { catalog, object, .. } => Some((catalog, object)),
-            Ctx::Root => None,
+            Ctx::Root
+            | Ctx::AccumulationRegister { .. }
+            | Ctx::AccumulationField { .. }
+            | Ctx::InformationRegister { .. }
+            | Ctx::InformationField { .. } => None,
         }
     }
 
@@ -1445,6 +2277,19 @@ impl Ctx {
             _ => None,
         }
     }
+
+    /// The register the current line belongs to: `(accumulation, index)`.
+    fn current_register(&self) -> Option<(bool, usize)> {
+        match *self {
+            Ctx::AccumulationRegister { register }
+            | Ctx::AccumulationField { register, .. } => Some((true, register)),
+            Ctx::InformationRegister { register } | Ctx::InformationField { register, .. } => {
+                Some((false, register))
+            }
+            _ => None,
+        }
+    }
+
 }
 
 struct Parser {
@@ -1492,7 +2337,11 @@ impl Parser {
 
         match keyword {
             "name" => {
-                if !self.model.catalogs.is_empty() || !self.model.documents.is_empty() {
+                if !self.model.catalogs.is_empty()
+                    || !self.model.documents.is_empty()
+                    || !self.model.accumulation_registers.is_empty()
+                    || !self.model.information_registers.is_empty()
+                {
                     return Err(line_error(line, "'name' must appear before objects"));
                 }
                 self.model.name = unescape(value, line)?;
@@ -1500,7 +2349,16 @@ impl Parser {
             "synonym" => self.set_synonym(value, line)?,
             "catalog" => self.push_object(value, line, true)?,
             "document" => self.push_object(value, line, false)?,
+            "accumulation_register" => self.push_register(value, line, true)?,
+            "information_register" => self.push_register(value, line, false)?,
+            "dimension" => self.push_register_field(value, line, false)?,
+            "resource" => self.push_register_field(value, line, true)?,
+            "periodic" => self.set_periodic(value, line)?,
             "posting" => self.set_posting(value, line)?,
+            "number_length" => self.set_number_length(value, line)?,
+            "number_auto" => self.set_number_auto(value, line)?,
+            "number_periodicity" => self.set_number_periodicity(value, line)?,
+            "code_length" => self.set_code_length(value, line)?,
             "module" => self.set_module(value, line)?,
             "attribute" => self.push_attribute(value, line)?,
             "tabular" => self.push_tabular(value, line)?,
@@ -1556,6 +2414,28 @@ impl Parser {
                     "'synonym' is not allowed inside a form element",
                 ));
             }
+            Ctx::AccumulationRegister { register } => {
+                self.model.accumulation_registers[register].synonym = synonym;
+            }
+            Ctx::InformationRegister { register } => {
+                self.model.information_registers[register].synonym = synonym;
+            }
+            Ctx::AccumulationField {
+                register,
+                field,
+                resource,
+            } => {
+                register_field_at(&mut self.model, true, register, field, resource).synonym =
+                    synonym;
+            }
+            Ctx::InformationField {
+                register,
+                field,
+                resource,
+            } => {
+                register_field_at(&mut self.model, false, register, field, resource).synonym =
+                    synonym;
+            }
         }
         Ok(())
     }
@@ -1572,6 +2452,7 @@ impl Parser {
                 attributes: Vec::new(),
                 tabular_sections: Vec::new(),
                 forms: Vec::new(),
+                code_length: 0,
             });
             self.model.catalogs.len() - 1
         } else {
@@ -1589,11 +2470,132 @@ impl Parser {
                 tabular_sections: Vec::new(),
                 forms: Vec::new(),
                 posting: false,
+                number_length: 0,
+                number_auto: false,
+                number_periodicity: NumberPeriodicity::NonPeriodic,
             });
             self.model.documents.len() - 1
         };
         self.ctx = Ctx::Object { catalog, object };
         Ok(())
+    }
+
+    fn push_register(&mut self, value: &str, line: usize, accumulation: bool) -> Result<(), String> {
+        let kind = if accumulation {
+            "accumulation register"
+        } else {
+            "information register"
+        };
+        let name = parse_name(value, line, kind)?;
+        if accumulation {
+            parse_unique(
+                self.model.accumulation_registers.iter().map(|r| r.name.as_str()),
+                &name,
+                kind,
+                line,
+            )?;
+            self.model.accumulation_registers.push(
+                AccumulationRegisterDef::new(name, "", AccKind::Balances),
+            );
+            self.ctx = Ctx::AccumulationRegister {
+                register: self.model.accumulation_registers.len() - 1,
+            };
+        } else {
+            parse_unique(
+                self.model.information_registers.iter().map(|r| r.name.as_str()),
+                &name,
+                kind,
+                line,
+            )?;
+            self.model
+                .information_registers
+                .push(InformationRegisterDef::new(name, "", false));
+            self.ctx = Ctx::InformationRegister {
+                register: self.model.information_registers.len() - 1,
+            };
+        }
+        Ok(())
+    }
+
+    fn push_register_field(
+        &mut self,
+        value: &str,
+        line: usize,
+        resource: bool,
+    ) -> Result<(), String> {
+        let kind = register_field_kind(resource);
+        let name = parse_name(value, line, kind)?;
+        match self.ctx.current_register() {
+            Some((true, register)) => {
+                let reg = &mut self.model.accumulation_registers[register];
+                parse_unique(
+                    reg.dimensions
+                        .iter()
+                        .chain(reg.resources.iter())
+                        .map(|a| a.name.as_str()),
+                    &name,
+                    kind,
+                    line,
+                )?;
+                let field = if resource {
+                    reg.resources.push(AttrDef::new(name, "", TypeDef::String));
+                    reg.resources.len() - 1
+                } else {
+                    reg.dimensions.push(AttrDef::new(name, "", TypeDef::String));
+                    reg.dimensions.len() - 1
+                };
+                self.ctx = Ctx::AccumulationField {
+                    register,
+                    field,
+                    resource,
+                };
+            }
+            Some((false, register)) => {
+                let reg = &mut self.model.information_registers[register];
+                parse_unique(
+                    reg.dimensions
+                        .iter()
+                        .chain(reg.resources.iter())
+                        .map(|a| a.name.as_str()),
+                    &name,
+                    kind,
+                    line,
+                )?;
+                let field = if resource {
+                    reg.resources.push(AttrDef::new(name, "", TypeDef::String));
+                    reg.resources.len() - 1
+                } else {
+                    reg.dimensions.push(AttrDef::new(name, "", TypeDef::String));
+                    reg.dimensions.len() - 1
+                };
+                self.ctx = Ctx::InformationField {
+                    register,
+                    field,
+                    resource,
+                };
+            }
+            None => {
+                return Err(line_error(
+                    line,
+                    format!("'{}' is only allowed inside a register", kind),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn set_periodic(&mut self, value: &str, line: usize) -> Result<(), String> {
+        let periodic = parse_bool(value, line)?;
+        match self.ctx {
+            Ctx::InformationRegister { register } => {
+                self.model.information_registers[register].periodic = periodic;
+                Ok(())
+            }
+            _ => Err(line_error(
+                line,
+                "'periodic' is only allowed inside an information register",
+            )),
+        }
     }
 
     fn set_posting(&mut self, value: &str, line: usize) -> Result<(), String> {
@@ -1605,6 +2607,74 @@ impl Parser {
             _ => Err(line_error(
                 line,
                 "'posting' is only allowed inside a document",
+            )),
+        }
+    }
+
+    fn set_number_length(&mut self, value: &str, line: usize) -> Result<(), String> {
+        let length = parse_number_length(value, line)?;
+        match self.ctx {
+            Ctx::Object {
+                catalog: false,
+                object,
+            } => {
+                self.model.documents[object].number_length = length;
+                Ok(())
+            }
+            _ => Err(line_error(
+                line,
+                "'number_length' is only allowed inside a document",
+            )),
+        }
+    }
+
+    fn set_number_auto(&mut self, value: &str, line: usize) -> Result<(), String> {
+        let auto = parse_bool(value, line)?;
+        match self.ctx {
+            Ctx::Object {
+                catalog: false,
+                object,
+            } => {
+                self.model.documents[object].number_auto = auto;
+                Ok(())
+            }
+            _ => Err(line_error(
+                line,
+                "'number_auto' is only allowed inside a document",
+            )),
+        }
+    }
+
+    fn set_number_periodicity(&mut self, value: &str, line: usize) -> Result<(), String> {
+        let periodicity = number_periodicity_from_text(value, line)?;
+        match self.ctx {
+            Ctx::Object {
+                catalog: false,
+                object,
+            } => {
+                self.model.documents[object].number_periodicity = periodicity;
+                Ok(())
+            }
+            _ => Err(line_error(
+                line,
+                "'number_periodicity' is only allowed inside a document",
+            )),
+        }
+    }
+
+    fn set_code_length(&mut self, value: &str, line: usize) -> Result<(), String> {
+        let length = parse_number_length(value, line)?;
+        match self.ctx {
+            Ctx::Object {
+                catalog: true,
+                object,
+            } => {
+                self.model.catalogs[object].code_length = length;
+                Ok(())
+            }
+            _ => Err(line_error(
+                line,
+                "'code_length' is only allowed inside a catalog",
             )),
         }
     }
@@ -1772,10 +2842,13 @@ impl Parser {
                 element_at(&mut self.model, catalog, object, form, element).kind =
                     unescape(value, line)?;
             }
+            Ctx::AccumulationRegister { register } => {
+                self.model.accumulation_registers[register].kind = acc_kind_from_text(value, line)?;
+            }
             _ => {
                 return Err(line_error(
                     line,
-                    "'kind' is only allowed inside a form or form element",
+                    "'kind' is only allowed inside a form, form element or accumulation register",
                 ));
             }
         }
@@ -1839,6 +2912,16 @@ impl Parser {
                 section,
                 attr,
             } => attr_at(&mut self.model, catalog, object, Some(section), attr).ty = ty,
+            Ctx::AccumulationField {
+                register,
+                field,
+                resource,
+            } => register_field_at(&mut self.model, true, register, field, resource).ty = ty,
+            Ctx::InformationField {
+                register,
+                field,
+                resource,
+            } => register_field_at(&mut self.model, false, register, field, resource).ty = ty,
             _ => {
                 return Err(line_error(
                     line,
@@ -1864,6 +2947,22 @@ impl Parser {
                 attr,
             } => {
                 attr_at(&mut self.model, catalog, object, Some(section), attr).required = required
+            }
+            Ctx::AccumulationField {
+                register,
+                field,
+                resource,
+            } => {
+                register_field_at(&mut self.model, true, register, field, resource).required =
+                    required
+            }
+            Ctx::InformationField {
+                register,
+                field,
+                resource,
+            } => {
+                register_field_at(&mut self.model, false, register, field, resource).required =
+                    required
             }
             _ => {
                 return Err(line_error(
@@ -1910,6 +3009,30 @@ fn attr_at(
         (true, Some(section)) => &mut model.catalogs[object].tabular_sections[section].attributes[attr],
         (false, Some(section)) => {
             &mut model.documents[object].tabular_sections[section].attributes[attr]
+        }
+    }
+}
+
+fn register_field_at(
+    model: &mut ConfigModel,
+    accumulation: bool,
+    register: usize,
+    field: usize,
+    resource: bool,
+) -> &mut AttrDef {
+    if accumulation {
+        let reg = &mut model.accumulation_registers[register];
+        if resource {
+            &mut reg.resources[field]
+        } else {
+            &mut reg.dimensions[field]
+        }
+    } else {
+        let reg = &mut model.information_registers[register];
+        if resource {
+            &mut reg.resources[field]
+        } else {
+            &mut reg.dimensions[field]
         }
     }
 }
@@ -2327,7 +3450,11 @@ mod tests {
         let model = ConfigModel::from_configuration(&demo_configuration());
         let config = model.to_configuration();
         assert_eq!(config.name, "Клон 1С");
-        assert_eq!(config.objects.len(), 2);
+        // catalog, document and the demo accumulation register
+        assert_eq!(config.objects.len(), 3);
+        let register = config.object("ОстаткиТоваров").unwrap();
+        assert_eq!(register.kind, ObjectKind::AccumulationRegister);
+        assert_eq!(register.attributes.len(), 2);
         assert!(config.subsystems.is_empty());
         assert!(config.version.is_empty());
 
@@ -2365,8 +3492,12 @@ mod tests {
         let restored = ConfigModel::from_configuration(&original).to_configuration();
         assert_eq!(restored.name, original.name);
         assert_eq!(restored.synonym, original.synonym);
-        // Registers and reports are not modeled and are dropped.
-        assert_eq!(restored.objects.len(), 2);
+        // Registers are modeled now; the report is still dropped.
+        assert_eq!(restored.objects.len(), 3);
+        assert_eq!(
+            restored.object("ОстаткиТоваров").unwrap().kind,
+            ObjectKind::AccumulationRegister
+        );
         let catalog = restored.object("Номенклатура").unwrap();
         assert_eq!(catalog.attributes.len(), 2);
         let document = restored.object("Заказы").unwrap();
@@ -2527,6 +3658,9 @@ mod tests {
         let catalog = model.catalog("Номенклатура").unwrap();
         assert_eq!(catalog.name, "Номенклатура");
         let document = model.document("Заказы").unwrap();
+        // The real infobase numbers Заказы with 9 digits; the model must keep
+        // the length so applying it does not shorten new numbers.
+        assert_eq!(document.number_length, 9);
         let section = document
             .tabular_sections
             .iter()
@@ -2536,6 +3670,186 @@ mod tests {
 
         let loaded = ConfigModel::load_from_str(&model.save_to_str()).unwrap();
         assert_eq!(loaded, model);
+    }
+
+    #[test]
+    fn from_configuration_keeps_numbering() {
+        let model = ConfigModel::from_configuration(&demo_configuration());
+        let document = model.document("Заказы").unwrap();
+        assert_eq!(document.number_length, 8);
+        assert!(document.number_auto);
+        assert_eq!(
+            document.number_periodicity,
+            NumberPeriodicity::NonPeriodic
+        );
+        // A catalog's meta number_length is its code length.
+        assert_eq!(model.catalog("Номенклатура").unwrap().code_length, 9);
+    }
+
+    #[test]
+    fn to_configuration_exports_numbering() {
+        let model = ConfigModel::from_configuration(&demo_configuration());
+        let config = model.to_configuration();
+        let document = config.object("Заказы").unwrap();
+        assert_eq!(document.number_length, 8);
+        assert!(document.number_auto);
+        assert_eq!(config.object("Номенклатура").unwrap().number_length, 9);
+    }
+
+    #[test]
+    fn numbering_text_round_trip() {
+        let mut model = ConfigModel::default();
+        model.add_catalog("С", "С").unwrap();
+        model.add_document("Д", "Д").unwrap();
+        model.set_catalog_code_length("С", 11).unwrap();
+        model.set_document_number_length("Д", 9).unwrap();
+        model.set_document_number_auto("Д", true).unwrap();
+        model
+            .set_document_number_periodicity("Д", NumberPeriodicity::Month)
+            .unwrap();
+
+        let text = model.save_to_str();
+        assert!(text.contains("code_length 11"), "{}", text);
+        assert!(text.contains("number_length 9"), "{}", text);
+        assert!(text.contains("number_auto true"), "{}", text);
+        assert!(text.contains("number_periodicity month"), "{}", text);
+        assert_eq!(ConfigModel::load_from_str(&text).unwrap(), model);
+    }
+
+    #[test]
+    fn old_format_without_numbering_uses_defaults() {
+        let text = "clone1c-config 1\ncatalog А\n  synonym А\ndocument Д\n  synonym Д\n  posting true\n";
+        let model = ConfigModel::load_from_str(text).unwrap();
+        assert_eq!(model.catalog("А").unwrap().code_length, 0);
+        let document = model.document("Д").unwrap();
+        assert_eq!(document.number_length, 0);
+        assert!(!document.number_auto);
+        assert_eq!(
+            document.number_periodicity,
+            NumberPeriodicity::NonPeriodic
+        );
+    }
+
+    #[test]
+    fn numbering_setters_update_the_model() {
+        let mut model = ConfigModel::default();
+        model.add_catalog("С", "").unwrap();
+        model.add_document("Д", "").unwrap();
+        model.set_catalog_code_length("С", 5).unwrap();
+        model.set_document_number_length("Д", 7).unwrap();
+        model.set_document_number_auto("Д", true).unwrap();
+        model
+            .set_document_number_periodicity("Д", NumberPeriodicity::Day)
+            .unwrap();
+
+        let document = model.document("Д").unwrap();
+        assert_eq!(document.number_length, 7);
+        assert!(document.number_auto);
+        assert_eq!(document.number_periodicity, NumberPeriodicity::Day);
+        assert_eq!(model.catalog("С").unwrap().code_length, 5);
+    }
+
+    #[test]
+    fn numbering_setters_validate_length_and_target() {
+        let mut model = ConfigModel::default();
+        model.add_catalog("С", "").unwrap();
+        model.add_document("Д", "").unwrap();
+        assert!(matches!(
+            model.set_document_number_length("Д", MAX_NUMBER_LENGTH + 1),
+            Err(ModelError::InvalidValue { .. })
+        ));
+        assert!(matches!(
+            model.set_catalog_code_length("С", MAX_NUMBER_LENGTH + 1),
+            Err(ModelError::InvalidValue { .. })
+        ));
+        assert!(matches!(
+            model.set_document_number_length("Нет", 1),
+            Err(ModelError::NotFound { .. })
+        ));
+        assert!(matches!(
+            model.set_catalog_code_length("Нет", 1),
+            Err(ModelError::NotFound { .. })
+        ));
+        // A rejected value leaves the model unchanged.
+        assert_eq!(model.document("Д").unwrap().number_length, 0);
+        assert_eq!(model.catalog("С").unwrap().code_length, 0);
+        // The maximum itself is accepted.
+        model
+            .set_document_number_length("Д", MAX_NUMBER_LENGTH)
+            .unwrap();
+        model
+            .set_catalog_code_length("С", MAX_NUMBER_LENGTH)
+            .unwrap();
+    }
+
+    #[test]
+    fn number_periodicity_round_trips_all_values() {
+        for periodicity in [
+            NumberPeriodicity::NonPeriodic,
+            NumberPeriodicity::Year,
+            NumberPeriodicity::Quarter,
+            NumberPeriodicity::Month,
+            NumberPeriodicity::Day,
+        ] {
+            let mut model = ConfigModel::default();
+            model.add_document("Д", "").unwrap();
+            model
+                .set_document_number_periodicity("Д", periodicity)
+                .unwrap();
+            let loaded = ConfigModel::load_from_str(&model.save_to_str()).unwrap();
+            assert_eq!(
+                loaded.document("Д").unwrap().number_periodicity,
+                periodicity
+            );
+        }
+    }
+
+    #[test]
+    fn load_rejects_malformed_numbering() {
+        let err = ConfigModel::load_from_str("clone1c-config 1\ndocument Д\n  number_length x\n")
+            .unwrap_err();
+        assert!(err.contains("line 3"), "{}", err);
+        assert!(err.contains("invalid length"), "{}", err);
+
+        let err = ConfigModel::load_from_str("clone1c-config 1\ndocument Д\n  number_length 99\n")
+            .unwrap_err();
+        assert!(err.contains("maximum"), "{}", err);
+
+        let err =
+            ConfigModel::load_from_str("clone1c-config 1\ndocument Д\n  number_auto да\n")
+                .unwrap_err();
+        assert!(err.contains("true or false"), "{}", err);
+
+        let err = ConfigModel::load_from_str(
+            "clone1c-config 1\ndocument Д\n  number_periodicity неделя\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("unknown number periodicity"), "{}", err);
+
+        let err = ConfigModel::load_from_str("clone1c-config 1\ncatalog А\n  code_length -1\n")
+            .unwrap_err();
+        assert!(err.contains("invalid length"), "{}", err);
+    }
+
+    #[test]
+    fn numbering_lines_are_only_allowed_in_their_object() {
+        let err =
+            ConfigModel::load_from_str("clone1c-config 1\ncatalog А\n  number_length 9\n")
+                .unwrap_err();
+        assert!(err.contains("only allowed inside a document"), "{}", err);
+
+        let err =
+            ConfigModel::load_from_str("clone1c-config 1\ndocument Д\n  code_length 9\n")
+                .unwrap_err();
+        assert!(err.contains("only allowed inside a catalog"), "{}", err);
+
+        // Inside a document attribute the context is the attribute, not the
+        // document.
+        let err = ConfigModel::load_from_str(
+            "clone1c-config 1\ndocument Д\n  attribute А\n    number_length 9\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("only allowed inside a document"), "{}", err);
     }
 
     #[test]
@@ -2871,5 +4185,431 @@ mod tests {
         // Re-saving and loading keeps the example stable.
         let again = ConfigModel::load_from_str(&model.save_to_str()).unwrap();
         assert_eq!(again, model);
+    }
+
+    // ---- registers --------------------------------------------------------
+
+    fn register_model() -> ConfigModel {
+        let mut model = ConfigModel::new("Регистры", "Регистры");
+        model
+            .add_accumulation_register("ОстаткиТоваров", "Остатки товаров", AccKind::Balances)
+            .unwrap();
+        model
+            .add_information_register("КурсыВалют", "Курсы валют", true)
+            .unwrap();
+        model
+    }
+
+    #[test]
+    fn accumulation_register_add_remove_rename() {
+        let mut model = ConfigModel::default();
+        model
+            .add_accumulation_register("Остатки", "Остатки", AccKind::Balances)
+            .unwrap();
+        assert!(model.accumulation_register("Остатки").is_some());
+        assert!(matches!(
+            model.add_accumulation_register("Остатки", "", AccKind::Turnovers),
+            Err(ModelError::DuplicateName {
+                kind: "accumulation register",
+                ..
+            })
+        ));
+        // Accumulation and information registers are separate collections.
+        model.add_information_register("Остатки", "", false).unwrap();
+
+        model
+            .set_accumulation_register_kind("Остатки", AccKind::Turnovers)
+            .unwrap();
+        assert_eq!(
+            model.accumulation_register("Остатки").unwrap().kind,
+            AccKind::Turnovers
+        );
+
+        model.add_accumulation_register("Другое", "", AccKind::Balances).unwrap();
+        assert!(matches!(
+            model.rename_accumulation_register("Остатки", "Другое"),
+            Err(ModelError::DuplicateName {
+                kind: "accumulation register",
+                ..
+            })
+        ));
+        model
+            .rename_accumulation_register("Остатки", "Остатки2")
+            .unwrap();
+        assert!(model.accumulation_register("Остатки").is_none());
+        assert!(model.accumulation_register("Остатки2").is_some());
+        model.remove_accumulation_register("Остатки2").unwrap();
+        assert!(matches!(
+            model.remove_accumulation_register("Остатки2"),
+            Err(ModelError::NotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn information_register_add_remove_rename_and_periodic() {
+        let mut model = ConfigModel::default();
+        model.add_information_register("Курсы", "Курсы", false).unwrap();
+        assert!(!model.information_register("Курсы").unwrap().periodic);
+        model.set_information_register_periodic("Курсы", true).unwrap();
+        assert!(model.information_register("Курсы").unwrap().periodic);
+
+        model.add_information_register("Прочее", "", false).unwrap();
+        assert!(matches!(
+            model.rename_information_register("Курсы", "Прочее"),
+            Err(ModelError::DuplicateName {
+                kind: "information register",
+                ..
+            })
+        ));
+        model.rename_information_register("Курсы", "Курсы2").unwrap();
+        assert!(model.information_register("Курсы2").is_some());
+        model.remove_information_register("Курсы2").unwrap();
+        assert!(matches!(
+            model.set_information_register_periodic("Курсы2", false),
+            Err(ModelError::NotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn register_empty_and_duplicate_names_are_rejected() {
+        let mut model = ConfigModel::default();
+        assert!(matches!(
+            model.add_accumulation_register("  ", "", AccKind::Balances),
+            Err(ModelError::EmptyName)
+        ));
+        assert!(matches!(
+            model.add_information_register("", "", false),
+            Err(ModelError::EmptyName)
+        ));
+
+        model.add_accumulation_register("Р", "", AccKind::Balances).unwrap();
+        assert!(matches!(
+            model.rename_accumulation_register("Р", "   "),
+            Err(ModelError::EmptyName)
+        ));
+        assert!(matches!(
+            model.add_register_dimension(
+                &RegisterRef::accumulation("Р"),
+                AttrDef::new("", "", TypeDef::String)
+            ),
+            Err(ModelError::EmptyName)
+        ));
+    }
+
+    #[test]
+    fn register_dimension_editing() {
+        let mut model = ConfigModel::default();
+        model
+            .add_accumulation_register("Остатки", "Остатки", AccKind::Balances)
+            .unwrap();
+        let register = RegisterRef::accumulation("Остатки");
+        model
+            .add_register_dimension(&register, AttrDef::new("Склад", "", TypeDef::String))
+            .unwrap();
+        model
+            .add_register_dimension(&register, AttrDef::new("Дата", "", TypeDef::Date))
+            .unwrap();
+        assert!(matches!(
+            model.add_register_dimension(&register, AttrDef::new("Склад", "", TypeDef::String)),
+            Err(ModelError::DuplicateName {
+                kind: "dimension",
+                ..
+            })
+        ));
+
+        model
+            .rename_register_dimension(&register, "Дата", "Период")
+            .unwrap();
+        model
+            .set_register_dimension_type(
+                &register,
+                "Период",
+                TypeDef::Number {
+                    precision: 8,
+                    scale: 0,
+                },
+            )
+            .unwrap();
+        model.remove_register_dimension(&register, "Склад").unwrap();
+
+        let register = model.accumulation_register("Остатки").unwrap();
+        assert_eq!(register.dimensions.len(), 1);
+        assert_eq!(register.dimensions[0].name, "Период");
+        assert_eq!(
+            register.dimensions[0].ty,
+            TypeDef::Number {
+                precision: 8,
+                scale: 0
+            }
+        );
+        assert!(matches!(
+            model.remove_register_dimension(&RegisterRef::accumulation("Остатки"), "Нет"),
+            Err(ModelError::NotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn register_resource_editing_and_cross_collection_uniqueness() {
+        let mut model = ConfigModel::default();
+        model.add_information_register("Курсы", "", false).unwrap();
+        let register = RegisterRef::information("Курсы");
+        model
+            .add_register_dimension(&register, AttrDef::new("Количество", "", TypeDef::String))
+            .unwrap();
+        // Dimensions and resources share the register field namespace.
+        assert!(matches!(
+            model.add_register_resource(&register, AttrDef::new("Количество", "", TypeDef::String)),
+            Err(ModelError::DuplicateName {
+                kind: "resource",
+                ..
+            })
+        ));
+        model
+            .add_register_resource(
+                &register,
+                AttrDef::new("Сумма", "", TypeDef::Number {
+                    precision: 15,
+                    scale: 2,
+                }),
+            )
+            .unwrap();
+        model
+            .set_register_resource_type(
+                &register,
+                "Сумма",
+                TypeDef::Number {
+                    precision: 10,
+                    scale: 4,
+                },
+            )
+            .unwrap();
+        model
+            .rename_register_resource(&register, "Сумма", "Итого")
+            .unwrap();
+        assert!(matches!(
+            model.add_register_dimension(&register, AttrDef::new("Итого", "", TypeDef::String)),
+            Err(ModelError::DuplicateName {
+                kind: "dimension",
+                ..
+            })
+        ));
+        model.remove_register_resource(&register, "Итого").unwrap();
+        let register = model.information_register("Курсы").unwrap();
+        assert_eq!(register.resources.len(), 0);
+        assert_eq!(register.dimensions.len(), 1);
+    }
+
+    #[test]
+    fn register_rename_updates_ref_types() {
+        let mut model = ConfigModel::default();
+        model.add_catalog("Номенклатура", "").unwrap();
+        model
+            .add_accumulation_register("Остатки", "", AccKind::Balances)
+            .unwrap();
+        let register = RegisterRef::accumulation("Остатки");
+        model
+            .add_register_dimension(
+                &register,
+                AttrDef::new("Товар", "", TypeDef::Ref {
+                    to: "Номенклатура".into(),
+                }),
+            )
+            .unwrap();
+        model
+            .add_register_resource(
+                &register,
+                AttrDef::new("Регистр", "", TypeDef::Ref {
+                    to: "Остатки".into(),
+                }),
+            )
+            .unwrap();
+
+        model.rename_catalog("Номенклатура", "Товары").unwrap();
+        model.rename_accumulation_register("Остатки", "Движения").unwrap();
+
+        let register = model.accumulation_register("Движения").unwrap();
+        assert_eq!(
+            register.dimensions[0].ty,
+            TypeDef::Ref {
+                to: "Товары".into()
+            }
+        );
+        assert_eq!(
+            register.resources[0].ty,
+            TypeDef::Ref {
+                to: "Движения".into()
+            }
+        );
+    }
+
+    #[test]
+    fn registers_are_imported_from_configuration() {
+        let model = ConfigModel::from_configuration(&demo_configuration());
+        let register = model.accumulation_register("ОстаткиТоваров").unwrap();
+        assert_eq!(register.synonym, "Остатки товаров");
+        // No accumulation kind in `meta`, so it defaults to balances.
+        assert_eq!(register.kind, AccKind::Balances);
+        assert_eq!(register.dimensions.len(), 1);
+        assert_eq!(register.dimensions[0].name, "Номенклатура");
+        assert_eq!(register.resources.len(), 1);
+        assert_eq!(register.resources[0].name, "Количество");
+
+        let config = meta::Configuration {
+            objects: vec![crate::meta::demo::demo_information_register()],
+            ..demo_configuration()
+        };
+        let model = ConfigModel::from_configuration(&config);
+        let register = model.information_register("КурсыВалют").unwrap();
+        assert!(register.periodic);
+        assert_eq!(register.dimensions.len(), 1);
+        assert_eq!(register.dimensions[0].name, "Валюта");
+        assert_eq!(register.resources.len(), 2);
+    }
+
+    #[test]
+    fn registers_export_to_configuration_with_roles() {
+        let mut model = ConfigModel::default();
+        model
+            .add_information_register("Курсы", "Курсы", true)
+            .unwrap();
+        let register = RegisterRef::information("Курсы");
+        model
+            .add_register_dimension(&register, AttrDef::new("Валюта", "", TypeDef::String))
+            .unwrap();
+        model
+            .add_register_resource(
+                &register,
+                AttrDef::new("Курс", "", TypeDef::Number {
+                    precision: 10,
+                    scale: 4,
+                }),
+            )
+            .unwrap();
+
+        let config = model.to_configuration();
+        let object = config.object("Курсы").unwrap();
+        assert_eq!(object.kind, ObjectKind::InformationRegister);
+        assert!(object.periodic);
+        assert_eq!(object.attributes[0].role, meta::AttributeRole::Dimension);
+        assert_eq!(object.attributes[1].role, meta::AttributeRole::Resource);
+
+        let restored = ConfigModel::from_configuration(&config);
+        let register = restored.information_register("Курсы").unwrap();
+        assert_eq!(register.dimensions[0].name, "Валюта");
+        assert_eq!(register.resources[0].name, "Курс");
+        assert!(register.periodic);
+    }
+
+    #[test]
+    fn registers_save_load_round_trip() {
+        let mut model = register_model();
+        let accumulation = RegisterRef::accumulation("ОстаткиТоваров");
+        model
+            .add_register_dimension(
+                &accumulation,
+                AttrDef::new("Склад", "Склад", TypeDef::Ref {
+                    to: "Склады".into(),
+                }),
+            )
+            .unwrap();
+        model
+            .add_register_dimension(
+                &accumulation,
+                AttrDef::new("Товар\n2", "Товар 2", TypeDef::String),
+            )
+            .unwrap();
+        model
+            .add_register_resource(
+                &accumulation,
+                AttrDef::new("Количество", "Кол-во", TypeDef::Number {
+                    precision: 15,
+                    scale: 3,
+                }),
+            )
+            .unwrap();
+        model
+            .set_accumulation_register_kind("ОстаткиТоваров", AccKind::Turnovers)
+            .unwrap();
+
+        let information = RegisterRef::information("КурсыВалют");
+        model
+            .add_register_dimension(&information, AttrDef::new("Валюта", "", TypeDef::String))
+            .unwrap();
+        model
+            .add_register_resource(
+                &information,
+                AttrDef::new("Курс", "", TypeDef::Number {
+                    precision: 10,
+                    scale: 4,
+                }),
+            )
+            .unwrap();
+
+        let text = model.save_to_str();
+        assert!(text.contains("accumulation_register ОстаткиТоваров"), "{}", text);
+        assert!(text.contains("kind turnovers"), "{}", text);
+        assert!(text.contains("information_register КурсыВалют"), "{}", text);
+        assert!(text.contains("periodic true"), "{}", text);
+        assert!(text.contains("dimension Товар\\n2"), "{}", text);
+        assert!(text.contains("resource Количество"), "{}", text);
+
+        let loaded = ConfigModel::load_from_str(&text).unwrap();
+        assert_eq!(loaded, model);
+    }
+
+    #[test]
+    fn old_format_without_registers_still_loads() {
+        let text = "clone1c-config 1\nname Клон\nsynonym Клон\ncatalog А\n  synonym А\n";
+        let model = ConfigModel::load_from_str(text).unwrap();
+        assert!(model.accumulation_registers.is_empty());
+        assert!(model.information_registers.is_empty());
+        assert_eq!(model.catalogs.len(), 1);
+    }
+
+    #[test]
+    fn load_rejects_malformed_register_lines() {
+        let err = ConfigModel::load_from_str("clone1c-config 1\naccumulation_register \n").unwrap_err();
+        assert!(err.contains("line 2"), "{}", err);
+
+        let err = ConfigModel::load_from_str(
+            "clone1c-config 1\naccumulation_register Р\naccumulation_register Р\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("line 3"), "{}", err);
+        assert!(err.contains("duplicate accumulation register"), "{}", err);
+
+        let err = ConfigModel::load_from_str(
+            "clone1c-config 1\naccumulation_register Р\n  kind неизвестно\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("line 3"), "{}", err);
+        assert!(err.contains("unknown accumulation register kind"), "{}", err);
+
+        let err = ConfigModel::load_from_str(
+            "clone1c-config 1\ninformation_register И\n  kind balances\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("line 3"), "{}", err);
+
+        let err = ConfigModel::load_from_str(
+            "clone1c-config 1\naccumulation_register Р\n  dimension Д\n  resource Д\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("line 4"), "{}", err);
+        assert!(err.contains("duplicate resource"), "{}", err);
+
+        let err = ConfigModel::load_from_str("clone1c-config 1\n  dimension Д\n").unwrap_err();
+        assert!(err.contains("line 2"), "{}", err);
+
+        let err =
+            ConfigModel::load_from_str("clone1c-config 1\ncatalog А\n  periodic true\n").unwrap_err();
+        assert!(err.contains("line 3"), "{}", err);
+    }
+
+    #[test]
+    fn registers_round_trip_through_meta_configuration() {
+        let model = ConfigModel::from_configuration(&demo_configuration());
+        let restored = ConfigModel::from_configuration(&model.to_configuration());
+        assert_eq!(restored, model);
     }
 }

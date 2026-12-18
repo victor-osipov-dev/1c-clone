@@ -7,8 +7,10 @@
 //! `CONFIG` of a `1Cv8.1CD` (or a `.cf` file). Until then `demo_configuration()`
 //! provides the modeled schema of the demo infobase.
 
+pub mod config_edit;
 pub mod demo;
 pub mod loader;
+pub mod v8text;
 pub mod forms;
 pub mod rights;
 pub mod extension;

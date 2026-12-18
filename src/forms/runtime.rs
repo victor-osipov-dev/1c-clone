@@ -11,10 +11,11 @@
 //! events run read-only; write events run inside a `core::Db` transaction so
 //! `Отказ` or a module error rolls back both the database and the form.
 
-use super::FormModel;
-use crate::core::{CatalogItem, Db, DbError, DocumentObject, TabularRow, Value};
+use super::{default_forms, ElementKind, FormModel};
+use crate::core::{CatalogItem, Db, DbError, DocumentObject, Ref, TabularRow, Value};
 use crate::lang::{FormEvent, FormEventInput, FormEventOutcome, Interp};
 use crate::meta::ObjectKind;
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -120,9 +121,21 @@ fn require_kind(db: &Db, name: &str, kind: ObjectKind) -> Result<(), FormError> 
     Ok(())
 }
 
+/// Item form model for an object.
+///
+/// A form configured on the metadata object is preferred; when the object has
+/// no item form at all, the auto-generated default form from
+/// [`default_forms`] is used, so an object without forms can still be opened
+/// and edited.
 fn build_model(db: &Db, name: &str) -> Result<FormModel, FormError> {
-    FormModel::build_item(&db.config, name)
-        .ok_or_else(|| FormError::BadField(name.to_string()))
+    let obj = db
+        .config
+        .object(name)
+        .ok_or_else(|| FormError::Db(DbError::ObjectNotFound(name.to_string())))?;
+    if !matches!(obj.kind, ObjectKind::Catalog | ObjectKind::Document) {
+        return Err(FormError::BadField(name.to_string()));
+    }
+    Ok(default_forms::item_form(obj))
 }
 
 /// Default values for the object's own metadata attributes (excluding special
@@ -892,6 +905,31 @@ pub struct ListRow {
     pub posted: bool,
     pub description: String,
     pub marked: bool,
+    /// Displayed column values by metadata name (used by filters/search/sort).
+    pub values: BTreeMap<String, Value>,
+}
+
+/// Comparison used by [`ListForm::add_filter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompareOp {
+    Eq,
+    NotEq,
+    Contains,
+}
+
+/// One list filter: `field <cmp> value`. Filters are combined with AND.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListFilter {
+    pub field: String,
+    pub value: Value,
+    pub cmp: CompareOp,
+}
+
+/// List sort order: a column and a direction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListSort {
+    pub field: String,
+    pub ascending: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -900,8 +938,16 @@ pub struct ListForm {
     pub object: String,
     pub object_kind: ObjectKind,
     pub rows: Vec<ListRow>,
+    /// Index into `rows` (original, unsorted order), so selection stays stable
+    /// across filtering and sorting.
     pub selected: Option<usize>,
+    /// Legacy quick filter text (kept for the enterprise shell).
     pub filter: String,
+    /// Structured filters, applied before search and sort.
+    pub filters: Vec<ListFilter>,
+    /// Global search text, matched against all displayed columns.
+    pub search: String,
+    pub sort: Option<ListSort>,
 }
 
 impl ListForm {
@@ -913,8 +959,8 @@ impl ListForm {
         if !matches!(obj.kind, ObjectKind::Catalog | ObjectKind::Document) {
             return Err(FormError::BadField(object_name.to_string()));
         }
-        let model = FormModel::build_list(&db.config, object_name)
-            .ok_or_else(|| FormError::BadField(object_name.to_string()))?;
+        // Configured list form first; a generated default form otherwise.
+        let model = default_forms::list_form(obj);
         let mut form = ListForm {
             object: model.object.clone(),
             object_kind: model.object_kind.clone(),
@@ -922,6 +968,9 @@ impl ListForm {
             rows: Vec::new(),
             selected: None,
             filter: String::new(),
+            filters: Vec::new(),
+            search: String::new(),
+            sort: None,
         };
         form.refresh(db);
         Ok(form)
@@ -932,12 +981,20 @@ impl ListForm {
         match self.object_kind {
             ObjectKind::Catalog => {
                 for item in db.catalog_items(&self.object) {
+                    let mut values = item.attrs.clone();
+                    values.insert("Код".into(), Value::String(item.code.clone()));
+                    values.insert(
+                        "Наименование".into(),
+                        Value::String(item.description.clone()),
+                    );
+                    values.insert("ПометкаУдаления".into(), Value::Bool(item.marked));
                     self.rows.push(ListRow {
                         key: item.code.clone(),
                         date: String::new(),
                         posted: false,
                         description: item.description.clone(),
                         marked: item.marked,
+                        values,
                     });
                 }
             }
@@ -948,12 +1005,19 @@ impl ListForm {
                         .get("Комментарий")
                         .map(|v| v.to_1c_string())
                         .unwrap_or_default();
+                    let mut values = doc.attrs.clone();
+                    values.insert("Номер".into(), Value::String(doc.number.clone()));
+                    values.insert("Дата".into(), Value::Date(doc.date.clone()));
+                    values.insert("Проведен".into(), Value::Bool(doc.posted));
+                    values.insert("ПометкаУдаления".into(), Value::Bool(doc.marked));
+                    values.insert("Комментарий".into(), Value::String(description.clone()));
                     self.rows.push(ListRow {
                         key: doc.number.clone(),
                         date: doc.date.clone(),
                         posted: doc.posted,
                         description,
                         marked: doc.marked,
+                        values,
                     });
                 }
             }
@@ -966,21 +1030,118 @@ impl ListForm {
         }
     }
 
+    /// Add a structured filter (Eq / NotEq / Contains). Filters are ANDed.
+    pub fn add_filter(&mut self, field: &str, value: Value, cmp: CompareOp) {
+        self.filters.push(ListFilter {
+            field: field.to_string(),
+            value,
+            cmp,
+        });
+    }
+
+    pub fn clear_filters(&mut self) {
+        self.filters.clear();
+    }
+
+    pub fn filters(&self) -> &[ListFilter] {
+        &self.filters
+    }
+
+    /// Sort by a column; `ascending = false` for descending order.
+    pub fn set_sort(&mut self, field: &str, ascending: bool) {
+        self.sort = Some(ListSort {
+            field: field.to_string(),
+            ascending,
+        });
+    }
+
+    pub fn clear_sort(&mut self) {
+        self.sort = None;
+    }
+
+    /// Global search text; matched case-insensitively against every displayed
+    /// column of the list form.
+    pub fn set_search(&mut self, text: &str) {
+        self.search = text.to_string();
+    }
+
+    /// Row indices in display order: filters first, then search, then sort.
+    /// Indices point into [`ListForm::rows`], so selection by index/key is
+    /// stable regardless of the current view.
     pub fn filtered_rows(&self) -> Vec<usize> {
-        let f = self.filter.trim().to_lowercase();
-        if f.is_empty() {
-            return (0..self.rows.len()).collect();
+        let mut indices: Vec<usize> = (0..self.rows.len())
+            .filter(|&i| self.row_matches(&self.rows[i]))
+            .collect();
+        if let Some(sort) = &self.sort {
+            // `sort_by` is stable: equal keys keep their original order.
+            indices.sort_by(|&a, &b| {
+                let ord = compare_rows(&self.rows[a], &self.rows[b], &sort.field);
+                if sort.ascending {
+                    ord
+                } else {
+                    ord.reverse()
+                }
+            });
         }
-        self.rows
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| {
-                r.key.to_lowercase().contains(&f)
-                    || r.date.to_lowercase().contains(&f)
-                    || r.description.to_lowercase().contains(&f)
-            })
-            .map(|(i, _)| i)
+        indices
+    }
+
+    /// Rows in display order (after filters, search and sort).
+    pub fn visible_rows(&self) -> Vec<&ListRow> {
+        self.filtered_rows()
+            .into_iter()
+            .map(|i| &self.rows[i])
             .collect()
+    }
+
+    fn row_matches(&self, row: &ListRow) -> bool {
+        // Legacy quick filter: substring across key/date/description.
+        let quick = self.filter.trim().to_lowercase();
+        if !quick.is_empty()
+            && !(row.key.to_lowercase().contains(&quick)
+                || row.date.to_lowercase().contains(&quick)
+                || row.description.to_lowercase().contains(&quick))
+        {
+            return false;
+        }
+        if !self.filters.iter().all(|f| filter_matches(row, f)) {
+            return false;
+        }
+        let needle = self.search.trim().to_lowercase();
+        if needle.is_empty() {
+            return true;
+        }
+        self.display_columns().iter().any(|column| {
+            column_value(row, column)
+                .map(|v| v.to_1c_string().to_lowercase().contains(&needle))
+                .unwrap_or(false)
+        })
+    }
+
+    /// Column data paths of the list table (deduplicated), or the standard
+    /// identity columns when the model has no table.
+    fn display_columns(&self) -> Vec<String> {
+        let mut columns: Vec<String> = Vec::new();
+        for element in &self.model.elements {
+            if element.kind != ElementKind::Table {
+                continue;
+            }
+            for child in &element.children {
+                if !columns
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(&child.data_path))
+                {
+                    columns.push(child.data_path.clone());
+                }
+            }
+        }
+        if columns.is_empty() {
+            columns = ["Код", "Наименование", "Дата", "Номер", "Проведен", "Комментарий"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+        }
+        columns
     }
 
     pub fn select(&mut self, idx: usize) {
@@ -989,6 +1150,29 @@ impl ListForm {
         } else {
             None
         };
+    }
+
+    /// Select a row by its original key (code/number), independent of the
+    /// current filter/search/sort view.
+    pub fn select_by_key(&mut self, key: &str) -> bool {
+        match self.rows.iter().position(|r| r.key == key) {
+            Some(idx) => {
+                self.selected = Some(idx);
+                true
+            }
+            None => {
+                self.selected = None;
+                false
+            }
+        }
+    }
+
+    pub fn selected_row(&self) -> Option<&ListRow> {
+        self.selected.and_then(|idx| self.rows.get(idx))
+    }
+
+    pub fn selected_key(&self) -> Option<&str> {
+        self.selected_row().map(|r| r.key.as_str())
     }
 
     pub fn create(&mut self, db: &Db) -> Result<ItemForm, FormError> {
@@ -1056,6 +1240,361 @@ impl ListForm {
         self.selected = None;
         self.refresh(db);
         Ok(())
+    }
+}
+
+/// Read-only list form of an accumulation or information register, bound to
+/// [`Db`].
+///
+/// Rows are the register movements (accumulation register) or records
+/// (information register) stored in the database. The form reuses the
+/// [`ListForm`] filter/search/sort/selection machinery; it exposes no write,
+/// post or delete actions.
+#[derive(Debug, Clone)]
+pub struct RegisterListForm {
+    pub list: ListForm,
+}
+
+impl RegisterListForm {
+    /// Open the register list form. Returns
+    /// [`DbError::ObjectNotFound`](crate::core::DbError::ObjectNotFound) for an
+    /// unknown object and [`DbError::NotARegister`](crate::core::DbError::NotARegister)
+    /// when the object is not an accumulation or information register.
+    pub fn open(db: &Db, register_name: &str) -> Result<RegisterListForm, FormError> {
+        let obj = db
+            .config
+            .object(register_name)
+            .ok_or_else(|| FormError::Db(DbError::ObjectNotFound(register_name.to_string())))?;
+        if !matches!(
+            obj.kind,
+            ObjectKind::AccumulationRegister | ObjectKind::InformationRegister
+        ) {
+            return Err(FormError::Db(DbError::NotARegister(
+                register_name.to_string(),
+            )));
+        }
+        let model = default_forms::register_list_form(obj);
+        let mut form = RegisterListForm {
+            list: ListForm {
+                object: model.object.clone(),
+                object_kind: model.object_kind.clone(),
+                model,
+                rows: Vec::new(),
+                selected: None,
+                filter: String::new(),
+                filters: Vec::new(),
+                search: String::new(),
+                sort: None,
+            },
+        };
+        form.refresh(db);
+        Ok(form)
+    }
+
+    pub fn title(&self) -> &str {
+        &self.list.model.title
+    }
+
+    /// Rebuild rows from the current database contents.
+    ///
+    /// Accumulation register rows carry `Период` (the registrar document
+    /// date), `Регистратор`, dimensions and resources. Information register
+    /// rows carry `Период` only when the register is periodic, then dimensions
+    /// and resources.
+    pub fn refresh(&mut self, db: &Db) {
+        self.list.rows.clear();
+        match self.list.object_kind {
+            ObjectKind::AccumulationRegister => {
+                for (idx, movement) in db.register_movements(&self.list.object).iter().enumerate()
+                {
+                    let period = db
+                        .document(&movement.registrar.object, &movement.registrar.key)
+                        .map(|doc| doc.date.clone())
+                        .unwrap_or_default();
+                    let mut values = BTreeMap::new();
+                    values.insert("Период".into(), Value::Date(period.clone()));
+                    values.insert(
+                        "Регистратор".into(),
+                        Value::Ref(movement.registrar.clone()),
+                    );
+                    for (name, value) in &movement.dims {
+                        values.insert(name.clone(), value.clone());
+                    }
+                    for (name, value) in &movement.resources {
+                        values.insert(name.clone(), Value::Number(*value));
+                    }
+                    self.list.rows.push(ListRow {
+                        key: format!("{}#{}", movement.registrar, idx),
+                        date: period,
+                        posted: true,
+                        description: movement.registrar.to_string(),
+                        marked: false,
+                        values,
+                    });
+                }
+            }
+            ObjectKind::InformationRegister => {
+                let periodic = db
+                    .config
+                    .object(&self.list.object)
+                    .map(|obj| obj.periodic)
+                    .unwrap_or(false);
+                for (idx, record) in db.information_records(&self.list.object).iter().enumerate() {
+                    let period = record.period.clone().unwrap_or_default();
+                    let mut values = BTreeMap::new();
+                    if periodic {
+                        values.insert("Период".into(), Value::Date(period.clone()));
+                    }
+                    for (name, value) in &record.dims {
+                        values.insert(name.clone(), value.clone());
+                    }
+                    for (name, value) in &record.resources {
+                        values.insert(name.clone(), value.clone());
+                    }
+                    self.list.rows.push(ListRow {
+                        key: format!("{}#{}", self.list.object, idx),
+                        date: period,
+                        posted: false,
+                        description: String::new(),
+                        marked: false,
+                        values,
+                    });
+                }
+            }
+            _ => {}
+        }
+        if let Some(idx) = self.list.selected {
+            if idx >= self.list.rows.len() {
+                self.list.selected = None;
+            }
+        }
+    }
+
+    pub fn add_filter(&mut self, field: &str, value: Value, cmp: CompareOp) {
+        self.list.add_filter(field, value, cmp);
+    }
+
+    pub fn clear_filters(&mut self) {
+        self.list.clear_filters();
+    }
+
+    pub fn filters(&self) -> &[ListFilter] {
+        self.list.filters()
+    }
+
+    pub fn set_sort(&mut self, field: &str, ascending: bool) {
+        self.list.set_sort(field, ascending);
+    }
+
+    pub fn clear_sort(&mut self) {
+        self.list.clear_sort();
+    }
+
+    pub fn set_search(&mut self, text: &str) {
+        self.list.set_search(text);
+    }
+
+    pub fn filtered_rows(&self) -> Vec<usize> {
+        self.list.filtered_rows()
+    }
+
+    pub fn visible_rows(&self) -> Vec<&ListRow> {
+        self.list.visible_rows()
+    }
+
+    pub fn select(&mut self, idx: usize) {
+        self.list.select(idx);
+    }
+
+    pub fn select_by_key(&mut self, key: &str) -> bool {
+        self.list.select_by_key(key)
+    }
+
+    pub fn selected_row(&self) -> Option<&ListRow> {
+        self.list.selected_row()
+    }
+
+    pub fn selected_key(&self) -> Option<&str> {
+        self.list.selected_key()
+    }
+}
+
+/// Value of a list column by metadata name (case-insensitive). Standard
+/// identity columns are always available; other names come from the row's
+/// attribute map.
+fn column_value(row: &ListRow, field: &str) -> Option<Value> {
+    let lower = field.to_lowercase();
+    let standard = match lower.as_str() {
+        "код" | "code" | "key" | "номер" | "number" => Some(Value::String(row.key.clone())),
+        "наименование" | "description" | "комментарий" | "comment" => {
+            Some(Value::String(row.description.clone()))
+        }
+        "дата" | "date" => Some(Value::Date(row.date.clone())),
+        "проведен" | "posted" => Some(Value::Bool(row.posted)),
+        "пометкаудаления" | "deletionmark" | "marked" => Some(Value::Bool(row.marked)),
+        _ => None,
+    };
+    standard.or_else(|| {
+        row.values
+            .iter()
+            .find(|(name, _)| name.to_lowercase() == lower)
+            .map(|(_, value)| value.clone())
+    })
+}
+
+fn values_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => (x - y).abs() < f64::EPSILON,
+        _ => a.to_1c_string().to_lowercase() == b.to_1c_string().to_lowercase(),
+    }
+}
+
+fn filter_matches(row: &ListRow, filter: &ListFilter) -> bool {
+    let Some(actual) = column_value(row, &filter.field) else {
+        return false;
+    };
+    match filter.cmp {
+        CompareOp::Eq => values_equal(&actual, &filter.value),
+        CompareOp::NotEq => !values_equal(&actual, &filter.value),
+        CompareOp::Contains => actual
+            .to_1c_string()
+            .to_lowercase()
+            .contains(&filter.value.to_1c_string().to_lowercase()),
+    }
+}
+
+fn compare_rows(a: &ListRow, b: &ListRow, field: &str) -> Ordering {
+    match (column_value(a, field), column_value(b, field)) {
+        (Some(x), Some(y)) => compare_values(&x, &y),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
+fn compare_values(a: &Value, b: &Value) -> Ordering {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
+        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
+        (Value::Date(x), Value::Date(y)) => date_sort_key(x).cmp(&date_sort_key(y)),
+        _ => {
+            let xs = a.to_1c_string();
+            let ys = b.to_1c_string();
+            match (parse_number(&xs), parse_number(&ys)) {
+                (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
+                _ => xs.to_lowercase().cmp(&ys.to_lowercase()),
+            }
+        }
+    }
+}
+
+fn parse_number(s: &str) -> Option<f64> {
+    s.trim().replace(',', ".").parse::<f64>().ok()
+}
+
+/// `DD.MM.YYYY H:MM:SS` -> sortable `YYYYMMDDHHMMSS` (other text unchanged).
+fn date_sort_key(s: &str) -> String {
+    let s = s.trim();
+    let (date, time) = s.split_once(' ').unwrap_or((s, ""));
+    let mut parts = date.split('.');
+    let (Some(day), Some(month), Some(year)) = (parts.next(), parts.next(), parts.next()) else {
+        return s.to_string();
+    };
+    let (Ok(day), Ok(month), Ok(year)) = (
+        day.parse::<u32>(),
+        month.parse::<u32>(),
+        year.parse::<u32>(),
+    ) else {
+        return s.to_string();
+    };
+    let mut time_parts = time.split(':');
+    let hour = time_parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let minute = time_parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let second = time_parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    format!(
+        "{:04}{:02}{:02}{:02}{:02}{:02}",
+        year, month, day, hour, minute, second
+    )
+}
+
+/// Форма выбора: a list form used as a picker. The caller filters/searches the
+/// list and confirms the selected row, receiving its reference.
+#[derive(Debug, Clone)]
+pub struct ChoiceForm {
+    pub list: ListForm,
+}
+
+impl ChoiceForm {
+    /// Open the choice form of a catalog/document. Rows and columns come from
+    /// the object's list form; the form model is the (configured or default)
+    /// choice form.
+    pub fn open(db: &Db, object_name: &str) -> Result<ChoiceForm, FormError> {
+        let obj = db
+            .config
+            .object(object_name)
+            .ok_or_else(|| FormError::Db(DbError::ObjectNotFound(object_name.to_string())))?;
+        let mut list = ListForm::open(db, object_name)?;
+        list.model = default_forms::choice_form(obj);
+        Ok(ChoiceForm { list })
+    }
+
+    pub fn refresh(&mut self, db: &Db) {
+        self.list.refresh(db);
+    }
+
+    pub fn add_filter(&mut self, field: &str, value: Value, cmp: CompareOp) {
+        self.list.add_filter(field, value, cmp);
+    }
+
+    pub fn clear_filters(&mut self) {
+        self.list.clear_filters();
+    }
+
+    pub fn filters(&self) -> &[ListFilter] {
+        self.list.filters()
+    }
+
+    pub fn set_sort(&mut self, field: &str, ascending: bool) {
+        self.list.set_sort(field, ascending);
+    }
+
+    pub fn clear_sort(&mut self) {
+        self.list.clear_sort();
+    }
+
+    pub fn set_search(&mut self, text: &str) {
+        self.list.set_search(text);
+    }
+
+    pub fn visible_rows(&self) -> Vec<&ListRow> {
+        self.list.visible_rows()
+    }
+
+    pub fn select(&mut self, idx: usize) {
+        self.list.select(idx);
+    }
+
+    pub fn select_by_key(&mut self, key: &str) -> bool {
+        self.list.select_by_key(key)
+    }
+
+    pub fn selected_row(&self) -> Option<&ListRow> {
+        self.list.selected_row()
+    }
+
+    /// Selected row as a `СправочникСсылка` / `ДокументСсылка`.
+    pub fn selected_ref(&self) -> Option<Ref> {
+        self.selected_row()
+            .map(|row| Ref::new(&self.list.object, &row.key))
+    }
+
+    pub fn selected_value(&self) -> Option<Value> {
+        self.selected_ref().map(Value::Ref)
+    }
+
+    /// Confirm the choice. `NoRecord` when nothing is selected.
+    pub fn choose(&self) -> Result<Ref, FormError> {
+        self.selected_ref().ok_or(FormError::NoRecord)
     }
 }
 
@@ -1747,5 +2286,645 @@ mod tests {
         assert_eq!(opened.fields.get("Цена"), Some(&Value::Number(60.0)));
         assert_eq!(opened.number, form.number);
         assert!(!opened.dirty);
+    }
+
+    fn plain_attr(name: &str, ty: crate::meta::TypeDef) -> crate::meta::Attribute {
+        crate::meta::Attribute {
+            name: name.into(),
+            synonym: name.into(),
+            ty,
+            required: false,
+            role: crate::meta::AttributeRole::Attribute,
+        }
+    }
+
+    /// Configuration with a catalog and a document that define no forms.
+    fn plain_config() -> crate::meta::Configuration {
+        use crate::meta::{Configuration, MetadataObject, ObjectKind, TabularSection, TypeDef};
+        Configuration {
+            name: "Тест".into(),
+            synonym: "Тест".into(),
+            version: "1.0".into(),
+            objects: vec![
+                MetadataObject {
+                    name: "Товары".into(),
+                    synonym: "Товары".into(),
+                    kind: ObjectKind::Catalog,
+                    attributes: vec![
+                        plain_attr("Артикул", TypeDef::String { length: 20 }),
+                        plain_attr(
+                            "Цена",
+                            TypeDef::Number {
+                                length: 10,
+                                precision: 2,
+                            },
+                        ),
+                    ],
+                    tabular_sections: vec![],
+                    forms: vec![],
+                    module: String::new(),
+                    posting: false,
+                    number_length: 9,
+                    number_auto: true,
+                    periodic: false,
+                },
+                MetadataObject {
+                    name: "Счета".into(),
+                    synonym: "Счета".into(),
+                    kind: ObjectKind::Document,
+                    attributes: vec![plain_attr(
+                        "Комментарий",
+                        TypeDef::String { length: 200 },
+                    )],
+                    tabular_sections: vec![TabularSection {
+                        name: "Строки".into(),
+                        synonym: "Строки".into(),
+                        attributes: vec![
+                            plain_attr(
+                                "Товар",
+                                TypeDef::Ref {
+                                    object: "Товары".into(),
+                                },
+                            ),
+                            plain_attr(
+                                "Сумма",
+                                TypeDef::Number {
+                                    length: 10,
+                                    precision: 2,
+                                },
+                            ),
+                        ],
+                    }],
+                    forms: vec![],
+                    module: String::new(),
+                    posting: true,
+                    number_length: 8,
+                    number_auto: true,
+                    periodic: false,
+                },
+            ],
+            subsystems: vec![],
+        }
+    }
+
+    #[test]
+    fn default_item_form_used_when_object_has_no_forms() {
+        let db = Db::new(plain_config());
+        let form = ItemForm::new_catalog(&db, "Товары").unwrap();
+        assert_eq!(form.model.title, "Товары");
+        assert!(form.model.attribute("Код").is_some());
+        assert!(form.model.attribute("Артикул").is_some());
+        assert!(crate::forms::default_forms::uses_default_item_form(
+            db.config.object("Товары").unwrap()
+        ));
+    }
+
+    #[test]
+    fn default_list_form_and_selection_open_item_form() {
+        let mut db = Db::new(plain_config());
+        let mut created = ItemForm::new_catalog(&db, "Товары").unwrap();
+        created
+            .set_field("Наименование", Value::String("Товар 1".into()))
+            .unwrap();
+        created.write(&mut db).unwrap();
+        let code = created.number.clone();
+
+        let mut list = ListForm::open(&db, "Товары").unwrap();
+        assert_eq!(list.model.title, "Товары");
+        assert_eq!(list.rows.len(), 1);
+        list.select(0);
+        let opened = list.open_selected(&db).unwrap();
+        assert_eq!(opened.number, code);
+        assert_eq!(opened.model.title, "Товары");
+        assert_eq!(
+            opened.fields.get("Наименование"),
+            Some(&Value::String("Товар 1".into()))
+        );
+    }
+
+    #[test]
+    fn editing_through_default_form_writes_values() {
+        let mut db = Db::new(plain_config());
+        let mut form = ItemForm::new_catalog(&db, "Товары").unwrap();
+        form.set_field("Наименование", Value::String("Товар А".into()))
+            .unwrap();
+        form.set_field("Артикул", Value::String("A-1".into()))
+            .unwrap();
+        form.set_field("Цена", Value::Number(10.0)).unwrap();
+        form.write(&mut db).unwrap();
+
+        let item = db.catalog_item("Товары", &form.number).unwrap();
+        assert_eq!(item.description, "Товар А");
+        assert_eq!(item.attrs.get("Артикул"), Some(&Value::String("A-1".into())));
+        assert_eq!(item.attrs.get("Цена"), Some(&Value::Number(10.0)));
+    }
+
+    #[test]
+    fn default_document_form_supports_tabular_sections() {
+        let mut db = Db::new(plain_config());
+        let mut form = ItemForm::new_document(&db, "Счета").unwrap();
+        assert!(form.model.attribute("Номер").is_some());
+        assert!(form.model.attribute("Дата").is_some());
+        assert!(form.model.attribute("Проведен").is_some());
+        assert_eq!(form.model.element("Строки").unwrap().children.len(), 3);
+
+        form.set_field("Дата", Value::String("17.12.2026 12:00:00".into()))
+            .unwrap();
+        let row = form.add_table_row("Строки").unwrap();
+        form.set_cell("Строки", row, "Сумма", Value::Number(42.0))
+            .unwrap();
+        form.write(&mut db).unwrap();
+
+        let reopened = ItemForm::open_document(&db, "Счета", &form.number).unwrap();
+        assert_eq!(reopened.table_rows("Строки").len(), 1);
+        assert_eq!(
+            reopened.table_rows("Строки")[0].get("Сумма"),
+            Some(&Value::Number(42.0))
+        );
+    }
+
+    #[test]
+    fn configured_form_preferred_in_runtime() {
+        let db = demo_db();
+        let item = ItemForm::new_catalog(&db, "Номенклатура").unwrap();
+        assert_eq!(item.model.title, "ФормаЭлемента");
+        let list = ListForm::open(&db, "Номенклатура").unwrap();
+        assert_eq!(list.model.title, "ФормаСписка");
+        assert!(!crate::forms::default_forms::uses_default_list_form(
+            db.config.object("Номенклатура").unwrap()
+        ));
+    }
+
+    fn add_catalog_items(db: &mut Db, names: &[&str]) -> Vec<String> {
+        let mut codes = Vec::new();
+        for name in names {
+            let mut form = ItemForm::new_catalog(db, "Номенклатура").unwrap();
+            form.set_field("Наименование", Value::String((*name).into()))
+                .unwrap();
+            form.write(db).unwrap();
+            codes.push(form.number);
+        }
+        codes
+    }
+
+    #[test]
+    fn list_filter_eq_and_not_eq() {
+        let mut db = demo_db();
+        add_catalog_items(&mut db, &["Яблоко", "Банан", "Яблочный сок"]);
+        let mut list = ListForm::open(&db, "Номенклатура").unwrap();
+
+        list.add_filter("Наименование", Value::String("яблоко".into()), CompareOp::Eq);
+        assert_eq!(list.filters().len(), 1);
+        assert_eq!(list.filtered_rows(), vec![0]);
+
+        list.clear_filters();
+        list.add_filter(
+            "Наименование",
+            Value::String("Яблоко".into()),
+            CompareOp::NotEq,
+        );
+        assert_eq!(list.filtered_rows(), vec![1, 2]);
+
+        list.clear_filters();
+        assert!(list.filters().is_empty());
+        assert_eq!(list.filtered_rows(), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn list_filter_contains_and_multiple_filters() {
+        let mut db = demo_db();
+        add_catalog_items(&mut db, &["Яблоко", "Банан", "Яблочный сок"]);
+        let mut list = ListForm::open(&db, "Номенклатура").unwrap();
+
+        list.add_filter("Наименование", Value::String("ябло".into()), CompareOp::Contains);
+        assert_eq!(list.filtered_rows(), vec![0, 2]);
+
+        // Filters are ANDed.
+        list.add_filter("Наименование", Value::String("сок".into()), CompareOp::Contains);
+        assert_eq!(list.filtered_rows(), vec![2]);
+
+        list.clear_filters();
+        list.add_filter("Код", Value::String("000000002".into()), CompareOp::Eq);
+        assert_eq!(list.filtered_rows(), vec![1]);
+    }
+
+    #[test]
+    fn list_sort_ascending_and_descending() {
+        let mut db = demo_db();
+        add_catalog_items(&mut db, &["Яблоко", "Банан", "Яблочный сок"]);
+        let mut list = ListForm::open(&db, "Номенклатура").unwrap();
+
+        list.set_sort("Наименование", true);
+        assert_eq!(list.filtered_rows(), vec![1, 0, 2]);
+        list.set_sort("Наименование", false);
+        assert_eq!(list.filtered_rows(), vec![2, 0, 1]);
+        list.clear_sort();
+        assert_eq!(list.filtered_rows(), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn list_sort_by_number_attribute_is_numeric() {
+        let mut db = demo_db();
+        for (name, price) in [("Дешёвый", 2.0), ("Дорогой", 10.0), ("Средний", 5.0)] {
+            let mut form = ItemForm::new_catalog(&db, "Номенклатура").unwrap();
+            form.set_field("Наименование", Value::String(name.into()))
+                .unwrap();
+            form.set_field("Цена", Value::Number(price)).unwrap();
+            form.write(&mut db).unwrap();
+        }
+        let mut list = ListForm::open(&db, "Номенклатура").unwrap();
+        list.set_sort("Цена", true);
+        assert_eq!(list.filtered_rows(), vec![0, 2, 1]); // 2 < 5 < 10
+    }
+
+    #[test]
+    fn list_search_across_displayed_columns() {
+        let mut db = demo_db();
+        add_catalog_items(&mut db, &["Яблоко", "Банан", "Яблочный сок"]);
+        let mut list = ListForm::open(&db, "Номенклатура").unwrap();
+
+        list.set_search("банан");
+        assert_eq!(list.filtered_rows(), vec![1]);
+        list.set_search("000000003");
+        assert_eq!(list.filtered_rows(), vec![2]);
+        list.set_search("ЯБЛОЧНЫЙ");
+        assert_eq!(list.filtered_rows(), vec![2]);
+        list.set_search("");
+        assert_eq!(list.filtered_rows(), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn list_filter_search_and_sort_combined() {
+        let mut db = demo_db();
+        add_catalog_items(
+            &mut db,
+            &["Яблоко", "Яблочный сок", "Яблочный пирог", "Банан"],
+        );
+        let mut list = ListForm::open(&db, "Номенклатура").unwrap();
+
+        list.add_filter("Наименование", Value::String("яблоч".into()), CompareOp::Contains);
+        list.set_search("ый");
+        list.set_sort("Наименование", false);
+        assert_eq!(list.filtered_rows(), vec![1, 2]);
+        let descriptions: Vec<&str> = list
+            .visible_rows()
+            .iter()
+            .map(|r| r.description.as_str())
+            .collect();
+        assert_eq!(descriptions, vec!["Яблочный сок", "Яблочный пирог"]);
+    }
+
+    #[test]
+    fn list_empty_result() {
+        let mut db = demo_db();
+        add_catalog_items(&mut db, &["Яблоко", "Банан"]);
+        let mut list = ListForm::open(&db, "Номенклатура").unwrap();
+        list.add_filter(
+            "Наименование",
+            Value::String("нет такого".into()),
+            CompareOp::Contains,
+        );
+        assert!(list.filtered_rows().is_empty());
+        assert!(list.visible_rows().is_empty());
+        list.clear_filters();
+        assert_eq!(list.filtered_rows().len(), 2);
+    }
+
+    #[test]
+    fn list_selection_stable_by_key_after_filtering() {
+        let mut db = demo_db();
+        let codes = add_catalog_items(&mut db, &["Яблоко", "Банан", "Яблочный сок"]);
+        let mut list = ListForm::open(&db, "Номенклатура").unwrap();
+
+        list.add_filter("Наименование", Value::String("яблоч".into()), CompareOp::Contains);
+        list.set_sort("Наименование", false);
+        assert!(list.select_by_key(&codes[0]));
+        assert_eq!(list.selected_key(), Some(codes[0].as_str()));
+
+        // Re-sorting does not move the selection: it is an index into `rows`.
+        list.set_sort("Наименование", true);
+        assert_eq!(list.selected_key(), Some(codes[0].as_str()));
+        let opened = list.open_selected(&db).unwrap();
+        assert_eq!(opened.number, codes[0]);
+
+        assert!(!list.select_by_key("нет такого"));
+        assert!(list.selected_row().is_none());
+    }
+
+    #[test]
+    fn list_document_filter_search_and_date_sort() {
+        let mut db = demo_db();
+        let nom = db
+            .create_catalog_item("Номенклатура", "", "Демо-товар")
+            .unwrap();
+        let mut first = ItemForm::new_document(&db, "Заказы").unwrap();
+        first
+            .set_field("Дата", Value::String("10.01.2026 10:00:00".into()))
+            .unwrap();
+        fill_document(&mut first, &nom);
+        first.write(&mut db).unwrap();
+        first.post(&mut db).unwrap();
+
+        let mut second = ItemForm::new_document(&db, "Заказы").unwrap();
+        second
+            .set_field("Дата", Value::String("05.02.2026 12:00:00".into()))
+            .unwrap();
+        fill_document(&mut second, &nom);
+        second.write(&mut db).unwrap();
+
+        let mut list = ListForm::open(&db, "Заказы").unwrap();
+        list.add_filter("Проведен", Value::Bool(true), CompareOp::Eq);
+        assert_eq!(list.filtered_rows(), vec![0]);
+
+        list.clear_filters();
+        list.set_search("05.02.2026");
+        assert_eq!(list.filtered_rows(), vec![1]);
+
+        list.set_search("");
+        list.set_sort("Дата", true);
+        assert_eq!(list.filtered_rows(), vec![0, 1]);
+    }
+
+    #[test]
+    fn choice_form_selects_and_returns_ref() {
+        let mut db = demo_db();
+        let codes = add_catalog_items(&mut db, &["Товар А", "Товар Б", "Товар В"]);
+        let mut choice = ChoiceForm::open(&db, "Номенклатура").unwrap();
+        assert_eq!(choice.list.model.kind, crate::meta::FormKind::Choice);
+        assert!(matches!(choice.choose(), Err(FormError::NoRecord)));
+
+        choice.set_search("Б");
+        assert_eq!(choice.list.filtered_rows(), vec![1]);
+        assert!(choice.select_by_key(&codes[1]));
+        assert_eq!(choice.choose().unwrap(), Ref::new("Номенклатура", &codes[1]));
+        assert_eq!(
+            choice.selected_value(),
+            Some(Value::Ref(Ref::new("Номенклатура", &codes[1])))
+        );
+
+        choice.set_search("");
+        choice.add_filter(
+            "Наименование",
+            Value::String("Товар В".into()),
+            CompareOp::Eq,
+        );
+        assert_eq!(choice.filters().len(), 1);
+        assert!(choice.select_by_key(&codes[2]));
+        assert_eq!(choice.selected_row().unwrap().description, "Товар В");
+
+        choice.clear_filters();
+        choice.set_sort("Наименование", false);
+        assert_eq!(choice.visible_rows()[0].description, "Товар В");
+        choice.clear_sort();
+        choice.refresh(&db);
+        assert_eq!(choice.list.rows.len(), 3);
+    }
+
+    // ---- Register list form -------------------------------------------------
+
+    /// Demo configuration plus a periodic and a non-periodic information
+    /// register, and the order -> ОстаткиТоваров posting rule.
+    fn register_db() -> Db {
+        let mut config = demo_configuration();
+        config
+            .objects
+            .push(crate::meta::demo::demo_information_register());
+        let mut non_periodic = crate::meta::demo::demo_information_register();
+        non_periodic.name = "Склады".into();
+        non_periodic.synonym = "Склады".into();
+        non_periodic.periodic = false;
+        config.objects.push(non_periodic);
+        let mut db = Db::new(config);
+        db.add_posting_rule(PostingRule {
+            document: "Заказы".into(),
+            tabular_section: "Товары".into(),
+            register: "ОстаткиТоваров".into(),
+            dim_map: vec![("Номенклатура".into(), "Номенклатура".into())],
+            resource_map: vec![("Количество".into(), "Количество".into())],
+        });
+        db
+    }
+
+    fn post_order(db: &mut Db, date: &str, nom: &Ref, qty: f64) -> String {
+        let mut form = ItemForm::new_document(db, "Заказы").unwrap();
+        form.set_field("Дата", Value::String(date.into()))
+            .unwrap();
+        let row = form.add_table_row("Товары").unwrap();
+        form.set_cell("Товары", row, "Номенклатура", Value::Ref(nom.clone()))
+            .unwrap();
+        form.set_cell("Товары", row, "Количество", Value::Number(qty))
+            .unwrap();
+        form.write(db).unwrap();
+        form.post(db).unwrap();
+        form.number
+    }
+
+    fn information_record(
+        period: Option<&str>,
+        currency: &str,
+        rate: f64,
+    ) -> crate::core::InformationRecord {
+        crate::core::InformationRecord {
+            period: period.map(str::to_string),
+            dims: BTreeMap::from([("Валюта".to_string(), Value::String(currency.into()))]),
+            resources: BTreeMap::from([("Курс".to_string(), Value::Number(rate))]),
+        }
+    }
+
+    #[test]
+    fn register_list_accumulation_row_from_posted_document() {
+        let mut db = register_db();
+        let nom = db
+            .create_catalog_item("Номенклатура", "", "Демо-товар")
+            .unwrap();
+        let number = post_order(&mut db, "15.12.2026 13:19:13", &nom, 3.0);
+
+        let form = RegisterListForm::open(&db, "ОстаткиТоваров").unwrap();
+        assert_eq!(form.title(), "Остатки товаров");
+        assert!(form.list.model.commands.is_empty());
+        assert_eq!(form.list.rows.len(), 1);
+        let row = &form.list.rows[0];
+        assert_eq!(row.date, "15.12.2026 13:19:13");
+        assert_eq!(
+            row.values.get("Период"),
+            Some(&Value::Date("15.12.2026 13:19:13".into()))
+        );
+        assert_eq!(
+            row.values.get("Регистратор"),
+            Some(&Value::Ref(Ref::new("Заказы", &number)))
+        );
+        assert_eq!(row.values.get("Номенклатура"), Some(&Value::Ref(nom)));
+        assert_eq!(row.values.get("Количество"), Some(&Value::Number(3.0)));
+        assert_eq!(form.filtered_rows(), vec![0]);
+    }
+
+    #[test]
+    fn register_list_filter_by_dimension() {
+        let mut db = register_db();
+        let a = db
+            .create_catalog_item("Номенклатура", "", "Товар А")
+            .unwrap();
+        let b = db
+            .create_catalog_item("Номенклатура", "", "Товар Б")
+            .unwrap();
+        post_order(&mut db, "10.01.2026 10:00:00", &a, 1.0);
+        post_order(&mut db, "11.01.2026 10:00:00", &b, 2.0);
+
+        let mut form = RegisterListForm::open(&db, "ОстаткиТоваров").unwrap();
+        assert_eq!(form.list.rows.len(), 2);
+        form.add_filter("Номенклатура", Value::Ref(b), CompareOp::Eq);
+        assert_eq!(form.filters().len(), 1);
+        assert_eq!(form.filtered_rows(), vec![1]);
+        assert_eq!(
+            form.visible_rows()[0].values.get("Количество"),
+            Some(&Value::Number(2.0))
+        );
+    }
+
+    #[test]
+    fn register_list_search_by_registrar() {
+        let mut db = register_db();
+        let nom = db
+            .create_catalog_item("Номенклатура", "", "Демо-товар")
+            .unwrap();
+        post_order(&mut db, "10.01.2026 10:00:00", &nom, 1.0);
+        let second = post_order(&mut db, "11.01.2026 10:00:00", &nom, 2.0);
+
+        let mut form = RegisterListForm::open(&db, "ОстаткиТоваров").unwrap();
+        // `Регистратор` text is the document number; the second number is not
+        // a substring of the dimension code, so only its row matches.
+        form.set_search(&second);
+        assert_eq!(form.filtered_rows(), vec![1]);
+        form.set_search("");
+        form.add_filter(
+            "Регистратор",
+            Value::Ref(Ref::new("Заказы", &second)),
+            CompareOp::Eq,
+        );
+        assert_eq!(form.filtered_rows(), vec![1]);
+        form.clear_filters();
+        assert_eq!(form.filtered_rows(), vec![0, 1]);
+    }
+
+    #[test]
+    fn register_list_sort_by_resource() {
+        let mut db = register_db();
+        let nom = db
+            .create_catalog_item("Номенклатура", "", "Демо-товар")
+            .unwrap();
+        for (date, qty) in [
+            ("10.01.2026 10:00:00", 5.0),
+            ("11.01.2026 10:00:00", 2.0),
+            ("12.01.2026 10:00:00", 10.0),
+        ] {
+            post_order(&mut db, date, &nom, qty);
+        }
+
+        let mut form = RegisterListForm::open(&db, "ОстаткиТоваров").unwrap();
+        form.set_sort("Количество", true);
+        assert_eq!(form.filtered_rows(), vec![1, 0, 2]); // 2 < 5 < 10
+        form.set_sort("Количество", false);
+        assert_eq!(form.filtered_rows(), vec![2, 0, 1]);
+        form.clear_sort();
+        assert_eq!(form.filtered_rows(), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn register_list_information_periodic_rows() {
+        let mut db = register_db();
+        db.write_information_record(
+            "КурсыВалют",
+            information_record(Some("01.01.2026 00:00:00"), "USD", 90.5),
+        )
+        .unwrap();
+        db.write_information_record(
+            "КурсыВалют",
+            information_record(Some("02.01.2026 00:00:00"), "USD", 91.0),
+        )
+        .unwrap();
+
+        let form = RegisterListForm::open(&db, "КурсыВалют").unwrap();
+        assert_eq!(form.list.rows.len(), 2);
+        let row = &form.list.rows[0];
+        assert_eq!(row.date, "01.01.2026 00:00:00");
+        assert_eq!(
+            row.values.get("Период"),
+            Some(&Value::Date("01.01.2026 00:00:00".into()))
+        );
+        assert_eq!(
+            row.values.get("Валюта"),
+            Some(&Value::String("USD".into()))
+        );
+        assert_eq!(row.values.get("Курс"), Some(&Value::Number(90.5)));
+    }
+
+    #[test]
+    fn register_list_information_non_periodic_rows() {
+        let mut db = register_db();
+        db.write_information_record(
+            "Склады",
+            information_record(Some("01.01.2026 00:00:00"), "EUR", 100.0),
+        )
+        .unwrap();
+
+        let form = RegisterListForm::open(&db, "Склады").unwrap();
+        assert_eq!(form.list.rows.len(), 1);
+        let row = &form.list.rows[0];
+        // Non-periodic registers ignore the period and have no Период column.
+        assert!(row.date.is_empty());
+        assert!(!row.values.contains_key("Период"));
+        assert_eq!(
+            row.values.get("Валюта"),
+            Some(&Value::String("EUR".into()))
+        );
+        assert_eq!(row.values.get("Курс"), Some(&Value::Number(100.0)));
+    }
+
+    #[test]
+    fn register_list_empty_register() {
+        let db = register_db();
+        let form = RegisterListForm::open(&db, "ОстаткиТоваров").unwrap();
+        assert!(form.list.rows.is_empty());
+        assert!(form.filtered_rows().is_empty());
+        assert!(form.visible_rows().is_empty());
+        assert!(form.selected_row().is_none());
+    }
+
+    #[test]
+    fn register_list_unknown_register_errors() {
+        let db = register_db();
+        assert!(matches!(
+            RegisterListForm::open(&db, "НетТакого"),
+            Err(FormError::Db(DbError::ObjectNotFound(_)))
+        ));
+        // A catalog is not a register.
+        assert!(matches!(
+            RegisterListForm::open(&db, "Номенклатура"),
+            Err(FormError::Db(DbError::NotARegister(_)))
+        ));
+    }
+
+    #[test]
+    fn register_list_selection_stable_after_filtering() {
+        let mut db = register_db();
+        let a = db
+            .create_catalog_item("Номенклатура", "", "Товар А")
+            .unwrap();
+        let b = db
+            .create_catalog_item("Номенклатура", "", "Товар Б")
+            .unwrap();
+        post_order(&mut db, "10.01.2026 10:00:00", &a, 1.0);
+        post_order(&mut db, "11.01.2026 10:00:00", &b, 2.0);
+
+        let mut form = RegisterListForm::open(&db, "ОстаткиТоваров").unwrap();
+        let key = form.list.rows[1].key.clone();
+        assert!(form.select_by_key(&key));
+        form.add_filter("Номенклатура", Value::Ref(a), CompareOp::Eq);
+        assert_eq!(form.filtered_rows(), vec![0]);
+        // Selection is an index into `rows`, unaffected by the filter.
+        assert_eq!(form.selected_key(), Some(key.as_str()));
+        form.clear_filters();
+        form.set_sort("Количество", false);
+        assert_eq!(form.selected_key(), Some(key.as_str()));
     }
 }

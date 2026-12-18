@@ -6,10 +6,10 @@
 use crate::app::{jesc, num, parse_num};
 use crate::apply_config::{self, ApplyError, ApplyReport};
 use crate::core::{Db, DocumentObject, PostingRule, TabularRow, Value};
-use crate::designer::ConfigModel;
+use crate::designer::{diff_model_against_db, ConfigDiff, ConfigModel, DiffEntry};
 use crate::forms::{ItemForm, ListForm};
 use crate::meta::demo::demo_configuration;
-use crate::meta::ObjectKind;
+use crate::meta::{MetadataObject, ObjectKind};
 use crate::storage::Cd1File;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -36,6 +36,38 @@ pub struct Session {
     /// Source infobase file when the session was opened from a real base
     /// (`Session::open_base`, i.e. `CLONE1C_BASE`). Needed for write-back.
     source_base: Option<PathBuf>,
+}
+
+/// How a designer configuration is applied to a session.
+///
+/// Parsed from the optional `mode` member of a `/designer/apply` request body:
+/// absent (or `"full"`) keeps the original full-synchronization contract,
+/// `"merge"` applies the model as a project on top of the base.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyMode {
+    /// Synchronize the database with the model (removes what it omits).
+    Full,
+    /// Add or update the model's objects and keep the rest of the base.
+    Merge,
+}
+
+impl ApplyMode {
+    /// Parse the request's `mode` member; `None` means [`ApplyMode::Full`].
+    pub fn parse(mode: Option<&str>) -> Result<ApplyMode, String> {
+        match mode {
+            None | Some("full") => Ok(ApplyMode::Full),
+            Some("merge") => Ok(ApplyMode::Merge),
+            Some(other) => Err(format!(
+                "unknown apply mode '{}': expected 'full' or 'merge'",
+                other
+            )),
+        }
+    }
+
+    /// Whether this mode keeps base objects the model does not mention.
+    pub fn is_merge(self) -> bool {
+        matches!(self, ApplyMode::Merge)
+    }
 }
 
 fn posting_rule() -> PostingRule {
@@ -156,6 +188,66 @@ impl Session {
         }
     }
 
+    /// Apply a designer configuration to this session's database as a project
+    /// on top of it with [`apply_config::apply_model_merged`].
+    ///
+    /// Merge-style counterpart of [`Session::apply_configuration`]: modeled
+    /// objects are added or updated while base objects the model does not
+    /// mention are kept. Like it, the update is atomic (on error the database
+    /// and the open forms are unchanged), posting rules that still refer to an
+    /// existing document and register are kept, and the open list/item forms
+    /// are closed on success.
+    pub fn apply_configuration_merged(
+        &mut self,
+        model: &ConfigModel,
+    ) -> Result<ApplyReport, String> {
+        let posting_rules = std::mem::take(&mut self.db.posting_rules);
+        match apply_config::apply_model_merged(model, &mut self.db) {
+            Ok(report) => {
+                self.db.posting_rules = posting_rules
+                    .into_iter()
+                    .filter(|rule| {
+                        matches!(self.db.config.object(&rule.document),
+                            Some(object) if object.kind == ObjectKind::Document)
+                            && matches!(self.db.config.object(&rule.register),
+                                Some(object) if object.kind == ObjectKind::AccumulationRegister)
+                    })
+                    .collect();
+                self.go_home();
+                Ok(report)
+            }
+            Err(err) => {
+                self.db.posting_rules = posting_rules;
+                Err(err.to_string())
+            }
+        }
+    }
+
+    /// Preview of applying a designer configuration to this session's
+    /// database, without changing it.
+    ///
+    /// [`ApplyMode::Full`] uses
+    /// [`crate::designer::diff_model_against_db`]: the model is the complete
+    /// configuration, so objects it omits are reported as removed.
+    /// [`ApplyMode::Merge`] compares against the configuration a merged apply
+    /// would produce (base overlaid with the model): base objects the model
+    /// does not mention are kept, so they are not reported, and only the
+    /// model's real additions and updates appear.
+    ///
+    /// The merge target is computed on a scratch copy of the configuration, so
+    /// the session (database and open forms) is never changed; an invalid
+    /// model is returned as an error instead.
+    pub fn preview_configuration_apply(
+        &self,
+        model: &ConfigModel,
+        mode: ApplyMode,
+    ) -> Result<ConfigDiff, String> {
+        match mode {
+            ApplyMode::Full => Ok(diff_model_against_db(model, &self.db)),
+            ApplyMode::Merge => merge_preview(&self.db, model),
+        }
+    }
+
     /// Load a real infobase with the data-driven persistence loader.
     ///
     /// The source path is remembered (canonicalized) so the modified database
@@ -174,6 +266,15 @@ impl Session {
     /// Source infobase file this session was opened from, if any.
     pub fn source_base(&self) -> Option<&Path> {
         self.source_base.as_deref()
+    }
+
+    /// Remember `path` as the source infobase of this session.
+    ///
+    /// Used by the headless server to attach the `CLONE1C_BASE` file to the
+    /// sessions it builds from a base snapshot, so configuration export and
+    /// write-back have something to read from and copy.
+    pub fn set_source_base(&mut self, path: impl Into<PathBuf>) {
+        self.source_base = Some(path.into());
     }
 
     /// Write the current database into a copy of the source infobase at
@@ -228,6 +329,55 @@ impl Session {
         let target = dir.join(name);
         self.save_to(&target)?;
         Ok(target)
+    }
+
+    /// Editable CONFIG metadata bundle of the source infobase, in the text
+    /// format of [`crate::core::persist::configuration_text_from_cd1`]
+    /// (`#CONFIG-BUNDLE 1` banner, one `#FILE`/`#DATA` pair per metadata file).
+    ///
+    /// A session opened without a real base (`Session::new` /
+    /// `Session::with_db`) has no CONFIG stream to export and returns an
+    /// error, like [`Session::save_to`].
+    pub fn configuration_bundle(&self) -> Result<String, String> {
+        let source = self.source_base.as_deref().ok_or_else(|| {
+            "no source infobase: open the session from a real base \
+             (Session::open_base / CLONE1C_BASE) before exporting the configuration"
+                .to_string()
+        })?;
+        crate::core::persist::configuration_text_from_cd1(source).map_err(|e| e.to_string())
+    }
+
+    /// Write an edited CONFIG bundle (as returned by
+    /// [`Session::configuration_bundle`]) into a copy of the source infobase
+    /// at `target`, using
+    /// [`crate::core::persist::save_configuration_to_copy`]. Missing parent
+    /// directories of `target` are created.
+    ///
+    /// Like [`Session::save_to`], the source infobase itself is never
+    /// modified: a `target` that resolves to the source file is refused, and a
+    /// session without a real base returns an error.
+    pub fn save_configuration_bundle(&self, target: &Path, text: &str) -> Result<(), String> {
+        let source = self.source_base.as_deref().ok_or_else(|| {
+            "no source infobase: open the session from a real base \
+             (Session::open_base / CLONE1C_BASE) before saving the configuration"
+                .to_string()
+        })?;
+        if let Some(parent) = target.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("creating {}: {}", parent.display(), e))?;
+            }
+        }
+        let target_resolved = resolve_target_path(target)?;
+        let source_resolved = resolve_target_path(source)?;
+        if same_path(&source_resolved, &target_resolved) {
+            return Err(format!(
+                "refusing to overwrite the source infobase {}: choose a copy target",
+                source.display()
+            ));
+        }
+        crate::core::persist::save_configuration_to_copy(source, target, text)
+            .map_err(|e| e.to_string())
     }
 
     /// Effective UI kind for the session (`""`, `docList`, `docItem`,
@@ -698,6 +848,134 @@ impl Session {
     }
 }
 
+/// Detail prefix [`ConfigDiff::has_destructive_changes`] treats as a kind
+/// change (the same text as `designer::diff`).
+const KIND_CHANGE_DETAIL: &str = "вид изменён";
+
+fn preview_entry(object: &str, attribute: Option<&str>, detail: &str) -> DiffEntry {
+    DiffEntry {
+        object: object.to_string(),
+        attribute: attribute.map(str::to_string),
+        detail: detail.to_string(),
+    }
+}
+
+/// Diff of a merged apply: the base configuration against the merged target.
+///
+/// The merged target is produced by [`apply_config::apply_model_merged`] on a
+/// scratch database, so it uses exactly the same overlay rules as the real
+/// apply. Its [`ApplyReport`] already lists added objects/attributes, changed
+/// attributes and dropped posting rules; the object-level changes are compared
+/// here (the report also counts attribute changes as object changes).
+fn merge_preview(base: &Db, model: &ConfigModel) -> Result<ConfigDiff, String> {
+    let mut scratch = Db::new(base.config.clone());
+    let report = apply_config::apply_model_merged(model, &mut scratch)
+        .map_err(|e| e.to_string())?;
+    let target = &scratch.config;
+    let mut diff = ConfigDiff::default();
+    for name in &report.migration.added_objects {
+        diff.added_objects.push(preview_entry(name, None, "добавлен"));
+    }
+    for (name, _rows) in &report.migration.removed_objects {
+        diff.removed_objects.push(preview_entry(name, None, "удалён"));
+    }
+    for object in &target.objects {
+        let Some(old) = base.config.object(&object.name) else {
+            continue;
+        };
+        if let Some(detail) = object_change_detail(old, object) {
+            diff.changed_objects
+                .push(preview_entry(&object.name, None, &detail));
+        }
+    }
+    for (object, attribute) in &report.migration.added_attributes {
+        diff.added_attributes
+            .push(preview_entry(object, Some(attribute), "добавлен"));
+    }
+    for (object, attribute) in &report.migration.removed_attributes {
+        diff.removed_attributes
+            .push(preview_entry(object, Some(attribute), "удалён"));
+    }
+    for (object, attribute) in &report.changed_attributes {
+        diff.changed_attributes
+            .push(preview_entry(object, Some(attribute), "изменён"));
+    }
+    diff.dropped_posting_rules = report.migration.dropped_posting_rules;
+    Ok(diff)
+}
+
+/// Object-level difference between two versions of the same object (attributes
+/// and tabular columns are reported separately, as in `designer::diff`).
+fn object_change_detail(base: &MetadataObject, target: &MetadataObject) -> Option<String> {
+    if base.kind != target.kind {
+        return Some(KIND_CHANGE_DETAIL.to_string());
+    }
+    if base.synonym != target.synonym {
+        return Some("синоним изменён".to_string());
+    }
+    if base.module.trim().is_empty() != target.module.trim().is_empty() {
+        return Some(
+            if target.module.trim().is_empty() {
+                "модуль удалён"
+            } else {
+                "модуль добавлен"
+            }
+            .to_string(),
+        );
+    }
+    if base.posting != target.posting {
+        return Some(
+            if target.posting {
+                "проведение включено"
+            } else {
+                "проведение выключено"
+            }
+            .to_string(),
+        );
+    }
+    if base.number_length != target.number_length {
+        return Some(format!(
+            "длина номера: {} -> {}",
+            base.number_length, target.number_length
+        ));
+    }
+    if base.number_auto != target.number_auto {
+        return Some(
+            if target.number_auto {
+                "автонумерация включена"
+            } else {
+                "автонумерация выключена"
+            }
+            .to_string(),
+        );
+    }
+    for form in &base.forms {
+        match target.forms.iter().find(|f| f.name == form.name) {
+            None => return Some(format!("форма '{}' удалена", form.name)),
+            Some(updated) if updated.kind != form.kind => {
+                return Some(format!("вид формы '{}' изменён", form.name))
+            }
+            Some(_) => {}
+        }
+    }
+    for form in &target.forms {
+        if base.forms.iter().all(|f| f.name != form.name) {
+            return Some(format!("форма '{}' добавлена", form.name));
+        }
+    }
+    for section in &base.tabular_sections {
+        if target.tabular_section(&section.name).is_none() {
+            return Some(format!("табличная часть '{}' удалена", section.name));
+        }
+    }
+    for section in &target.tabular_sections {
+        if base.tabular_section(&section.name).is_none() {
+            return Some(format!("табличная часть '{}' добавлена", section.name));
+        }
+    }
+    None
+}
+
 /// `/state` JSON; `None` mirrors legacy `enterprise:null`.
 pub fn state_json(session: Option<&Session>) -> String {
     match session {
@@ -1045,7 +1323,7 @@ mod tests {
 
     // ---- applying a designer configuration --------------------------------
 
-    use crate::designer::{AttrDef, ObjectRef, TypeDef};
+    use crate::designer::{AttrDef, ObjectRef, Project, TypeDef};
 
     fn catalog_model() -> ConfigModel {
         let mut model = ConfigModel::new("Тестовая", "Тестовая");
@@ -1146,6 +1424,131 @@ mod tests {
         assert_eq!(s.db.catalogs.len(), model.catalogs.len());
     }
 
+    // ---- applying a designer configuration in merge mode -------------------
+
+    #[test]
+    fn merged_apply_keeps_base_objects_and_closes_forms() {
+        let mut s = Session::new();
+        s.apply_op("enterprise.openSection", "", "Заказы");
+        assert!(!s.kind().is_empty());
+
+        let mut model = ConfigModel::new("Тестовая", "Тестовая");
+        model.add_catalog("Валюты", "Валюты").unwrap();
+        let report = s.apply_configuration_merged(&model).unwrap();
+
+        assert!(s.db.config.object("Номенклатура").is_some());
+        assert!(s.db.config.object("Заказы").is_some());
+        assert!(s.db.config.object("ОстаткиТоваров").is_some());
+        assert!(s.db.config.object("Валюты").is_some());
+        assert!(report.migration.removed_objects.is_empty());
+        assert!(report.kept_objects > 0, "{:?}", report);
+        assert!(s.kind().is_empty());
+        assert!(s.list.is_none());
+    }
+
+    #[test]
+    fn merged_apply_updates_a_model_attribute_and_keeps_values() {
+        let mut s = Session::new();
+        s.db.create_catalog_item("Номенклатура", "", "Товар").unwrap();
+        s.db.catalog_item_mut("Номенклатура", "000000001")
+            .unwrap()
+            .attrs
+            .insert("Цена".into(), Value::Number(5.0));
+
+        let mut model = ConfigModel::from_configuration(&s.db.config);
+        model
+            .set_attribute_type(&ObjectRef::catalog("Номенклатура"), "Цена", TypeDef::String)
+            .unwrap();
+        let report = s.apply_configuration_merged(&model).unwrap();
+
+        assert!(report
+            .changed_attributes
+            .contains(&("Номенклатура".to_string(), "Цена".to_string())));
+        let ty = &s
+            .db
+            .config
+            .object("Номенклатура")
+            .unwrap()
+            .attribute("Цена")
+            .unwrap()
+            .ty;
+        assert!(matches!(ty, crate::meta::TypeDef::String { .. }), "{:?}", ty);
+        // Base objects and stored data survive a merged apply.
+        assert!(s.db.config.object("ОстаткиТоваров").is_some());
+        assert_eq!(s.db.catalog_items("Номенклатура").len(), 1);
+        assert_eq!(
+            s.db.catalog_item("Номенклатура", "000000001")
+                .unwrap()
+                .attrs
+                .get("Цена"),
+            Some(&Value::Number(5.0))
+        );
+    }
+
+    #[test]
+    fn full_apply_still_removes_what_the_model_omits() {
+        let mut s = Session::new();
+        let mut model = ConfigModel::new("Тестовая", "Тестовая");
+        model.add_catalog("Валюты", "Валюты").unwrap();
+
+        s.apply_configuration_merged(&model).unwrap();
+        assert!(s.db.config.object("Номенклатура").is_some());
+
+        s.apply_configuration(&model).unwrap();
+        assert!(s.db.config.object("Номенклатура").is_none());
+        assert!(s.db.config.object("Валюты").is_some());
+    }
+
+    #[test]
+    fn merged_apply_invalid_model_leaves_the_session_unchanged() {
+        let mut s = Session::new();
+        s.apply_op("enterprise.openSection", "", "Заказы");
+        let before_config = s.db.config.clone();
+        let before_kind = s.kind().to_string();
+        let before_rows = s.list.as_ref().map(|l| l.rows.len());
+
+        let mut model = ConfigModel::new("Тестовая", "Тестовая");
+        model.add_catalog("Дубль", "Дубль").unwrap();
+        // Same name in the document collection: invalid as one configuration.
+        model.add_document("Дубль", "Дубль").unwrap();
+        let err = s.apply_configuration_merged(&model).unwrap_err();
+
+        assert!(err.contains("duplicate object name"), "{}", err);
+        assert_eq!(s.db.config, before_config);
+        assert_eq!(s.kind(), before_kind);
+        assert_eq!(s.list.as_ref().map(|l| l.rows.len()), before_rows);
+        assert!(s.item.is_none());
+    }
+
+    #[test]
+    fn merged_apply_is_idempotent() {
+        let mut s = Session::new();
+        let mut model = ConfigModel::from_configuration(&s.db.config);
+        model.add_catalog("Валюты", "Валюты").unwrap();
+
+        let first = s.apply_configuration_merged(&model).unwrap();
+        assert!(!first.is_empty());
+        let objects = s.db.config.objects.len();
+
+        let second = s.apply_configuration_merged(&model).unwrap();
+        assert!(second.is_empty(), "{:?}", second);
+        assert_eq!(second.kept_objects, first.kept_objects);
+        assert_eq!(s.db.config.objects.len(), objects);
+    }
+
+    #[test]
+    fn apply_mode_parsing_defaults_to_full_and_rejects_unknown() {
+        assert_eq!(ApplyMode::parse(None).unwrap(), ApplyMode::Full);
+        assert_eq!(ApplyMode::parse(Some("full")).unwrap(), ApplyMode::Full);
+        assert_eq!(ApplyMode::parse(Some("merge")).unwrap(), ApplyMode::Merge);
+        assert!(ApplyMode::parse(Some("merge")).unwrap().is_merge());
+        assert!(!ApplyMode::parse(None).unwrap().is_merge());
+
+        let err = ApplyMode::parse(Some("partial")).unwrap_err();
+        assert!(err.contains("unknown apply mode"), "{}", err);
+        assert!(err.contains("partial"), "{}", err);
+    }
+
     #[test]
     fn applied_configuration_database_saves_and_reloads() {
         let Some(real) = real_base() else {
@@ -1186,5 +1589,283 @@ mod tests {
         assert_eq!(written, out.join("source.1CD"));
         let reloaded = Session::open_base(&written).unwrap();
         assert_eq!(reloaded.db.documents("Заказы").len(), 2);
+    }
+
+    // ---- CONFIG bundle through the session --------------------------------
+
+    /// Configuration decoded from the infobase at `path`.
+    fn config_for(path: &Path) -> crate::meta::Configuration {
+        let file = Cd1File::open(path).unwrap();
+        crate::meta::loader::load_configuration(&file).unwrap()
+    }
+
+    /// Replace the `#DATA` line of the `#FILE <name>` section of a bundle.
+    fn with_bundle_data(bundle: &str, name: &str, text: &str) -> String {
+        let mut out = String::new();
+        let mut replacing = false;
+        let mut found = false;
+        for line in bundle.lines() {
+            if replacing {
+                let escaped = text
+                    .replace('\\', "\\\\")
+                    .replace('\n', "\\n")
+                    .replace('\r', "\\r");
+                out.push_str("#DATA ");
+                out.push_str(&escaped);
+                out.push('\n');
+                replacing = false;
+            } else if line == format!("#FILE {}", name) {
+                out.push_str(line);
+                out.push('\n');
+                replacing = true;
+                found = true;
+            } else {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        assert!(found && !replacing, "bundle has no complete {:?} section", name);
+        out
+    }
+
+    #[test]
+    fn configuration_bundle_from_a_source_base_has_the_banner() {
+        let Some((_dir, _source, s)) = open_temp_copy("bundle-read") else {
+            return;
+        };
+        let bundle = s.configuration_bundle().unwrap();
+        assert!(bundle.starts_with("#CONFIG-BUNDLE 1"));
+        assert!(bundle.contains("#CONFIG-BUNDLE 1"));
+        assert!(bundle.contains("#FILE root"));
+    }
+
+    #[test]
+    fn saved_configuration_bundle_reloads_the_same_configuration() {
+        let Some((dir, source, s)) = open_temp_copy("bundle-save") else {
+            return;
+        };
+        let before_bytes = std::fs::read(&source).unwrap();
+        let before = config_for(&source);
+        let bundle = s.configuration_bundle().unwrap();
+        let target = dir.0.join("config-copy.1CD");
+
+        s.save_configuration_bundle(&target, &bundle).unwrap();
+
+        assert_eq!(std::fs::read(&source).unwrap(), before_bytes, "source was modified");
+        assert_eq!(config_for(&target), before);
+    }
+
+    #[test]
+    fn save_configuration_bundle_refuses_the_source_infobase() {
+        let Some((_dir, source, s)) = open_temp_copy("bundle-guard") else {
+            return;
+        };
+        let bundle = s.configuration_bundle().unwrap();
+        let before = std::fs::read(&source).unwrap();
+        let err = s
+            .save_configuration_bundle(&source, &bundle)
+            .unwrap_err();
+        assert!(err.contains("refusing"), "{}", err);
+        assert_eq!(std::fs::read(&source).unwrap(), before);
+    }
+
+    #[test]
+    fn configuration_bundle_without_a_source_base_is_an_error() {
+        let dir = TempDir::new("bundle-no-source");
+        let s = Session::new();
+        let err = s.configuration_bundle().unwrap_err();
+        assert!(err.contains("no source infobase"), "{}", err);
+        let target = dir.0.join("out.1CD");
+        let err = s
+            .save_configuration_bundle(&target, "#CONFIG-BUNDLE 1\n")
+            .unwrap_err();
+        assert!(err.contains("no source infobase"), "{}", err);
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn changed_version_in_a_bundle_reloads_the_changed_version() {
+        let Some((dir, source, s)) = open_temp_copy("bundle-version") else {
+            return;
+        };
+        let bundle = s.configuration_bundle().unwrap();
+        let changed = with_bundle_data(&bundle, "version", "{2,424242}");
+        let target = dir.0.join("version.1CD");
+
+        s.save_configuration_bundle(&target, &changed).unwrap();
+
+        let before = config_for(&source);
+        let after = config_for(&target);
+        assert_ne!(before.version, "424242");
+        assert_eq!(after.version, "424242");
+        assert_eq!(after.name, before.name);
+    }
+
+    #[test]
+    fn malformed_configuration_bundle_is_refused_without_a_target() {
+        let Some((dir, _source, s)) = open_temp_copy("bundle-bad") else {
+            return;
+        };
+        let target = dir.0.join("bad.1CD");
+        let err = s.save_configuration_bundle(&target, "not a bundle").unwrap_err();
+        assert!(err.contains("CONFIG bundle"), "{}", err);
+        assert!(!target.exists());
+    }
+
+    // ---- previewing a designer configuration apply ------------------------
+
+    #[test]
+    fn preview_full_reports_removals_of_a_smaller_project() {
+        let mut base_model = catalog_model();
+        base_model.add_catalog("Валюты", "Валюты").unwrap();
+        let s = Session::from_model(&base_model).unwrap();
+
+        let smaller = catalog_model();
+        let diff = s
+            .preview_configuration_apply(&smaller, ApplyMode::Full)
+            .unwrap();
+        assert_eq!(diff.removed_objects.len(), 1, "{:?}", diff);
+        assert_eq!(diff.removed_objects[0].object, "Валюты");
+
+        // Merge keeps the base objects the model omits.
+        let merged = s
+            .preview_configuration_apply(&smaller, ApplyMode::Merge)
+            .unwrap();
+        assert!(merged.removed_objects.is_empty(), "{:?}", merged);
+        assert!(merged.removed_attributes.is_empty(), "{:?}", merged);
+    }
+
+    #[test]
+    fn preview_merge_reports_only_model_changes() {
+        let model = catalog_model();
+        let s = Session::from_model(&model).unwrap();
+
+        let mut changed = model.clone();
+        changed.add_catalog("Валюты", "Валюты").unwrap();
+        changed
+            .add_attribute(
+                &ObjectRef::catalog("Товары"),
+                AttrDef::new("Артикул", "Артикул", TypeDef::String),
+            )
+            .unwrap();
+
+        let diff = s
+            .preview_configuration_apply(&changed, ApplyMode::Merge)
+            .unwrap();
+        assert_eq!(diff.added_objects.len(), 1, "{:?}", diff);
+        assert_eq!(diff.added_objects[0].object, "Валюты");
+        assert_eq!(diff.added_attributes.len(), 1, "{:?}", diff);
+        assert_eq!(diff.added_attributes[0].object, "Товары");
+        assert_eq!(
+            diff.added_attributes[0].attribute.as_deref(),
+            Some("Артикул")
+        );
+        assert!(diff.removed_objects.is_empty(), "{:?}", diff);
+        assert!(diff.removed_attributes.is_empty(), "{:?}", diff);
+        assert!(diff.changed_objects.is_empty(), "{:?}", diff.changed_objects);
+        assert!(diff.changed_attributes.is_empty(), "{:?}", diff);
+    }
+
+    #[test]
+    fn preview_identical_model_is_empty_in_both_modes() {
+        let model = catalog_model();
+        let s = Session::from_model(&model).unwrap();
+        for mode in [ApplyMode::Full, ApplyMode::Merge] {
+            let diff = s.preview_configuration_apply(&model, mode).unwrap();
+            assert!(diff.is_empty(), "{:?}: {:?}", mode, diff);
+            assert_eq!(diff.summary(), "Изменений нет");
+        }
+    }
+
+    #[test]
+    fn preview_marks_removals_of_stored_rows_as_destructive() {
+        let model = catalog_model();
+        let mut s = Session::from_model(&model).unwrap();
+        s.db.create_catalog_item("Товары", "", "Товар").unwrap();
+
+        let empty = ConfigModel::new("Тестовая", "Тестовая");
+        let diff = s
+            .preview_configuration_apply(&empty, ApplyMode::Full)
+            .unwrap();
+        assert!(!diff.removed_objects.is_empty(), "{:?}", diff);
+        assert!(diff.has_destructive_changes(&s.db));
+
+        // Merge keeps the catalog, so it reports nothing and loses nothing.
+        let merged = s
+            .preview_configuration_apply(&empty, ApplyMode::Merge)
+            .unwrap();
+        assert!(merged.is_empty(), "{:?}", merged);
+        assert!(!merged.has_destructive_changes(&s.db));
+
+        // A kind change of a non-empty object is destructive in merge mode too.
+        let mut kind_changed = ConfigModel::new("Тестовая", "Тестовая");
+        kind_changed.add_document("Товары", "Товары").unwrap();
+        let diff = s
+            .preview_configuration_apply(&kind_changed, ApplyMode::Merge)
+            .unwrap();
+        assert!(
+            diff.changed_objects
+                .iter()
+                .any(|e| e.detail.starts_with(KIND_CHANGE_DETAIL)),
+            "{:?}",
+            diff
+        );
+        assert!(diff.has_destructive_changes(&s.db));
+    }
+
+    #[test]
+    fn preview_mode_defaults_to_full() {
+        assert_eq!(ApplyMode::parse(None).unwrap(), ApplyMode::Full);
+        assert_eq!(ApplyMode::parse(Some("full")).unwrap(), ApplyMode::Full);
+        assert_eq!(ApplyMode::parse(Some("merge")).unwrap(), ApplyMode::Merge);
+        assert!(ApplyMode::parse(Some("partial")).is_err());
+
+        // The default mode has full-synchronization semantics.
+        let mut base_model = catalog_model();
+        base_model.add_catalog("Валюты", "Валюты").unwrap();
+        let s = Session::from_model(&base_model).unwrap();
+        let smaller = catalog_model();
+        let default_mode = ApplyMode::parse(None).unwrap();
+        let diff = s
+            .preview_configuration_apply(&smaller, default_mode)
+            .unwrap();
+        assert!(!diff.removed_objects.is_empty(), "{:?}", diff);
+    }
+
+    #[test]
+    fn preview_project_open_rejects_a_missing_path() {
+        let dir = TempDir::new("preview-missing");
+        let missing = dir.0.join("no-such-project.cl1c");
+        let err = Project::open(&missing).unwrap_err();
+        assert!(matches!(err, crate::designer::ProjectError::Io { .. }), "{:?}", err);
+        assert!(err.to_string().contains("no-such-project"), "{}", err);
+    }
+
+    #[test]
+    fn preview_never_changes_the_session() {
+        let model = catalog_model();
+        let mut s = Session::from_model(&model).unwrap();
+        s.apply_op("enterprise.openSection", "", "Товары");
+        s.db.create_catalog_item("Товары", "", "Товар").unwrap();
+        let before_config = s.db.config.clone();
+        let before_kind = s.kind().to_string();
+        let before_items = s.db.catalog_items("Товары").len();
+
+        let empty = ConfigModel::new("Тестовая", "Тестовая");
+        s.preview_configuration_apply(&empty, ApplyMode::Full).unwrap();
+        s.preview_configuration_apply(&empty, ApplyMode::Merge).unwrap();
+
+        // An invalid model is an error, not a partial apply.
+        let mut invalid = ConfigModel::new("Тестовая", "Тестовая");
+        invalid.add_catalog("Дубль", "Дубль").unwrap();
+        invalid.add_document("Дубль", "Дубль").unwrap();
+        let err = s
+            .preview_configuration_apply(&invalid, ApplyMode::Merge)
+            .unwrap_err();
+        assert!(err.contains("duplicate object name"), "{}", err);
+
+        assert_eq!(s.db.config, before_config);
+        assert_eq!(s.kind(), before_kind);
+        assert_eq!(s.db.catalog_items("Товары").len(), before_items);
     }
 }
