@@ -127,16 +127,40 @@ pub fn derive_dt_tables(
             ObjectKind::Document => "Document",
             _ => continue,
         };
-        let Some(mapping) = name_mappings
+        let mapping = name_mappings
             .iter()
-            .find(|m| m.kind == prefix && m.name == object.name)
-        else {
+            .find(|m| m.kind == prefix && m.name == object.name);
+        let config_guid = config_guids
+            .iter()
+            .find(|g| g.object_name == object.name);
+        // Table name: the `.si` name map when present, otherwise `DBNames`
+        // (object GUID -> `Reference<id>` / `Document<id>`).
+        let table_name = match mapping {
+            Some(m) => Some(m.table_name.clone()),
+            None => {
+                let table_prefix = match object.kind {
+                    ObjectKind::Catalog => "Reference",
+                    ObjectKind::Document => "Document",
+                    _ => continue,
+                };
+                config_guid
+                    .map(|g| g.object_guid.as_str())
+                    .and_then(|guid| {
+                        db_names.iter().find(|e| {
+                            e.guid.eq_ignore_ascii_case(guid)
+                                && e.name.eq_ignore_ascii_case(table_prefix)
+                        })
+                    })
+                    .map(|e| format!("{}{}", e.name, e.id))
+            }
+        };
+        let Some(table_name) = table_name else {
             continue;
         };
         let Some(table) = schema
             .tables
             .iter()
-            .find(|t| t.name.eq_ignore_ascii_case(&mapping.table_name))
+            .find(|t| t.name.eq_ignore_ascii_case(&table_name))
         else {
             continue;
         };
@@ -757,6 +781,63 @@ mod tests {
         assert_eq!(ts.attributes.len(), 1);
         assert_eq!(ts.attributes[0].0, "Сумма");
         assert_eq!(ts.attributes[0].1.name, "Fld102");
+    }
+
+    #[test]
+    fn derives_dt_tables_from_db_names_without_si_maps() {
+        let config = Configuration {
+            name: "Тест".into(),
+            synonym: "Тест".into(),
+            version: "1".into(),
+            objects: vec![MetadataObject {
+                name: "Товары".into(),
+                synonym: "Товары".into(),
+                kind: ObjectKind::Catalog,
+                attributes: Vec::new(),
+                tabular_sections: Vec::new(),
+                forms: Vec::new(),
+                module: String::new(),
+                posting: false,
+                number_length: 0,
+                number_auto: true,
+                periodic: false,
+            }],
+            subsystems: Vec::new(),
+        };
+        let schema = DbSchema {
+            version: 0,
+            tables: vec![crate::meta::loader::SchemaTable {
+                name: "Reference53".into(),
+                kind: "N".into(),
+                id: 53,
+                owner: String::new(),
+                fields: ["ID", "Code", "Description", "Marked"]
+                    .iter()
+                    .map(|f| schema_field(f))
+                    .collect(),
+                sub_tables: Vec::new(),
+                indexes: Vec::new(),
+                category: "R".into(),
+                flags: 1,
+            }],
+        };
+        // No `.si` name maps: the table comes from DBNames by object GUID.
+        let db_names = vec![DbNameEntry {
+            guid: "obj-guid".into(),
+            name: "Reference".into(),
+            id: 53,
+        }];
+        let config_guids = vec![ConfigObjectGuid {
+            object_name: "Товары".into(),
+            object_guid: "obj-guid".into(),
+            attributes: Vec::new(),
+            tabular_sections: Vec::new(),
+        }];
+
+        let tables = derive_dt_tables(&config, &schema, &[], &db_names, &config_guids);
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].table, "Reference53");
+        assert_eq!(tables[0].code_field.as_deref(), Some("Code"));
     }
 
     #[test]
