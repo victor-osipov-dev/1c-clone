@@ -359,6 +359,188 @@ impl<R: Read> DtReader<R> {
             .remove(table)
             .unwrap_or_default())
     }
+
+    /// Streams the `DataBase` section and calls `visit` for every row of
+    /// every table, in `DBSchema` order (the table index is the position in
+    /// the schema). Rows are decoded into per-field values: `None` for a null
+    /// field, otherwise the field value (binary fields are concatenated into
+    /// one [`DtValue::Bin`]).
+    pub fn read_database<F>(mut self, mut visit: F) -> Result<Vec<String>, String>
+    where
+        F: FnMut(usize, Vec<Option<DtValue>>) -> Result<(), String>,
+    {
+        loop {
+            match self.next_token()? {
+                None => return Ok(Vec::new()),
+                Some(Token::Open) => {
+                    let first = self.next_element()?;
+                    if !matches!(&first, Some(DtValue::Bin(b)) if b == b"DataBase") {
+                        self.skip_list()?;
+                        continue;
+                    }
+                    // `[DataBase, [DBSchema, table0, table1, ...]]`.
+                    if self.next_token()? != Some(Token::Open) {
+                        return Err("DataBase section has no container list".to_string());
+                    }
+                    let schema = match self.next_token()? {
+                        Some(Token::Open) => self.collect_list()?,
+                        Some(Token::Close) => return Ok(Vec::new()),
+                        other => {
+                            return Err(format!("unexpected DataBase schema token {:?}", other))
+                        }
+                    };
+                    let names = schema_table_names(&schema);
+                    let mut index = 0usize;
+                    loop {
+                        match self.next_token()? {
+                            None => return Err("unterminated DataBase section".to_string()),
+                            Some(Token::Close) => return Ok(names),
+                            Some(Token::Open) => {
+                                self.read_table_rows(index, &mut visit)?;
+                                index += 1;
+                            }
+                            Some(Token::Value(_)) => {}
+                        }
+                    }
+                }
+                Some(token) => {
+                    return Err(format!("unexpected DT token at top level: {:?}", token))
+                }
+            }
+        }
+    }
+
+    /// Reads one table list `[0, row, row, ...]` (already opened).
+    fn read_table_rows<F>(&mut self, index: usize, visit: &mut F) -> Result<(), String>
+    where
+        F: FnMut(usize, Vec<Option<DtValue>>) -> Result<(), String>,
+    {
+        loop {
+            match self.next_token()? {
+                None => return Err("unterminated DT table".to_string()),
+                Some(Token::Close) => return Ok(()),
+                Some(Token::Open) => {
+                    let row = self.collect_list()?;
+                    if let DtValue::List(items) = row {
+                        visit(index, decode_row(&items))?;
+                    }
+                }
+                Some(Token::Value(_)) => {}
+            }
+        }
+    }
+}
+
+/// Table names in `DBSchema` order: `[version, [count, table...]]`, each table
+/// starting with its name (a string or an ASCII byte string).
+fn schema_table_names(schema: &DtValue) -> Vec<String> {
+    let Some(top) = (match schema {
+        DtValue::List(items) => items.as_slice(),
+        _ => return Vec::new(),
+    })
+    .get(1) else {
+        return Vec::new();
+    };
+    let Some(entries) = (match top {
+        DtValue::List(items) => items.as_slice(),
+        _ => return Vec::new(),
+    })
+    .get(1..)
+    else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .map(|table| match table {
+            DtValue::List(items) => match items.first() {
+                Some(DtValue::Str(s)) => s.clone(),
+                Some(DtValue::Bin(b)) => String::from_utf8_lossy(b).into_owned(),
+                _ => String::new(),
+            },
+            _ => String::new(),
+        })
+        .collect()
+}
+
+/// Splits a row into field values: each field is `0` (null, one element) or
+/// `1, value` (two elements). Binary values are `[0, chunk, chunk, ...]` and
+/// are concatenated into a single [`DtValue::Bin`].
+fn decode_row(items: &[DtValue]) -> Vec<Option<DtValue>> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < items.len() {
+        let flag = match &items[i] {
+            DtValue::Num(n) => *n,
+            _ => {
+                out.push(Some(items[i].clone()));
+                i += 1;
+                continue;
+            }
+        };
+        if flag == 0 {
+            out.push(None);
+            i += 1;
+        } else if i + 1 < items.len() {
+            out.push(Some(simplify_value(&items[i + 1])));
+            i += 2;
+        } else {
+            out.push(None);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn simplify_value(value: &DtValue) -> DtValue {
+    if let DtValue::List(items) = value {
+        if matches!(items.first(), Some(DtValue::Num(0))) {
+            let mut data = Vec::new();
+            for item in items.iter().skip(1) {
+                match item {
+                    DtValue::Bin(bytes) => data.extend_from_slice(bytes),
+                    DtValue::Num(n) if (0..=255).contains(n) => data.push(*n as u8),
+                    _ => {}
+                }
+            }
+            return DtValue::Bin(data);
+        }
+    }
+    value.clone()
+}
+
+/// Converts a DT date/time value (tenths of milliseconds since 0001-01-01)
+/// into the 1C display form `ДД.ММ.ГГГГ ЧЧ:ММ:СС`.
+pub fn ticks_to_date(ticks: i64) -> String {
+    let tenth_ms = ticks.max(0);
+    let ms = tenth_ms / 10;
+    let secs = ms / 1000;
+    let days = secs / 86_400;
+    let rem = secs % 86_400;
+    // Ticks count from 0001-01-01; `civil_from_days` counts from 1970-01-01.
+    let (y, mo, d) = civil_from_days(days - 719_162);
+    format!(
+        "{:02}.{:02}.{:04} {:02}:{:02}:{:02}",
+        d,
+        mo,
+        y,
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// Howard Hinnant's `civil_from_days` inverse of [`days_from_civil`].
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
 /// Extracts `(name, data)` from a file-store row
@@ -484,6 +666,13 @@ mod tests {
         close(&mut tokens);
         open(&mut tokens); // a table's data
         num(&mut tokens, 0);
+        open(&mut tokens); // row
+        num(&mut tokens, 1);
+        num(&mut tokens, 7);
+        num(&mut tokens, 1);
+        bin(&mut tokens, b"abc");
+        num(&mut tokens, 0);
+        close(&mut tokens);
         close(&mut tokens);
         close(&mut tokens);
         close(&mut tokens);
@@ -569,6 +758,43 @@ mod tests {
             .expect("load configuration from DT");
         let object = config.object("ТоварыТест").expect("object");
         assert_eq!(object.kind, crate::meta::ObjectKind::Catalog);
+    }
+
+    #[test]
+    fn streams_database_rows() {
+        let dump = sample_dump();
+        let mut rows = Vec::new();
+        let names = DtReader::new(dump.as_slice())
+            .unwrap()
+            .read_database(|index, row| {
+                rows.push((index, row));
+                Ok(())
+            })
+            .expect("read database");
+        assert!(names.is_empty(), "sample schema has no tables");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, 0);
+        assert_eq!(
+            rows[0].1,
+            vec![
+                Some(DtValue::Num(7)),
+                Some(DtValue::Bin(b"abc".to_vec())),
+                None
+            ]
+        );
+    }
+
+    #[test]
+    fn converts_dt_ticks_to_display_dates() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(-719_162), (1, 1, 1));
+        assert_eq!(civil_from_days(19_723), (2024, 1, 1));
+        assert_eq!(ticks_to_date(0), "01.01.0001 00:00:00");
+        assert_eq!(ticks_to_date(719_162 * 86_400 * 10_000), "01.01.1970 00:00:00");
+        assert_eq!(
+            ticks_to_date((19_723 + 719_162) * 86_400 * 10_000 + (13 * 3600 + 45 * 60 + 30) * 10_000),
+            "01.01.2024 13:45:30"
+        );
     }
 
     #[test]

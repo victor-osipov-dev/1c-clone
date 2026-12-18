@@ -3,29 +3,106 @@
 //! Usage:
 //!   dt_info <path-to-dt>              configuration summary (objects by kind)
 //!   dt_info <path-to-dt> <folder>     rows of a file store (`Config`, `Params`, ...)
+//!   dt_info <path-to-dt> rows [N]     row counts per data table (N shown, default 12)
 
 use clone1c_rust::meta::loader::load_configuration_from_dt;
-use clone1c_rust::storage::dt::read_dt_folder;
+use clone1c_rust::storage::dt::{read_dt_folder, DtReader, DtValue};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::BufReader;
 
+fn describe_value(value: &Option<DtValue>) -> String {
+    match value {
+        None => "null".to_string(),
+        Some(DtValue::Num(n)) => n.to_string(),
+        Some(DtValue::Str(s)) => format!("{:?}", s),
+        Some(DtValue::Bin(b)) => format!("bin({})", b.len()),
+        Some(DtValue::Guid(g)) => format!(
+            "guid({})",
+            g[..4]
+                .iter()
+                .map(|x| format!("{:02x}", x))
+                .collect::<String>()
+        ),
+        Some(DtValue::List(items)) => format!("list({})", items.len()),
+    }
+}
+
+fn describe_row(row: Option<&Vec<Option<DtValue>>>) -> String {
+    match row {
+        None => String::new(),
+        Some(values) => values
+            .iter()
+            .take(8)
+            .map(describe_value)
+            .collect::<Vec<_>>()
+            .join(", "),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!("usage: dt_info <path-to-dt> [folder]");
+        eprintln!("usage: dt_info <path-to-dt> [folder|rows]");
         std::process::exit(2);
     }
     let path = &args[1];
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            std::process::exit(1);
+        }
+    };
 
     if let Some(folder) = args.get(2) {
-        let file = match File::open(path) {
-            Ok(f) => f,
-            Err(e) => {
-                eprintln!("error: {}", e);
-                std::process::exit(1);
+        if folder == "rows" {
+            let max_tables: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(12);
+            let mut counts: Vec<usize> = Vec::new();
+            let mut first: Vec<Option<Vec<Option<DtValue>>>> = Vec::new();
+            let started = std::time::Instant::now();
+            let result = DtReader::new(BufReader::new(file)).and_then(|reader| {
+                reader.read_database(|index, row| {
+                    if counts.len() <= index {
+                        counts.resize(index + 1, 0);
+                        first.resize(index + 1, None);
+                    }
+                    counts[index] += 1;
+                    if first[index].is_none() {
+                        first[index] = Some(row);
+                    }
+                    Ok(())
+                })
+            });
+            let names = match result {
+                Ok(names) => names,
+                Err(e) => {
+                    eprintln!("error: {}", e);
+                    std::process::exit(1);
+                }
+            };
+            let total: usize = counts.iter().sum();
+            let non_empty = counts.iter().filter(|c| **c > 0).count();
+            println!(
+                "database rows: tables={} non_empty={} rows={}",
+                names.len(),
+                non_empty,
+                total
+            );
+            let mut order: Vec<usize> = (0..counts.len()).filter(|i| counts[*i] > 0).collect();
+            order.sort_by_key(|i| std::cmp::Reverse(counts[*i]));
+            for index in order.into_iter().take(max_tables) {
+                let name = names.get(index).map(String::as_str).unwrap_or("?");
+                println!(
+                    "  {:>6} rows  {:32} {}",
+                    counts[index],
+                    name,
+                    describe_row(first[index].as_ref())
+                );
             }
-        };
+            println!("elapsed: {:.1}s", started.elapsed().as_secs_f64());
+            return;
+        }
         match read_dt_folder(BufReader::new(file), folder) {
             Ok(entries) => {
                 let total: usize = entries.iter().map(|e| e.data.len()).sum();
@@ -45,13 +122,6 @@ fn main() {
         return;
     }
 
-    let file = match File::open(path) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("error: {}", e);
-            std::process::exit(1);
-        }
-    };
     let started = std::time::Instant::now();
     match load_configuration_from_dt(BufReader::new(file)) {
         Ok(config) => {
