@@ -9,6 +9,7 @@
 
 pub mod config_edit;
 pub mod demo;
+pub mod form_layout;
 pub mod loader;
 pub mod v8text;
 pub mod forms;
