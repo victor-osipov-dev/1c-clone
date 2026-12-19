@@ -154,6 +154,9 @@ pub struct Db {
     module_depth: usize,
     next_catalog_code: BTreeMap<String, u64>,
     next_document_number: BTreeMap<String, u64>,
+    /// Generic rows of modeled but not yet specially handled objects
+    /// (document journals, business processes, tasks), keyed by object name.
+    pub object_rows: BTreeMap<String, Vec<BTreeMap<String, Value>>>,
     /// Managed form extensions loaded from `.fext` files; applied whenever a
     /// form model is built for a matching object/form.
     pub form_extensions: Vec<crate::forms::managed::FormExtension>,
@@ -177,6 +180,7 @@ impl Db {
             module_depth: 0,
             next_catalog_code: BTreeMap::new(),
             next_document_number: BTreeMap::new(),
+            object_rows: BTreeMap::new(),
             form_extensions: Vec::new(),
         };
         for o in &db.config.objects {

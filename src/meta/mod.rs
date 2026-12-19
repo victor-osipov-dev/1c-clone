@@ -23,6 +23,9 @@ use std::collections::HashMap;
 pub enum ObjectKind {
     Catalog,
     Document,
+    DocumentJournal,
+    BusinessProcess,
+    Task,
     Enumeration,
     AccumulationRegister,
     InformationRegister,

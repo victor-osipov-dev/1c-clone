@@ -432,6 +432,9 @@ fn kind_name(kind: &crate::meta::ObjectKind) -> &'static str {
     match kind {
         ObjectKind::Catalog => "Catalog",
         ObjectKind::Document => "Document",
+        ObjectKind::DocumentJournal => "DocumentJournal",
+        ObjectKind::BusinessProcess => "BusinessProcess",
+        ObjectKind::Task => "Task",
         ObjectKind::Enumeration => "Enumeration",
         ObjectKind::AccumulationRegister => "AccumulationRegister",
         ObjectKind::InformationRegister => "InformationRegister",
@@ -446,6 +449,9 @@ fn parse_kind(text: &str) -> Result<crate::meta::ObjectKind, ExtensionError> {
     Ok(match text {
         "Catalog" => ObjectKind::Catalog,
         "Document" => ObjectKind::Document,
+        "DocumentJournal" => ObjectKind::DocumentJournal,
+        "BusinessProcess" => ObjectKind::BusinessProcess,
+        "Task" => ObjectKind::Task,
         "Enumeration" => ObjectKind::Enumeration,
         "AccumulationRegister" => ObjectKind::AccumulationRegister,
         "InformationRegister" => ObjectKind::InformationRegister,

@@ -696,6 +696,9 @@ impl TreeIcon {
         match k {
             ObjectKind::Catalog => TreeIcon::Catalog,
             ObjectKind::Document => TreeIcon::Documents,
+            ObjectKind::DocumentJournal => TreeIcon::Documents,
+            ObjectKind::BusinessProcess => TreeIcon::DataProcs,
+            ObjectKind::Task => TreeIcon::DataProcs,
             ObjectKind::Enumeration => TreeIcon::Enums,
             ObjectKind::AccumulationRegister => TreeIcon::AccumRegs,
             ObjectKind::InformationRegister => TreeIcon::InfoRegs,

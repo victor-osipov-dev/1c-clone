@@ -197,6 +197,9 @@ pub fn derive_dt_tables(
         let prefix = match object.kind {
             ObjectKind::Catalog => "Catalog",
             ObjectKind::Document => "Document",
+            ObjectKind::DocumentJournal => "DocumentJournal",
+            ObjectKind::BusinessProcess => "BusinessProcess",
+            ObjectKind::Task => "Task",
             ObjectKind::InformationRegister => "InformationRegister",
             ObjectKind::AccumulationRegister => "AccumulationRegister",
             ObjectKind::Constant => "Constant",
@@ -213,6 +216,9 @@ pub fn derive_dt_tables(
         let table_prefix = match object.kind {
             ObjectKind::Catalog => "Reference",
             ObjectKind::Document => "Document",
+            ObjectKind::DocumentJournal => "DocumentJournal",
+            ObjectKind::BusinessProcess => "BPr",
+            ObjectKind::Task => "Task",
             ObjectKind::InformationRegister => "InfoRg",
             ObjectKind::AccumulationRegister => "AccumRg",
             ObjectKind::Constant => "Const",
@@ -267,7 +273,10 @@ pub fn derive_dt_tables(
         let id_field = match object.kind {
             ObjectKind::InformationRegister
             | ObjectKind::AccumulationRegister
-            | ObjectKind::Constant => field("ID").unwrap_or_default(),
+            | ObjectKind::Constant
+            | ObjectKind::DocumentJournal
+            | ObjectKind::BusinessProcess
+            | ObjectKind::Task => field("ID").unwrap_or_default(),
             _ => match field("ID") {
                 Some(f) => f,
                 None => continue,
@@ -831,6 +840,30 @@ pub fn build_dt_db(
                         })
                         .collect(),
                 );
+            }
+            ObjectKind::DocumentJournal
+            | ObjectKind::BusinessProcess
+            | ObjectKind::Task => {
+                for row in rows {
+                    let mut record = BTreeMap::new();
+                    let id = row_position(&plan.fields, &plan.id_field, row.len())
+                        .and_then(|p| at(row, p))
+                        .and_then(binary_key)
+                        .map(|id| hex(&id))
+                        .unwrap_or_default();
+                    record.insert("ID".to_string(), Value::String(id));
+                    for (attr_name, field) in &plan.attributes {
+                        let value = row_position(&plan.fields, &field.name, row.len())
+                            .and_then(|p| at(row, p))
+                            .map(|v| decode_with_refs(v, field, &ref_maps))
+                            .unwrap_or(Value::Null);
+                        record.insert(attr_name.clone(), value);
+                    }
+                    db.object_rows
+                        .entry(plan.object.clone())
+                        .or_default()
+                        .push(record);
+                }
             }
             _ => {}
         }

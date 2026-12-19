@@ -630,6 +630,9 @@ fn object_kind_label(k: &ObjectKind) -> &'static str {
     match k {
         ObjectKind::Catalog => "Справочник",
         ObjectKind::Document => "Документ",
+        ObjectKind::DocumentJournal => "Журнал документов",
+        ObjectKind::BusinessProcess => "Бизнес-процесс",
+        ObjectKind::Task => "Задача",
         ObjectKind::Enumeration => "Перечисление",
         ObjectKind::AccumulationRegister => "Регистр накопления",
         ObjectKind::InformationRegister => "Регистр сведений",
@@ -643,6 +646,9 @@ fn object_kind_branch(k: &ObjectKind) -> &'static str {
     match k {
         ObjectKind::Catalog => "Справочники",
         ObjectKind::Document => "Документы",
+        ObjectKind::DocumentJournal => "Журналы документов",
+        ObjectKind::BusinessProcess => "Бизнес-процессы",
+        ObjectKind::Task => "Задачи",
         ObjectKind::Enumeration => "Перечисления",
         ObjectKind::AccumulationRegister => "Регистры накопления",
         ObjectKind::InformationRegister => "Регистры сведений",

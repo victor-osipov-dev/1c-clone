@@ -173,8 +173,26 @@ fn main() {
                         .sum();
                     let plan_tabular_sections: usize =
                         tables.iter().map(|t| t.tabular.len()).sum();
+                    let object_rows: BTreeMap<&str, usize> = tables
+                        .iter()
+                        .filter(|p| {
+                            matches!(
+                                p.kind,
+                                ObjectKind::DocumentJournal
+                                    | ObjectKind::BusinessProcess
+                                    | ObjectKind::Task
+                            )
+                        })
+                        .map(|p| {
+                            (
+                                p.object.as_str(),
+                                db.object_rows.get(&p.object).map(Vec::len).unwrap_or(0),
+                            )
+                        })
+                        .collect();
+                    let object_rows_total: usize = object_rows.values().sum();
                     println!(
-                        "db: catalog_items={} documents={} information_records={} periods={} movements={} constants={} enumeration_values={} catalog_tabular_rows={} document_tabular_rows={} plan_tabular_sections={}",
+                        "db: catalog_items={} documents={} information_records={} periods={} movements={} constants={} enumeration_values={} catalog_tabular_rows={} document_tabular_rows={} plan_tabular_sections={} object_rows={}",
                         catalog_total,
                         document_total,
                         info_total,
@@ -184,8 +202,12 @@ fn main() {
                         enumeration_values,
                         catalog_tabular_rows,
                         document_tabular_rows,
-                        plan_tabular_sections
+                        plan_tabular_sections,
+                        object_rows_total
                     );
+                    if object_rows_total > 0 {
+                        println!("  journal/process/task rows: {:?}", object_rows);
+                    }
                     if let Some((enum_name, values)) = db
                         .enumerations
                         .iter()

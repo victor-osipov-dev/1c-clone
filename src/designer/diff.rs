@@ -187,6 +187,9 @@ fn kind_ru(kind: &ObjectKind) -> &'static str {
     match kind {
         ObjectKind::Catalog => "Справочник",
         ObjectKind::Document => "Документ",
+        ObjectKind::DocumentJournal => "Журнал документов",
+        ObjectKind::BusinessProcess => "Бизнес-процесс",
+        ObjectKind::Task => "Задача",
         ObjectKind::Enumeration => "Перечисление",
         ObjectKind::AccumulationRegister => "Регистр накопления",
         ObjectKind::InformationRegister => "Регистр сведений",

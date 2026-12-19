@@ -909,6 +909,9 @@ fn object_kind_from_prefix(prefix: &str) -> Option<ObjectKind> {
     match prefix {
         "Catalog" => Some(ObjectKind::Catalog),
         "Document" => Some(ObjectKind::Document),
+        "DocumentJournal" => Some(ObjectKind::DocumentJournal),
+        "BusinessProcess" => Some(ObjectKind::BusinessProcess),
+        "Task" => Some(ObjectKind::Task),
         "Enum" => Some(ObjectKind::Enumeration),
         "AccumulationRegister" => Some(ObjectKind::AccumulationRegister),
         "InformationRegister" => Some(ObjectKind::InformationRegister),
@@ -2232,24 +2235,58 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
                 entry.push(g.file_guid.as_str());
             }
         }
-        config.objects.retain(|o| {
-            let prefix = match o.kind {
-                ObjectKind::Catalog => "Reference",
-                ObjectKind::Document => "Document",
-                ObjectKind::Enumeration => "Enum",
-                ObjectKind::AccumulationRegister => "AccumRg",
-                ObjectKind::InformationRegister => "InfoRg",
-                ObjectKind::Constant => "Const",
-                _ => return true,
-            };
-            let Some(guids) = guids_by_name.get(o.name.as_str()) else {
-                return true;
-            };
+        let has_table = |prefix: &str, guids: &[&str]| -> bool {
             let prefix = prefix.to_ascii_lowercase();
-            guids.iter().any(|g| {
-                db_keys.contains(&(prefix.clone(), g.to_ascii_lowercase()))
-            })
-        });
+            guids
+                .iter()
+                .any(|g| db_keys.contains(&(prefix.clone(), g.to_ascii_lowercase())))
+        };
+        let mut kept = Vec::with_capacity(config.objects.len());
+        for mut object in config.objects.drain(..) {
+            let guids = guids_by_name
+                .get(object.name.as_str())
+                .cloned()
+                .unwrap_or_default();
+            let expected = match object.kind {
+                ObjectKind::Catalog => Some("Reference"),
+                ObjectKind::Document => Some("Document"),
+                ObjectKind::Enumeration => Some("Enum"),
+                ObjectKind::AccumulationRegister => Some("AccumRg"),
+                ObjectKind::InformationRegister => Some("InfoRg"),
+                ObjectKind::Constant => Some("Const"),
+                ObjectKind::DocumentJournal => Some("DocumentJournal"),
+                ObjectKind::BusinessProcess => Some("BPr"),
+                ObjectKind::Task => Some("Task"),
+                ObjectKind::Report | ObjectKind::DataProcessor => None,
+            };
+            if let Some(prefix) = expected {
+                if has_table(prefix, &guids) {
+                    kept.push(object);
+                    continue;
+                }
+            } else {
+                kept.push(object);
+                continue;
+            }
+            // `header_code` fallback is ambiguous without a Params `.si`
+            // mapping and can turn DocumentJournal metadata into bogus
+            // AccumulationRegister/Constant objects. Reclassify using the
+            // DBNames table bound to the object's GUID, otherwise drop.
+            let reclassified = if has_table("DocumentJournal", &guids) {
+                Some(ObjectKind::DocumentJournal)
+            } else if has_table("BPr", &guids) || has_table("BPrPoints", &guids) {
+                Some(ObjectKind::BusinessProcess)
+            } else if has_table("Task", &guids) {
+                Some(ObjectKind::Task)
+            } else {
+                None
+            };
+            if let Some(kind) = reclassified {
+                object.kind = kind;
+                kept.push(object);
+            }
+        }
+        config.objects = kept;
     }
     let mut guid_to_name: HashMap<String, &str> = HashMap::new();
     for g in &config_guids {
@@ -3111,8 +3148,9 @@ mod tests {
         assert_eq!(mappings.len(), 1);
         let config = build_configuration_from_files(&files, &mappings, None).unwrap();
         // Header code 30 alone would mean InformationRegister, but the
-        // unmodeled BusinessProcess mapping must win and skip the object.
-        assert!(config.objects.is_empty());
+        // BusinessProcess mapping wins and yields the real kind.
+        assert_eq!(config.objects.len(), 1);
+        assert_eq!(config.objects[0].kind, ObjectKind::BusinessProcess);
 
         // Without a mapping the same file still uses the header-code fallback.
         let fallback = build_configuration_from_files(&files, &[], None).unwrap();
