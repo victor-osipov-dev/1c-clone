@@ -1971,6 +1971,43 @@ impl ConfigModel {
         })
     }
 
+    pub fn add_preserved_form(
+        &mut self,
+        object: &str,
+        name: &str,
+    ) -> Result<(), ModelError> {
+        check_name(name)?;
+        self.update_preserved_object(object, |meta| {
+            ensure_unique(meta.forms.iter().map(|f| f.name.as_str()), name, "form")?;
+            meta.forms.push(meta::FormMeta {
+                name: name.to_string(),
+                kind: meta::FormKind::Item,
+                module: String::new(),
+                layout: None,
+            });
+            Ok(())
+        })
+    }
+
+    pub fn remove_preserved_form(
+        &mut self,
+        object: &str,
+        form_name: &str,
+    ) -> Result<(), ModelError> {
+        self.update_preserved_object(object, |meta| {
+            let pos = meta
+                .forms
+                .iter()
+                .position(|f| f.name == form_name)
+                .ok_or_else(|| ModelError::NotFound {
+                    kind: "form".into(),
+                    name: form_name.to_string(),
+                })?;
+            meta.forms.remove(pos);
+            Ok(())
+        })
+    }
+
     pub fn rename_preserved_form(
         &mut self,
         object: &str,
@@ -3909,6 +3946,23 @@ mod tests {
         editable
             .remove_preserved_tabular_section("СтавкиНДС", "Строки")
             .unwrap();
+        editable
+            .add_preserved_form("СтавкиНДС", "НоваяФорма")
+            .unwrap();
+        assert_eq!(
+            editable.to_configuration().object("СтавкиНДС").unwrap().forms.len(),
+            2
+        );
+        assert!(editable
+            .add_preserved_form("СтавкиНДС", "НоваяФорма")
+            .is_err());
+        editable
+            .remove_preserved_form("СтавкиНДС", "НоваяФорма")
+            .unwrap();
+        assert_eq!(
+            editable.to_configuration().object("СтавкиНДС").unwrap().forms.len(),
+            1
+        );
     }
 
     fn sample_model() -> ConfigModel {

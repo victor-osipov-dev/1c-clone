@@ -268,6 +268,8 @@ enum PropAction {
     RemoveTabular,
     RenameTabular,
     AddTabularAttribute,
+    AddForm,
+    RemoveForm,
     ToggleRequired,
     ApplyModule,
 }
@@ -3083,15 +3085,17 @@ impl App {
                         value: format!("{} реквизит(ов)", s.attributes.len()),
                     });
                 }
-                if !forms.is_empty() {
-                    out.push(PLine::Section("Формы".into()));
-                    for f in forms {
-                        out.push(PLine::Item {
-                            key: format!("{}:form:{}", key, f.name),
-                            label: f.name.clone(),
-                            value: dform_kind_label(&f.kind),
-                        });
-                    }
+                out.push(PLine::Section("Формы".into()));
+                out.push(PLine::Buttons(vec![(
+                    PropAction::AddForm,
+                    "Добавить".into(),
+                )]));
+                for f in forms {
+                    out.push(PLine::Item {
+                        key: format!("{}:form:{}", key, f.name),
+                        label: f.name.clone(),
+                        value: dform_kind_label(&f.kind),
+                    });
                 }
                 out.push(PLine::Section("Модуль объекта".into()));
                 out.push(PLine::Module {
@@ -3206,10 +3210,10 @@ impl App {
                 out.push(PLine::Note(
                     "Enter - перенос строки, Ctrl+Enter - применить".into(),
                 ));
-                out.push(PLine::Buttons(vec![(
-                    PropAction::ApplyModule,
-                    "Применить".into(),
-                )]));
+                out.push(PLine::Buttons(vec![
+                    (PropAction::ApplyModule, "Применить".into()),
+                    (PropAction::RemoveForm, "Удалить форму".into()),
+                ]));
             }
             NodeTarget::FormElement {
                 object,
@@ -3293,15 +3297,17 @@ impl App {
                             value: format!("{} реквизит(ов)", section.attributes.len()),
                         });
                     }
-                    if !meta.forms.is_empty() {
-                        out.push(PLine::Section("Формы".into()));
-                        for form in &meta.forms {
-                            out.push(PLine::Item {
-                                key: format!("{}:form:{}", key, form.name),
-                                label: form.name.clone(),
-                                value: form_kind_label(form.kind).into(),
-                            });
-                        }
+                    out.push(PLine::Section("Формы".into()));
+                    out.push(PLine::Buttons(vec![(
+                        PropAction::AddForm,
+                        "Добавить".into(),
+                    )]));
+                    for form in &meta.forms {
+                        out.push(PLine::Item {
+                            key: format!("{}:form:{}", key, form.name),
+                            label: form.name.clone(),
+                            value: form_kind_label(form.kind).into(),
+                        });
                     }
                     out.push(PLine::Section("Модуль объекта".into()));
                     out.push(PLine::Module {
@@ -3518,10 +3524,10 @@ impl App {
                 out.push(PLine::Note(
                     "Enter - перенос строки, Ctrl+Enter - применить".into(),
                 ));
-                out.push(PLine::Buttons(vec![(
-                    PropAction::ApplyModule,
-                    "Применить".into(),
-                )]));
+                out.push(PLine::Buttons(vec![
+                    (PropAction::ApplyModule, "Применить".into()),
+                    (PropAction::RemoveForm, "Удалить форму".into()),
+                ]));
                 out.push(PLine::Pair("Объект".into(), object.clone()));
                 if let Some((node, message)) = &self.designer_warning {
                     if node == key {
@@ -4417,6 +4423,69 @@ impl App {
                 }
                 if result.is_ok() {
                     select = Some(node.clone());
+                }
+            }
+            (PropAction::AddForm, NodeTarget::Object(object)) => {
+                let existing: Vec<String> = match (&self.project, object) {
+                    (Some(p), ObjectRef::Catalog(n)) => p
+                        .model
+                        .catalog(n)
+                        .map(|c| c.forms.iter().map(|f| f.name.clone()).collect())
+                        .unwrap_or_default(),
+                    (Some(p), ObjectRef::Document(n)) => p
+                        .model
+                        .document(n)
+                        .map(|d| d.forms.iter().map(|f| f.name.clone()).collect())
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                let form_name = unique_name("Форма", &existing);
+                if let Some(project) = self.project.as_mut() {
+                    result = editor::add_form(
+                        project,
+                        object,
+                        &form_name,
+                        &form_name,
+                        DFormKind::Item,
+                    );
+                }
+                if result.is_ok() {
+                    select = Some(format!("{}:form:{}", node, form_name));
+                }
+            }
+            (PropAction::AddForm, NodeTarget::PreservedObject { name }) => {
+                let existing: Vec<String> = self
+                    .project
+                    .as_ref()
+                    .and_then(|p| p.model.preserved_object(name))
+                    .and_then(|o| o.to_metadata())
+                    .map(|m| m.forms.into_iter().map(|f| f.name).collect())
+                    .unwrap_or_default();
+                let form_name = unique_name("Форма", &existing);
+                if let Some(project) = self.project.as_mut() {
+                    result = editor::add_preserved_form(project, name, &form_name);
+                }
+                if result.is_ok() {
+                    select = Some(format!("{}:form:{}", node, form_name));
+                }
+            }
+            (PropAction::RemoveForm, NodeTarget::Form { object, form }) => {
+                if let Some(project) = self.project.as_mut() {
+                    result = editor::remove_form(project, object, form);
+                }
+                if result.is_ok() {
+                    select = Some(format!("obj:{}", object_ref_name(object)));
+                }
+            }
+            (
+                PropAction::RemoveForm,
+                NodeTarget::PreservedForm { object, form },
+            ) => {
+                if let Some(project) = self.project.as_mut() {
+                    result = editor::remove_preserved_form(project, object, form);
+                }
+                if result.is_ok() {
+                    select = Some(format!("obj:{}", object));
                 }
             }
             _ => {}
