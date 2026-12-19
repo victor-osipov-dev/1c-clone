@@ -36,6 +36,118 @@ pub struct FormLayout {
     pub module: String,
 }
 
+/// Parsed procedure/function name from a form module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleProcedure {
+    pub name: String,
+    pub is_function: bool,
+}
+
+impl FormLayout {
+    /// Names of procedures/functions declared in the form module.
+    pub fn module_procedures(&self) -> Vec<ModuleProcedure> {
+        let mut out = Vec::new();
+        for line in self.module.lines() {
+            let trimmed = line.trim_start();
+            let lower = trimmed.to_lowercase();
+            for (keyword, is_function) in [
+                ("процедура ", false),
+                ("procedure ", false),
+                ("функция ", true),
+                ("function ", true),
+            ] {
+                if lower.starts_with(keyword) {
+                    let rest = &trimmed[keyword.len()..];
+                    let name: String = rest
+                        .chars()
+                        .take_while(|c| c.is_alphanumeric() || *c == '_')
+                        .collect();
+                    if !name.is_empty() {
+                        out.push(ModuleProcedure { name, is_function });
+                    }
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Event name -> matching module procedure name for events that have an
+    /// exact or standard-suffix (`НаСервере`/`НаКлиенте`) procedure.
+    pub fn resolved_events(&self) -> Vec<(String, String)> {
+        let procedures = self.module_procedures();
+        let mut out = Vec::new();
+        for binding in &self.events {
+            let event = &binding.event;
+            let found = procedures
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(event))
+                .or_else(|| {
+                    procedures.iter().find(|p| {
+                        let lower = p.name.to_lowercase();
+                        lower == format!("{}насервере", event.to_lowercase())
+                            || lower == format!("{}наклиенте", event.to_lowercase())
+                    })
+                })
+                .map(|p| p.name.clone());
+            if let Some(handler) = found {
+                out.push((event.clone(), handler));
+            }
+        }
+        out
+    }
+
+    /// Fills `geometry` for elements that have no explicit coordinates using a
+    /// deterministic auto-layout within `width`x`height`: tag 29 (buttons) flow
+    /// horizontally, tag 22 (groups/panels) take a full row, other fields get
+    /// one full-width row each.
+    pub fn compute_auto_geometry(&mut self, width: f64, height: f64) {
+        let width = width.max(80.0);
+        let _ = height;
+        let margin = 8.0;
+        let row_h = 24.0;
+        let gap = 4.0;
+        let mut x = margin;
+        let mut y = margin;
+        let content_w = (width - 2.0 * margin).max(40.0);
+        for element in &mut self.elements {
+            if let Some((_, ey, _, eh)) = element.geometry {
+                y = y.max(ey + eh + gap);
+                x = margin;
+                continue;
+            }
+            match element.tag {
+                29 => {
+                    let w = 96.0;
+                    if x + w > width - margin {
+                        x = margin;
+                        y += row_h + gap;
+                    }
+                    element.geometry = Some((x, y, w, row_h));
+                    x += w + gap;
+                }
+                22 => {
+                    if x > margin {
+                        x = margin;
+                        y += row_h + gap;
+                    }
+                    element.geometry = Some((margin, y, content_w, row_h));
+                    y += row_h + gap;
+                }
+                _ => {
+                    if x > margin {
+                        x = margin;
+                        y += row_h + gap;
+                    }
+                    let w = content_w.min(240.0);
+                    element.geometry = Some((margin, y, w, row_h));
+                    y += row_h + gap;
+                }
+            }
+        }
+    }
+}
+
 /// Parses `<form>.0` layout text (V8 JSON with optional BOM).
 pub fn parse_form_layout_text(text: &str) -> Result<FormLayout, String> {
     let value = parse_v8_json(text)?;
@@ -147,7 +259,9 @@ mod tests {
                 {29,{7,"02023637-7868-4a5f-8576-835a76e0c9ba"},0,0,0,"КомандаПоиск",
                     {1,0},1,{1,"409b9a53-7f7e-4178-86c1-33176c7c7a7a"},{0},2,1,0,0,2,2,
                     {0,0,0,0},{10,20,300,40}},
-                "// Модуль\nПроцедура ПриОткрытии(Отказ)\nКонецПроцедуры"
+                "// Модуль
+Процедура ПриОткрытии(Отказ)
+КонецПроцедуры"
             },
             "", 0, {0,0}, {0,0}
         }"#;
@@ -165,5 +279,32 @@ mod tests {
             .iter()
             .any(|e| e.event == "ПриОткрытии" && e.handler_guid.starts_with("52dbb775")));
         assert!(layout.module.contains("Процедура ПриОткрытии"));
+        let resolved = layout.resolved_events();
+        assert!(resolved
+            .iter()
+            .any(|(e, h)| e == "ПриОткрытии" && h == "ПриОткрытии"));
+        let procs = layout.module_procedures();
+        assert!(procs.iter().any(|p| p.name == "ПриОткрытии" && !p.is_function));
+    }
+
+    #[test]
+    fn computes_auto_layout_geometry_for_elements_without_coordinates() {
+        let text = r#"{3,{49,0,0,0,0,1,0,0,00000000-0000-0000-0000-000000000000,0,
+            {1,1,{"ru","Форма"}},0,0,1,0,1,0,3,0,
+            {22,0,0,0,0,0,"ГруппаКнопок1",{1,0},1,{0},{0},2,1},
+            {29,0,0,0,0,"Команда1",{1,0},1,{0},{0},2,1},
+            {29,0,0,0,0,"Команда2",{1,0},1,{0},{0},2,1}
+        }}"#;
+        let mut layout = parse_form_layout_text(text).expect("layout");
+        assert!(layout.elements.iter().all(|e| e.geometry.is_none()));
+        layout.compute_auto_geometry(400.0, 600.0);
+        assert!(layout.elements.iter().all(|e| e.geometry.is_some()));
+        let group = &layout.elements[0];
+        assert_eq!(group.name, "ГруппаКнопок1");
+        assert_eq!(group.geometry, Some((8.0, 8.0, 384.0, 24.0)));
+        let b1 = &layout.elements[1];
+        assert_eq!(b1.geometry, Some((8.0, 36.0, 96.0, 24.0)));
+        let b2 = &layout.elements[2];
+        assert_eq!(b2.geometry, Some((108.0, 36.0, 96.0, 24.0)));
     }
 }
