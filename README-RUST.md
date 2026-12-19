@@ -1,5 +1,7 @@
-﻿# clone1c-rust — журнал переноса (исторический)
+﻿# remove-1c — журнал переноса (исторический)
 
+> **Дисклеймер:** проект **remove-1c** совместим с конфигурациями 1С, но **не является клоном 1С** и предназначен **только для личного использования**. Подробнее см. [`DISCLAIMER.md`](DISCLAIMER.md).
+>
 > Актуальная документация: [`README.md`](README.md), [`ARCHITECTURE-RUST.md`](ARCHITECTURE-RUST.md),
 > [`CHECKLIST.md`](CHECKLIST.md), [`CONFIGURATOR.md`](CONFIGURATOR.md).
 > Этот файл — хронологический журнал промежуточных шагов (append-only), а не текущая карта проекта.
