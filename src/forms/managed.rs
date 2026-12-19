@@ -502,7 +502,7 @@ fn find_any_mut<'a>(model: &'a mut FormModel, name: &str) -> Option<&'a mut Form
 ///
 /// [`FormExtension::apply`] validates everything first, so a failed extension
 /// leaves the form unchanged.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct FormExtension {
     pub name: String,
     /// Form the extension belongs to (informational, e.g. `ФормаЭлемента`).

@@ -14,6 +14,7 @@
 //! Applying to the infobase and the extension file format are later slices.
 
 use super::{Attribute, Configuration, FormMeta, MetadataObject, TabularSection};
+use crate::forms::managed::FormExtension;
 use std::fmt;
 
 /// Purpose of an extension as declared in 1C.
@@ -94,6 +95,10 @@ pub struct ConfigurationExtension {
     pub object_changes: Vec<ObjectChange>,
     /// Subsystems added by the extension.
     pub subsystems: Vec<String>,
+    /// Managed form extensions (changes to form elements/events) shipped with
+    /// this configuration extension; transferred to `Db.form_extensions` when
+    /// the extension is applied to a live database.
+    pub form_extensions: Vec<FormExtension>,
 }
 
 impl ConfigurationExtension {
@@ -106,6 +111,7 @@ impl ConfigurationExtension {
             objects: Vec::new(),
             object_changes: Vec::new(),
             subsystems: Vec::new(),
+            form_extensions: Vec::new(),
         }
     }
 
@@ -126,6 +132,11 @@ impl ConfigurationExtension {
 
     pub fn add_subsystem(&mut self, name: impl Into<String>) -> &mut Self {
         self.subsystems.push(name.into());
+        self
+    }
+
+    pub fn add_form_extension(&mut self, extension: FormExtension) -> &mut Self {
+        self.form_extensions.push(extension);
         self
     }
 }
@@ -314,6 +325,13 @@ impl ExtensionManager {
                         .or_insert(crate::core::Value::Undefined);
                 }
                 _ => {}
+            }
+        }
+        for extension in self.extensions.iter().filter(|e| e.active) {
+            for form_extension in &extension.form_extensions {
+                if !db.form_extensions.contains(form_extension) {
+                    db.form_extensions.push(form_extension.clone());
+                }
             }
         }
         db.config = applied;
@@ -753,6 +771,7 @@ impl ConfigurationExtension {
             V8Value::List(self.subsystems.iter().map(|s| v8_str(s)).collect()),
             V8Value::List(self.objects.iter().map(object_to_v8).collect()),
             V8Value::List(self.object_changes.iter().map(change_to_v8).collect()),
+            V8Value::List(self.form_extensions.iter().map(|e| e.to_v8()).collect()),
         ])
     }
 
@@ -790,6 +809,14 @@ impl ConfigurationExtension {
             .iter()
             .map(change_from_v8)
             .collect::<Result<Vec<_>, _>>()?;
+        let form_extensions = match list.get(8) {
+            Some(value) => as_list(value)?
+                .iter()
+                .map(FormExtension::from_v8)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| ExtensionError::InvalidFormat(e.to_string()))?,
+            None => Vec::new(),
+        };
         Ok(ConfigurationExtension {
             name: as_text(&list[1])?,
             purpose,
@@ -798,6 +825,7 @@ impl ConfigurationExtension {
             subsystems,
             objects,
             object_changes,
+            form_extensions,
         })
     }
 
@@ -915,6 +943,10 @@ mod tests {
         let mut extension = ConfigurationExtension::new("Живое", ExtensionPurpose::Addon)
             .with_prefix("Ж_");
         extension.add_object(new_catalog("Ж_Валюты"));
+        extension.add_form_extension(
+            crate::forms::managed::FormExtension::new("Ж_Форма", "Номенклатура")
+                .with_title("Номенклатура (расш.)"),
+        );
         extension.change_object(
             ObjectChange::new(&doc_name).with_module("Процедура НовыйМодуль()\nКонецПроцедуры"),
         );
@@ -931,6 +963,8 @@ mod tests {
         );
         let item = db.catalog_item("Номенклатура", "001").expect("existing item kept");
         assert_eq!(item.description, "Существующий товар");
+        assert_eq!(db.form_extensions.len(), 1);
+        assert_eq!(db.form_extensions[0].form, "Номенклатура");
     }
 
     #[test]
@@ -943,6 +977,10 @@ mod tests {
         obj.module = "Процедура ПриЗаписи(Отказ)\nКонецПроцедуры".into();
         extension.add_object(obj);
         extension.add_subsystem("Сервис");
+        extension.add_form_extension(
+            crate::forms::managed::FormExtension::new("РасшФормы", "Номенклатура")
+                .with_title("Номенклатура (расш.)"),
+        );
         extension.change_object(
             ObjectChange::new("Номенклатура")
                 .with_synonym("Номенклатура (изм.)")

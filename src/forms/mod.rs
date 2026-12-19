@@ -44,7 +44,7 @@ pub struct RenderElement {
     pub height: f64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FormElement {
     pub name: String,
     pub kind: ElementKind,
@@ -88,7 +88,7 @@ impl FormElement {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct FormCommand {
     pub name: String,
     pub title: String,
@@ -96,7 +96,7 @@ pub struct FormCommand {
     pub enabled_when: Option<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct FormAttribute {
     pub name: String,
     pub ty: Option<TypeDef>,
