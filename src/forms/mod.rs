@@ -15,6 +15,8 @@ pub use runtime::{
 };
 
 use crate::meta::{Attribute, Configuration, FormKind, MetadataObject, ObjectKind, TypeDef};
+use self::managed::{AppearanceFormat, AppearanceItem, ConditionalAppearance};
+use crate::core::Value;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +122,8 @@ pub struct FormModel {
     pub module: String,
     /// Element name -> computed geometry `(x, y, width, height)`.
     pub layout_geometry: BTreeMap<String, (f64, f64, f64, f64)>,
+    /// Conditional appearance rules (managed form «условное оформление»).
+    pub appearance: ConditionalAppearance,
 }
 
 fn names_eq(a: &str, b: &str) -> bool {
@@ -127,6 +131,16 @@ fn names_eq(a: &str, b: &str) -> bool {
 }
 
 impl FormModel {
+    /// Adds a conditional appearance rule to the form.
+    pub fn add_appearance(&mut self, item: AppearanceItem) {
+        self.appearance.add(item);
+    }
+
+    /// Merged conditional appearance for the given field values.
+    pub fn appearance_format(&self, values: &BTreeMap<String, Value>) -> AppearanceFormat {
+        self.appearance.format_for(values)
+    }
+
     /// Positions form elements for drawing: uses `layout_geometry` when
     /// present and a simple vertical flow otherwise.
     pub fn render_layout(&self, width: f64, height: f64) -> Vec<RenderElement> {
@@ -160,61 +174,66 @@ impl FormModel {
         out
     }
 
-    /// Applies a parsed `<form>.0` layout from metadata: computes auto-layout
-    /// geometry for elements without explicit coordinates, maps layout items to
-    /// form elements, attaches the module and resolves event handlers.
+    /// Applies a parsed `<form>.0` layout and/or module from metadata: computes
+    /// auto-layout geometry, maps layout items to form elements, attaches the
+    /// module and resolves event handlers. A configured form without a parsed
+    /// layout still gets its module attached.
     pub fn apply_layout(&mut self, form: &crate::meta::FormMeta) {
-        let Some(layout) = &form.layout else {
-            return;
-        };
-        let mut layout = layout.clone();
-        layout.compute_auto_geometry(800.0, 600.0);
-        self.layout_geometry = layout
-            .elements
-            .iter()
-            .filter_map(|e| e.geometry.map(|g| (e.name.clone(), g)))
-            .collect();
-        if !layout.elements.is_empty() {
-            self.elements = layout
+        let layout = form.layout.as_ref().map(|layout| {
+            let mut layout = layout.clone();
+            layout.compute_auto_geometry(800.0, 600.0);
+            layout
+        });
+        if let Some(layout) = &layout {
+            self.layout_geometry = layout
                 .elements
                 .iter()
-                .map(|e| FormElement {
+                .filter_map(|e| e.geometry.map(|g| (e.name.clone(), g)))
+                .collect();
+            if !layout.elements.is_empty() {
+                self.elements = layout
+                    .elements
+                    .iter()
+                    .map(|e| FormElement {
+                        name: e.name.clone(),
+                        kind: match e.tag {
+                            29 => ElementKind::Button,
+                            22 => ElementKind::Label,
+                            _ => ElementKind::Field,
+                        },
+                        data_path: e.name.clone(),
+                        title: e.name.clone(),
+                        children: Vec::new(),
+                        visible: true,
+                    })
+                    .collect();
+            }
+            let commands: Vec<FormCommand> = layout
+                .elements
+                .iter()
+                .filter(|e| {
+                    e.tag == 29
+                        && (e.name.to_lowercase().starts_with("команда")
+                            || e.name.to_lowercase().starts_with("command"))
+                })
+                .map(|e| FormCommand {
                     name: e.name.clone(),
-                    kind: match e.tag {
-                        29 => ElementKind::Button,
-                        22 => ElementKind::Label,
-                        _ => ElementKind::Field,
-                    },
-                    data_path: e.name.clone(),
                     title: e.name.clone(),
-                    children: Vec::new(),
-                    visible: true,
+                    action: e.name.to_lowercase(),
+                    enabled_when: None,
                 })
                 .collect();
+            if !commands.is_empty() {
+                self.commands = commands;
+            }
         }
-        let commands: Vec<FormCommand> = layout
-            .elements
-            .iter()
-            .filter(|e| {
-                e.tag == 29
-                    && (e.name.to_lowercase().starts_with("команда")
-                        || e.name.to_lowercase().starts_with("command"))
-            })
-            .map(|e| FormCommand {
-                name: e.name.clone(),
-                title: e.name.clone(),
-                action: e.name.to_lowercase(),
-                enabled_when: None,
-            })
-            .collect();
-        if !commands.is_empty() {
-            self.commands = commands;
-        }
-        if !form.module.is_empty() {
+        if !form.module.trim().is_empty() {
             let _ = self.attach_module(&form.module);
         }
-        for (event, handler) in layout.resolved_events() {
-            self.events.insert(event, handler);
+        if let Some(layout) = &layout {
+            for (event, handler) in layout.resolved_events() {
+                self.events.insert(event, handler);
+            }
         }
     }
 
@@ -263,6 +282,7 @@ impl FormModel {
         };
         elements.push(table);
         Some(FormModel {
+        appearance: ConditionalAppearance::default(),
         layout_geometry: BTreeMap::new(),
             object: obj.name.clone(),
             object_kind: obj.kind.clone(),
@@ -360,6 +380,7 @@ impl FormModel {
             });
         }
         Some(FormModel {
+        appearance: ConditionalAppearance::default(),
         layout_geometry: BTreeMap::new(),
             object: obj.name.clone(),
             object_kind: obj.kind.clone(),

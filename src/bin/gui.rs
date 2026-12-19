@@ -29,6 +29,18 @@ use eframe::egui;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+/// Parses `#RRGGBB` / `RRGGBB` conditional-appearance colors.
+fn parse_ui_color(text: Option<&str>) -> Option<egui::Color32> {
+    let text = text?.trim().trim_start_matches('#');
+    if text.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&text[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&text[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&text[4..6], 16).ok()?;
+    Some(egui::Color32::from_rgb(r, g, b))
+}
+
 #[derive(Clone, Default)]
 struct GuiLine {
     nom: String,
@@ -7504,7 +7516,15 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
         };
         let x = base.x;
         let top = base.y + CONTENT_Y;
-        let title = item.title();
+        let appearance = item.model.appearance_format(&item.fields);
+        let title = appearance
+            .title
+            .clone()
+            .unwrap_or_else(|| item.title());
+        let appearance_text = parse_ui_color(appearance.text_color.as_deref())
+            .unwrap_or(egui::Color32::BLACK);
+        let appearance_back = parse_ui_color(appearance.back_color.as_deref())
+            .unwrap_or(egui::Color32::WHITE);
         let is_doc = item.model.object_kind == ObjectKind::Document;
         let number = item.number.clone();
         let date = item.date.clone();
@@ -7605,10 +7625,10 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
             fy += 33.0;
         }
         for (name, value) in &fields {
-            text(p, x + 12.0, fy + 4.0, &format!("{}:", name), 13.0, egui::Color32::BLACK);
+            text(p, x + 12.0, fy + 4.0, &format!("{}:", name), 13.0, appearance_text);
             let fw = (w - 160.0).max(120.0);
             let fr = egui::Rect::from_min_size(egui::pos2(x + 150.0, fy), egui::vec2(fw, 25.0));
-            p.rect_filled(fr, 0.0, egui::Color32::WHITE);
+            p.rect_filled(fr, 0.0, appearance_back);
             let focused = self.field_focus == 3 && self.generic_field.as_deref() == Some(name.as_str());
             p.rect_stroke(
                 fr,
@@ -7617,7 +7637,7 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
                 egui::StrokeKind::Inside,
             );
             let shown = if focused { &self.field_buf } else { value };
-            text(p, fr.left() + 6.0, fr.top() + 4.0, shown, 13.0, egui::Color32::BLACK);
+            text(p, fr.left() + 6.0, fr.top() + 4.0, shown, 13.0, appearance_text);
             field_rects.push((fr, name.clone(), value.clone(), 3));
             fy += 30.0;
         }

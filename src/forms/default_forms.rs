@@ -23,6 +23,7 @@
 //! structure carrying the configured form's name in [`FormModel::title`].
 
 use super::{ElementKind, FormAttribute, FormCommand, FormElement, FormModel};
+use super::managed::ConditionalAppearance;
 use crate::meta::{Attribute, AttributeRole, FormKind, FormMeta, MetadataObject, ObjectKind, TypeDef};
 use std::collections::BTreeMap;
 
@@ -137,6 +138,7 @@ pub fn build_item_form(meta: &MetadataObject) -> FormModel {
     }
 
     FormModel {
+        appearance: ConditionalAppearance::default(),
         layout_geometry: BTreeMap::new(),
         object: meta.name.clone(),
         object_kind: meta.kind.clone(),
@@ -172,6 +174,7 @@ pub fn build_list_form(meta: &MetadataObject) -> FormModel {
     }
 
     FormModel {
+        appearance: ConditionalAppearance::default(),
         layout_geometry: BTreeMap::new(),
         object: meta.name.clone(),
         object_kind: meta.kind.clone(),
@@ -385,6 +388,7 @@ pub fn build_register_list_form(meta: &MetadataObject) -> FormModel {
         .map(|f| FormElement::field(&f.name, &f.name, &register_field_title(meta, &f.name)))
         .collect();
     FormModel {
+        appearance: ConditionalAppearance::default(),
         layout_geometry: BTreeMap::new(),
         object: meta.name.clone(),
         object_kind: meta.kind.clone(),
@@ -422,6 +426,7 @@ pub fn build_register_record_form(meta: &MetadataObject) -> FormModel {
         ));
     }
     FormModel {
+        appearance: ConditionalAppearance::default(),
         layout_geometry: BTreeMap::new(),
         object: meta.name.clone(),
         object_kind: meta.kind.clone(),
@@ -672,6 +677,53 @@ mod tests {
         assert_ne!(model.title, build_item_form(&configured).title);
         // Structure still comes from the object metadata.
         assert!(model.attribute("Артикул").is_some());
+    }
+
+    #[test]
+    fn conditional_appearance_formats_item_form() {
+        use crate::forms::managed::{AppearanceCondition, AppearanceFormat, AppearanceItem, Comparison};
+        let meta = catalog(vec![]);
+        let mut model = build_item_form(&meta);
+        model.add_appearance(
+            AppearanceItem::new("Правило", "Правило")
+                .with_condition(AppearanceCondition::new(
+                    "Наименование",
+                    Comparison::Contains,
+                    crate::core::Value::String("Товар".into()),
+                ))
+                .with_format(AppearanceFormat {
+                    text_color: Some("#FF0000".into()),
+                    back_color: Some("#00FF00".into()),
+                    title: Some("Товары (особые)".into()),
+                    ..Default::default()
+                }),
+        );
+        let mut values = BTreeMap::new();
+        values.insert(
+            "Наименование".to_string(),
+            crate::core::Value::String("Товар А".into()),
+        );
+        let format = model.appearance_format(&values);
+        assert_eq!(format.text_color.as_deref(), Some("#FF0000"));
+        assert_eq!(format.back_color.as_deref(), Some("#00FF00"));
+        assert_eq!(format.title.as_deref(), Some("Товары (особые)"));
+    }
+
+    #[test]
+    fn configured_form_attaches_module_without_layout() {
+        let configured = catalog(vec![FormMeta {
+            name: "МояФормаЭлемента".into(),
+            kind: FormKind::Item,
+            module: "Процедура ПриОткрытии(Отказ)\nКонецПроцедуры".into(),
+            layout: None,
+        }]);
+        let model = item_form(&configured);
+        assert_eq!(model.title, "МояФормаЭлемента");
+        assert!(model.module.contains("Процедура ПриОткрытии"));
+        assert_eq!(
+            model.events.get("ПриОткрытии").map(String::as_str),
+            Some("ПриОткрытии")
+        );
     }
 
     #[test]
