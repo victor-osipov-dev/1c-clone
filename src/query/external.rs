@@ -153,6 +153,209 @@ impl ExternalTableData {
         Ok(data)
     }
 
+    /// Loads rows from an ODBC data source (Windows `odbc32.dll`) executing
+    /// `sql` on `source.connection` and mapping result columns to the table's
+    /// metadata fields. Columns are read in metadata order with
+    /// `SQLGetData(SQL_C_WCHAR)` and converted to typed [`Value`]s.
+    #[cfg(windows)]
+    pub fn load_odbc(
+        source: &ExternalDataSource,
+        table: &str,
+        sql: &str,
+    ) -> Result<Self, ExternalDataError> {
+        use std::ffi::c_void;
+        use std::ptr::null_mut;
+
+        #[link(name = "odbc32")]
+        extern "system" {
+            fn SQLAllocHandle(
+                handle_type: i16,
+                input_handle: *mut c_void,
+                output_handle: *mut *mut c_void,
+            ) -> i16;
+            fn SQLSetEnvAttr(
+                environment_handle: *mut c_void,
+                attribute: i32,
+                value: *mut c_void,
+                string_length: i32,
+            ) -> i16;
+            fn SQLDriverConnectW(
+                connection_handle: *mut c_void,
+                window_handle: *mut c_void,
+                in_connection: *const u16,
+                in_length: i16,
+                out_connection: *mut u16,
+                out_length: i16,
+                out_len_ptr: *mut i16,
+                completion: u16,
+            ) -> i16;
+            fn SQLExecDirectW(
+                statement_handle: *mut c_void,
+                statement: *const u16,
+                text_length: i32,
+            ) -> i16;
+            fn SQLNumResultCols(statement_handle: *mut c_void, count: *mut i16) -> i16;
+            fn SQLFetch(statement_handle: *mut c_void) -> i16;
+            fn SQLGetData(
+                statement_handle: *mut c_void,
+                column_number: u16,
+                target_type: i16,
+                target_value: *mut c_void,
+                buffer_length: isize,
+                str_len_or_ind: *mut isize,
+            ) -> i16;
+            fn SQLDisconnect(connection_handle: *mut c_void) -> i16;
+            fn SQLFreeHandle(handle_type: i16, handle: *mut c_void) -> i16;
+        }
+        const SQL_HANDLE_ENV: i16 = 1;
+        const SQL_HANDLE_DBC: i16 = 2;
+        const SQL_HANDLE_STMT: i16 = 3;
+        const SQL_ATTR_ODBC_VERSION: i32 = 200;
+        const SQL_OV_ODBC3: *mut c_void = 3usize as *mut c_void;
+        const SQL_DRIVER_NOPROMPT: u16 = 0;
+        const SQL_NTS: i16 = -3;
+        const SQL_C_WCHAR: i16 = -8;
+        const SQL_NULL_DATA: isize = -1;
+        const SQL_NO_DATA: i16 = 100;
+        let ok = |rc: i16| rc == 0 || rc == 1;
+
+        let meta = source
+            .table(table)
+            .ok_or_else(|| ExternalDataError::Io(format!("unknown external table {}", table)))?;
+        let mut data = Self::from_meta(source, table)
+            .ok_or_else(|| ExternalDataError::Io(format!("unknown external table {}", table)))?;
+        let wide = |text: &str| -> Vec<u16> {
+            text.encode_utf16().chain(std::iter::once(0)).collect()
+        };
+        let mut env: *mut c_void = null_mut();
+        let mut dbc: *mut c_void = null_mut();
+        let mut stmt: *mut c_void = null_mut();
+        let result = (|| -> Result<(), ExternalDataError> {
+            unsafe {
+                let rc = SQLAllocHandle(SQL_HANDLE_ENV, null_mut(), &mut env);
+                if !ok(rc) {
+                    return Err(ExternalDataError::Io(format!("ODBC SQLAllocHandle(ENV) failed: {}", rc)));
+                }
+                let rc = SQLSetEnvAttr(env, SQL_ATTR_ODBC_VERSION, SQL_OV_ODBC3, 0);
+                if !ok(rc) {
+                    return Err(ExternalDataError::Io(format!("ODBC SQLSetEnvAttr failed: {}", rc)));
+                }
+                let rc = SQLAllocHandle(SQL_HANDLE_DBC, env, &mut dbc);
+                if !ok(rc) {
+                    return Err(ExternalDataError::Io(format!("ODBC SQLAllocHandle(DBC) failed: {}", rc)));
+                }
+                let connection = wide(&source.connection);
+                let mut out_connection = [0u16; 1024];
+                let mut out_len: i16 = 0;
+                let rc = SQLDriverConnectW(
+                    dbc,
+                    null_mut(),
+                    connection.as_ptr(),
+                    SQL_NTS,
+                    out_connection.as_mut_ptr(),
+                    out_connection.len() as i16,
+                    &mut out_len,
+                    SQL_DRIVER_NOPROMPT,
+                );
+                if !ok(rc) {
+                    return Err(ExternalDataError::Io(format!("ODBC SQLDriverConnect failed: {}", rc)));
+                }
+                let rc = SQLAllocHandle(SQL_HANDLE_STMT, dbc, &mut stmt);
+                if !ok(rc) {
+                    return Err(ExternalDataError::Io(format!("ODBC SQLAllocHandle(STMT) failed: {}", rc)));
+                }
+                let query = wide(sql);
+                let rc = SQLExecDirectW(stmt, query.as_ptr(), -3);
+                if !ok(rc) {
+                    return Err(ExternalDataError::Io(format!("ODBC SQLExecDirect failed: {}", rc)));
+                }
+                let mut cols: i16 = 0;
+                let rc = SQLNumResultCols(stmt, &mut cols);
+                if !ok(rc) || (cols as usize) < meta.fields.len() {
+                    return Err(ExternalDataError::Io(format!(
+                        "ODBC result has {} columns, expected {}",
+                        cols,
+                        meta.fields.len()
+                    )));
+                }
+                loop {
+                    let rc = SQLFetch(stmt);
+                    if rc == SQL_NO_DATA {
+                        break;
+                    }
+                    if !ok(rc) {
+                        return Err(ExternalDataError::Io(format!("ODBC SQLFetch failed: {}", rc)));
+                    }
+                    let mut row = Vec::with_capacity(meta.fields.len());
+                    for (index, field) in meta.fields.iter().enumerate() {
+                        let mut buffer = [0u16; 4096];
+                        let mut indicator: isize = 0;
+                        let rc = SQLGetData(
+                            stmt,
+                            (index + 1) as u16,
+                            SQL_C_WCHAR,
+                            buffer.as_mut_ptr() as *mut c_void,
+                            (buffer.len() * 2) as isize,
+                            &mut indicator,
+                        );
+                        if !ok(rc) {
+                            return Err(ExternalDataError::Io(format!(
+                                "ODBC SQLGetData failed: {}",
+                                rc
+                            )));
+                        }
+                        if indicator == SQL_NULL_DATA {
+                            row.push(Value::Undefined);
+                            continue;
+                        }
+                        let chars = if indicator >= 0 {
+                            ((indicator as usize) / 2).min(buffer.len())
+                        } else {
+                            buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len())
+                        };
+                        let text = String::from_utf16_lossy(&buffer[..chars]);
+                        let text = text.trim_end_matches('\0').trim();
+                        row.push(parse_external_cell(text, &field.ty));
+                    }
+                    data.push_row(row)?;
+                }
+            }
+            Ok(())
+        })();
+        unsafe {
+            if !stmt.is_null() {
+                SQLFreeHandle(SQL_HANDLE_STMT, stmt);
+            }
+            if !dbc.is_null() {
+                SQLDisconnect(dbc);
+                SQLFreeHandle(SQL_HANDLE_DBC, dbc);
+            }
+            if !env.is_null() {
+                SQLFreeHandle(SQL_HANDLE_ENV, env);
+            }
+        }
+        result?;
+        Ok(data)
+    }
+
+    /// ODBC is implemented on Windows only; other platforms report an error.
+    #[cfg(not(windows))]
+    pub fn load_odbc(
+        source: &ExternalDataSource,
+        table: &str,
+        _sql: &str,
+    ) -> Result<Self, ExternalDataError> {
+        if source.table(table).is_none() {
+            return Err(ExternalDataError::Io(format!(
+                "unknown external table {}",
+                table
+            )));
+        }
+        Err(ExternalDataError::Io(
+            "ODBC provider is only available on Windows".to_string(),
+        ))
+    }
+
     /// Runs composition settings (filter, calculated fields, grouping,
     /// aggregates, order) over the external rows.
     pub fn compose(&self, settings: &Settings) -> CompositionResult {
@@ -433,6 +636,13 @@ mod tests {
         let data = ExternalTableData::load_http_csv(&source, "Товары", &url).unwrap();
         server.join().unwrap();
         assert_eq!(data.rows, vec![vec![s("Товар В"), n(300.0)]]);
+    }
+
+    #[test]
+    fn odbc_unknown_table_is_reported_without_connecting() {
+        let source = source();
+        let err = ExternalTableData::load_odbc(&source, "НетТакойТаблицы", "SELECT 1").unwrap_err();
+        assert!(matches!(err, ExternalDataError::Io(_)));
     }
 
     #[test]
