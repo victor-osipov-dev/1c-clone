@@ -15,7 +15,7 @@ pub use runtime::{
 };
 
 use crate::meta::{Attribute, Configuration, FormKind, MetadataObject, ObjectKind, TypeDef};
-use self::managed::{AppearanceFormat, AppearanceItem, ConditionalAppearance};
+use self::managed::{AppearanceFormat, AppearanceItem, ConditionalAppearance, FormGroup, GroupKind};
 use crate::core::Value;
 use std::collections::BTreeMap;
 
@@ -124,6 +124,8 @@ pub struct FormModel {
     pub layout_geometry: BTreeMap<String, (f64, f64, f64, f64)>,
     /// Conditional appearance rules (managed form «условное оформление»).
     pub appearance: ConditionalAppearance,
+    /// Managed element groups/pages (`forms::managed::FormGroup`).
+    pub groups: Vec<FormGroup>,
 }
 
 fn names_eq(a: &str, b: &str) -> bool {
@@ -131,6 +133,83 @@ fn names_eq(a: &str, b: &str) -> bool {
 }
 
 impl FormModel {
+    /// Adds a managed group (with optional pages) to the form.
+    pub fn add_group(&mut self, group: FormGroup) {
+        self.groups.push(group);
+    }
+
+    /// Finds an element by name among top-level elements, group children and
+    /// pages (case-insensitive).
+    pub fn find_element_named(&self, name: &str) -> Option<&FormElement> {
+        self.elements
+            .iter()
+            .find(|e| names_eq(&e.name, name))
+            .or_else(|| {
+                self.groups.iter().find_map(|g| {
+                    g.children
+                        .iter()
+                        .chain(g.pages.iter().flat_map(|p| p.children.iter()))
+                        .find(|e| names_eq(&e.name, name))
+                })
+            })
+    }
+
+    /// Whether an element is visible for the given field values: its own and
+    /// enclosing group's visibility, active page for `Pages` groups, and the
+    /// conditional appearance visibility flag.
+    pub fn element_visible(&self, name: &str, values: &BTreeMap<String, Value>) -> bool {
+        let direct = self.elements.iter().find(|e| names_eq(&e.name, name));
+        let visible = if let Some(e) = direct {
+            e.visible
+        } else {
+            let mut found = false;
+            for group in &self.groups {
+                if !group.visible {
+                    continue;
+                }
+                let mut in_group = group
+                    .children
+                    .iter()
+                    .find(|e| names_eq(&e.name, name));
+                if in_group.is_none() && group.kind == GroupKind::Pages {
+                    in_group = group
+                        .current_page()
+                        .and_then(|p| p.children.iter().find(|e| names_eq(&e.name, name)));
+                }
+                if let Some(e) = in_group {
+                    found = e.visible;
+                    break;
+                }
+            }
+            if !found {
+                return false;
+            }
+            true
+        };
+        visible && self.appearance.element_visible(values)
+    }
+
+    /// Visible top-level elements plus visible children of visible groups
+    /// (only the current page for `Pages` groups), depth-first.
+    pub fn visible_elements(&self) -> Vec<&FormElement> {
+        let mut out: Vec<&FormElement> = self
+            .elements
+            .iter()
+            .filter(|e| e.visible)
+            .collect();
+        for group in &self.groups {
+            for child in group.visible_children() {
+                out.push(child);
+                for nested in &child.children {
+                    if nested.visible {
+                        out.push(nested);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Adds a conditional appearance rule to the form.
     pub fn add_appearance(&mut self, item: AppearanceItem) {
         self.appearance.add(item);
@@ -150,8 +229,9 @@ impl FormModel {
         let row_h = 24.0;
         let gap = 4.0;
         let mut y = margin;
-        let mut out = Vec::with_capacity(self.elements.len());
-        for element in &self.elements {
+        let visible = self.visible_elements();
+        let mut out = Vec::with_capacity(visible.len());
+        for element in visible {
             let (x, ey, w, h) = if let Some(rect) = self.layout_geometry.get(&element.name) {
                 *rect
             } else {
@@ -283,6 +363,7 @@ impl FormModel {
         elements.push(table);
         Some(FormModel {
         appearance: ConditionalAppearance::default(),
+            groups: Vec::new(),
         layout_geometry: BTreeMap::new(),
             object: obj.name.clone(),
             object_kind: obj.kind.clone(),
@@ -381,6 +462,7 @@ impl FormModel {
         }
         Some(FormModel {
         appearance: ConditionalAppearance::default(),
+            groups: Vec::new(),
         layout_geometry: BTreeMap::new(),
             object: obj.name.clone(),
             object_kind: obj.kind.clone(),

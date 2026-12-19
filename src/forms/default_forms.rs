@@ -139,6 +139,7 @@ pub fn build_item_form(meta: &MetadataObject) -> FormModel {
 
     FormModel {
         appearance: ConditionalAppearance::default(),
+            groups: Vec::new(),
         layout_geometry: BTreeMap::new(),
         object: meta.name.clone(),
         object_kind: meta.kind.clone(),
@@ -175,6 +176,7 @@ pub fn build_list_form(meta: &MetadataObject) -> FormModel {
 
     FormModel {
         appearance: ConditionalAppearance::default(),
+            groups: Vec::new(),
         layout_geometry: BTreeMap::new(),
         object: meta.name.clone(),
         object_kind: meta.kind.clone(),
@@ -389,6 +391,7 @@ pub fn build_register_list_form(meta: &MetadataObject) -> FormModel {
         .collect();
     FormModel {
         appearance: ConditionalAppearance::default(),
+            groups: Vec::new(),
         layout_geometry: BTreeMap::new(),
         object: meta.name.clone(),
         object_kind: meta.kind.clone(),
@@ -427,6 +430,7 @@ pub fn build_register_record_form(meta: &MetadataObject) -> FormModel {
     }
     FormModel {
         appearance: ConditionalAppearance::default(),
+            groups: Vec::new(),
         layout_geometry: BTreeMap::new(),
         object: meta.name.clone(),
         object_kind: meta.kind.clone(),

@@ -14,6 +14,7 @@ use clone1c_rust::designer::model::{
     TypeDef as DType,
 };
 use clone1c_rust::designer::project::{default_recent_path, Project, RecentProjects};
+use clone1c_rust::forms::managed::GroupKind;
 use clone1c_rust::forms::{ElementKind, FormModel, ItemForm, RegisterListForm};
 use clone1c_rust::lang::debug_session::{DebugEvent, DebugSession};
 use clone1c_rust::lang::DebugCommand;
@@ -7531,6 +7532,12 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
         let fields: Vec<(String, String)> = item
             .fields
             .iter()
+            .filter(|(k, _)| {
+                item.model
+                    .find_element_named(k)
+                    .map(|_| item.model.element_visible(k, &item.fields))
+                    .unwrap_or(true)
+            })
             .map(|(k, v)| (k.clone(), v.to_1c_string()))
             .collect();
         let tables: Vec<(String, Vec<clone1c_rust::core::TabularRow>)> = item
@@ -7667,6 +7674,108 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
                 fy += 24.0;
             }
         }
+        let mut page_tab_rects: Vec<(egui::Rect, usize, String)> = Vec::new();
+        for (gi, group) in item.model.groups.iter().enumerate() {
+            if !group.visible {
+                continue;
+            }
+            let child_titles: Vec<String> = group
+                .visible_children()
+                .iter()
+                .map(|c| {
+                    if c.title.is_empty() {
+                        c.name.clone()
+                    } else {
+                        c.title.clone()
+                    }
+                })
+                .collect();
+            let is_pages = group.kind == GroupKind::Pages;
+            let tabs: Vec<(String, String, bool)> = if is_pages {
+                group
+                    .pages
+                    .iter()
+                    .enumerate()
+                    .map(|(pi, page)| {
+                        (
+                            page.name.clone(),
+                            if page.title.is_empty() {
+                                page.name.clone()
+                            } else {
+                                page.title.clone()
+                            },
+                            pi == group.current_page,
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let h = 30.0
+                + if is_pages { 26.0 } else { 0.0 }
+                + (child_titles.len() as f32) * 22.0;
+            let gr = egui::Rect::from_min_size(
+                egui::pos2(x + 8.0, fy),
+                egui::vec2((w - 16.0).max(120.0), h),
+            );
+            p.rect_filled(gr, 2.0, egui::Color32::from_rgb(0xF7, 0xF7, 0xF7));
+            p.rect_stroke(
+                gr,
+                2.0,
+                egui::Stroke::new(1.0, BTN_BORDER_A0),
+                egui::StrokeKind::Inside,
+            );
+            text(
+                p,
+                gr.left() + 8.0,
+                gr.top() + 6.0,
+                &group.title,
+                13.0,
+                egui::Color32::from_gray(60),
+            );
+            let mut cy = gr.top() + 28.0;
+            if is_pages {
+                let mut cx = gr.left() + 8.0;
+                for (page_name, title, active) in &tabs {
+                    let tw = ((title.chars().count() as f32) * 8.0 + 18.0).max(60.0);
+                    if cx + tw > gr.right() - 8.0 {
+                        break;
+                    }
+                    let tr = egui::Rect::from_min_size(egui::pos2(cx, cy), egui::vec2(tw, 22.0));
+                    p.rect_filled(
+                        tr,
+                        0.0,
+                        if *active {
+                            egui::Color32::from_rgb(0xFF, 0xE8, 0x3C)
+                        } else {
+                            egui::Color32::WHITE
+                        },
+                    );
+                    p.rect_stroke(
+                        tr,
+                        0.0,
+                        egui::Stroke::new(1.0, BTN_BORDER_A0),
+                        egui::StrokeKind::Inside,
+                    );
+                    text(p, tr.left() + 6.0, tr.top() + 3.0, title, 13.0, egui::Color32::BLACK);
+                    page_tab_rects.push((tr, gi, page_name.clone()));
+                    cx += tr.width() + 4.0;
+                }
+                cy += 26.0;
+            }
+            for title in &child_titles {
+                text(
+                    p,
+                    gr.left() + 12.0,
+                    cy + 3.0,
+                    &format!("• {}", title),
+                    13.0,
+                    appearance_text,
+                );
+                cy += 22.0;
+            }
+            fy += h + 8.0;
+        }
         if clicked {
             if let Some(pos) = pointer {
                 if close_rect.contains(pos) || b_back.contains(pos) {
@@ -7693,6 +7802,16 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
                         let action = name.clone();
                         if let Some(item_form) = self.session.item.as_mut() {
                             let _ = item_form.apply_command(&action, &mut self.session.db);
+                        }
+                        return;
+                    }
+                }
+                for (rect, gi, page_name) in &page_tab_rects {
+                    if rect.contains(pos) {
+                        if let Some(item_form) = self.session.item.as_mut() {
+                            if let Some(group) = item_form.model.groups.get_mut(*gi) {
+                                group.show_page(page_name);
+                            }
                         }
                         return;
                     }

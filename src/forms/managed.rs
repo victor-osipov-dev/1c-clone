@@ -445,6 +445,53 @@ fn find_element_mut<'a>(
     None
 }
 
+fn find_in_groups<'a>(groups: &'a [FormGroup], name: &str) -> Option<&'a FormElement> {
+    groups.iter().find_map(|group| {
+        group
+            .children
+            .iter()
+            .find(|e| names_eq(&e.name, name))
+            .or_else(|| {
+                group
+                    .pages
+                    .iter()
+                    .flat_map(|page| page.children.iter())
+                    .find(|e| names_eq(&e.name, name))
+            })
+            .or_else(|| {
+                group.children.iter().find_map(|child| {
+                    find_element(&child.children, name)
+                })
+            })
+    })
+}
+
+fn find_in_groups_mut<'a>(
+    groups: &'a mut [FormGroup],
+    name: &str,
+) -> Option<&'a mut FormElement> {
+    for group in groups.iter_mut() {
+        if let Some(found) = find_element_mut(&mut group.children, name) {
+            return Some(found);
+        }
+        for page in &mut group.pages {
+            if let Some(found) = find_element_mut(&mut page.children, name) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn find_any<'a>(model: &'a FormModel, name: &str) -> Option<&'a FormElement> {
+    find_element(&model.elements, name).or_else(|| find_in_groups(&model.groups, name))
+}
+
+fn find_any_mut<'a>(model: &'a mut FormModel, name: &str) -> Option<&'a mut FormElement> {
+    find_element_mut(&mut model.elements, name)
+        .or_else(|| find_in_groups_mut(&mut model.groups, name))
+}
+
 /// Extension of a managed form: adds attributes/elements/commands and
 /// overrides the title, event handlers, element titles or visibility.
 ///
@@ -541,13 +588,11 @@ impl FormExtension {
             report.overridden_events += 1;
         }
         for (name, title) in &self.element_titles {
-            find_element_mut(&mut model.elements, name).expect("validated").title = title.clone();
+            find_any_mut(model, name).expect("validated").title = title.clone();
             report.renamed_elements += 1;
         }
         for name in &self.hidden_elements {
-            find_element_mut(&mut model.elements, name)
-                .expect("validated")
-                .visible = false;
+            find_any_mut(model, name).expect("validated").visible = false;
             report.hidden_elements += 1;
         }
         if let Some(title) = &self.title {
@@ -575,7 +620,7 @@ impl FormExtension {
 
         let mut seen: Vec<&str> = Vec::new();
         for element in &self.added_elements {
-            if find_element(&model.elements, &element.name).is_some()
+            if find_any(model, &element.name).is_some()
                 || seen.iter().any(|n| names_eq(n, &element.name))
             {
                 return Err(FormExtensionError::DuplicateElement(
@@ -601,7 +646,7 @@ impl FormExtension {
         }
 
         for name in self.element_titles.keys().chain(self.hidden_elements.iter()) {
-            if find_element(&model.elements, name).is_none() {
+            if find_any(model, name).is_none() {
                 return Err(FormExtensionError::UnknownElement(name.clone()));
             }
         }
@@ -666,6 +711,77 @@ mod tests {
         assert_eq!(model.events["ПриОткрытии"], "ПриОткрытииРасширение");
         assert_eq!(find_element(&model.elements, "Цена").unwrap().title, "Стоимость");
         assert!(!find_element(&model.elements, "Еще").unwrap().visible);
+    }
+
+    #[test]
+    fn extension_edits_elements_inside_managed_groups() {
+        let mut model = FormModel::build_item(&demo_configuration(), "Номенклатура").expect("item");
+        let mut group = FormGroup::new("ГруппаСтраниц", GroupKind::Pages, "Страницы");
+        let mut page = FormPage::new("Страница1", "Первая");
+        page.add_child(field("ПолеГруппы"));
+        group.add_page(page);
+        model.add_group(group);
+
+        let extension = FormExtension::new("E", "Форма")
+            .rename_element("ПолеГруппы", "Новое имя")
+            .hide_element("ПолеГруппы")
+            .add_element(field("Добавлено"));
+        let report = extension.apply(&mut model).expect("apply");
+        assert_eq!(report.renamed_elements, 1);
+        assert_eq!(report.hidden_elements, 1);
+        assert_eq!(report.added_elements, 1);
+        let element = model
+            .find_element_named("ПолеГруппы")
+            .expect("element in group");
+        assert_eq!(element.title, "Новое имя");
+        assert!(!element.visible);
+
+        let duplicate = FormExtension::new("E", "Форма").add_element(field("ПолеГруппы"));
+        assert_eq!(
+            duplicate.apply(&mut model),
+            Err(FormExtensionError::DuplicateElement("ПолеГруппы".into()))
+        );
+    }
+
+    #[test]
+    fn model_visibility_respects_group_pages_and_appearance() {
+        let mut model = FormModel::build_item(&demo_configuration(), "Номенклатура").expect("item");
+        let mut group = FormGroup::new("Г", GroupKind::Pages, "Г");
+        let mut first = FormPage::new("П1", "П1");
+        first.add_child(field("Эл1"));
+        let mut second = FormPage::new("П2", "П2");
+        second.add_child(field("Эл2"));
+        group.add_page(first).add_page(second);
+        model.add_group(group);
+
+        let values = BTreeMap::new();
+        assert!(model.element_visible("Эл1", &values));
+        assert!(!model.element_visible("Эл2", &values));
+        let visible: Vec<&str> = model
+            .visible_elements()
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert!(visible.contains(&"Эл1"));
+        assert!(!visible.contains(&"Эл2"));
+        assert!(model.groups[0].show_page("П2"));
+        assert!(!model.element_visible("Эл1", &values));
+        assert!(model.element_visible("Эл2", &values));
+        let rendered: Vec<String> = model
+            .render_layout(400.0, 300.0)
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert!(!rendered.contains(&"Эл1".to_string()));
+        assert!(rendered.contains(&"Эл2".to_string()));
+
+        model.add_appearance(
+            AppearanceItem::new("Скрыть", "Скрыть").with_format(AppearanceFormat {
+                visible: Some(false),
+                ..Default::default()
+            }),
+        );
+        assert!(!model.element_visible("Эл2", &values));
     }
 
     #[test]
