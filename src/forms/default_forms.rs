@@ -23,7 +23,7 @@
 //! structure carrying the configured form's name in [`FormModel::title`].
 
 use super::{ElementKind, FormAttribute, FormCommand, FormElement, FormModel};
-use crate::meta::{Attribute, AttributeRole, FormKind, MetadataObject, ObjectKind, TypeDef};
+use crate::meta::{Attribute, AttributeRole, FormKind, FormMeta, MetadataObject, ObjectKind, TypeDef};
 use std::collections::BTreeMap;
 
 fn form_attribute(name: &str, ty: TypeDef, main: bool) -> FormAttribute {
@@ -137,6 +137,7 @@ pub fn build_item_form(meta: &MetadataObject) -> FormModel {
     }
 
     FormModel {
+        layout_geometry: BTreeMap::new(),
         object: meta.name.clone(),
         object_kind: meta.kind.clone(),
         kind: FormKind::Item,
@@ -171,6 +172,7 @@ pub fn build_list_form(meta: &MetadataObject) -> FormModel {
     }
 
     FormModel {
+        layout_geometry: BTreeMap::new(),
         object: meta.name.clone(),
         object_kind: meta.kind.clone(),
         kind: FormKind::List,
@@ -226,15 +228,17 @@ pub fn uses_default_list_form(meta: &MetadataObject) -> bool {
 
 /// Configured item form: the metadata structure titled by the form name.
 /// Its layout is not available here (see [`crate::meta::forms`]).
-fn configured_item_form(meta: &MetadataObject, form_name: &str) -> FormModel {
+fn configured_item_form(meta: &MetadataObject, form: &FormMeta) -> FormModel {
     let mut model = build_item_form(meta);
-    model.title = form_name.to_string();
+    model.title = form.name.clone();
+    model.apply_layout(form);
     model
 }
 
-fn configured_list_form(meta: &MetadataObject, form_name: &str) -> FormModel {
+fn configured_list_form(meta: &MetadataObject, form: &FormMeta) -> FormModel {
     let mut model = build_list_form(meta);
-    model.title = form_name.to_string();
+    model.title = form.name.clone();
+    model.apply_layout(form);
     model
 }
 
@@ -242,7 +246,7 @@ fn configured_list_form(meta: &MetadataObject, form_name: &str) -> FormModel {
 /// defines one, otherwise the auto-generated default form.
 pub fn item_form(meta: &MetadataObject) -> FormModel {
     match meta.form(FormKind::Item) {
-        Some(form) => configured_item_form(meta, &form.name),
+        Some(form) => configured_item_form(meta, form),
         None => build_item_form(meta),
     }
 }
@@ -250,7 +254,7 @@ pub fn item_form(meta: &MetadataObject) -> FormModel {
 /// List form for the object: configured form first, generated default second.
 pub fn list_form(meta: &MetadataObject) -> FormModel {
     match meta.form(FormKind::List) {
-        Some(form) => configured_list_form(meta, &form.name),
+        Some(form) => configured_list_form(meta, form),
         None => build_list_form(meta),
     }
 }
@@ -296,6 +300,7 @@ pub fn choice_form(meta: &MetadataObject) -> FormModel {
         Some(form) => {
             let mut model = build_choice_form(meta);
             model.title = form.name.clone();
+            model.apply_layout(form);
             model
         }
         None => build_choice_form(meta),
@@ -380,6 +385,7 @@ pub fn build_register_list_form(meta: &MetadataObject) -> FormModel {
         .map(|f| FormElement::field(&f.name, &f.name, &register_field_title(meta, &f.name)))
         .collect();
     FormModel {
+        layout_geometry: BTreeMap::new(),
         object: meta.name.clone(),
         object_kind: meta.kind.clone(),
         kind: FormKind::List,
@@ -416,6 +422,7 @@ pub fn build_register_record_form(meta: &MetadataObject) -> FormModel {
         ));
     }
     FormModel {
+        layout_geometry: BTreeMap::new(),
         object: meta.name.clone(),
         object_kind: meta.kind.clone(),
         kind: FormKind::Item,
@@ -452,22 +459,24 @@ pub fn uses_default_register_record_form(meta: &MetadataObject) -> bool {
     meta.form(FormKind::Item).is_none()
 }
 
-fn configured_register_list_form(meta: &MetadataObject, form_name: &str) -> FormModel {
+fn configured_register_list_form(meta: &MetadataObject, form: &FormMeta) -> FormModel {
     let mut model = build_register_list_form(meta);
-    model.title = form_name.to_string();
+    model.title = form.name.clone();
+    model.apply_layout(form);
     model
 }
 
-fn configured_register_record_form(meta: &MetadataObject, form_name: &str) -> FormModel {
+fn configured_register_record_form(meta: &MetadataObject, form: &FormMeta) -> FormModel {
     let mut model = build_register_record_form(meta);
-    model.title = form_name.to_string();
+    model.title = form.name.clone();
+    model.apply_layout(form);
     model
 }
 
 /// List form of a register: configured form first, generated default second.
 pub fn register_list_form(meta: &MetadataObject) -> FormModel {
     match meta.form(FormKind::List) {
-        Some(form) => configured_register_list_form(meta, &form.name),
+        Some(form) => configured_register_list_form(meta, form),
         None => build_register_list_form(meta),
     }
 }
@@ -475,7 +484,7 @@ pub fn register_list_form(meta: &MetadataObject) -> FormModel {
 /// Record form of a register: configured form first, generated default second.
 pub fn register_record_form(meta: &MetadataObject) -> FormModel {
     match meta.form(FormKind::Item) {
-        Some(form) => configured_register_record_form(meta, &form.name),
+        Some(form) => configured_register_record_form(meta, form),
         None => build_register_record_form(meta),
     }
 }
@@ -663,6 +672,44 @@ mod tests {
         assert_ne!(model.title, build_item_form(&configured).title);
         // Structure still comes from the object metadata.
         assert!(model.attribute("Артикул").is_some());
+    }
+
+    #[test]
+    fn configured_form_uses_parsed_layout_geometry_and_events() {
+        use crate::meta::form_layout::{FormEventBinding, FormLayout, FormLayoutElement};
+        let module = "Процедура ПриОткрытии(Отказ)\nКонецПроцедуры".to_string();
+        let layout = FormLayout {
+            elements: vec![FormLayoutElement {
+                tag: 29,
+                name: "Команда1".into(),
+                geometry: None,
+            }],
+            events: vec![FormEventBinding {
+                event: "ПриОткрытии".into(),
+                handler_guid: "52dbb775-1631-4fd5-8c55-c0f5e0b3b3a4".into(),
+            }],
+            module: module.clone(),
+        };
+        let configured = catalog(vec![FormMeta {
+            name: "МояФормаЭлемента".into(),
+            kind: FormKind::Item,
+            module,
+            layout: Some(layout),
+        }]);
+        let model = item_form(&configured);
+        assert_eq!(
+            model.layout_geometry.get("Команда1"),
+            Some(&(8.0, 8.0, 96.0, 24.0))
+        );
+        assert!(matches!(
+            model.element("Команда1").map(|e| &e.kind),
+            Some(ElementKind::Button)
+        ));
+        assert_eq!(
+            model.events.get("ПриОткрытии").map(String::as_str),
+            Some("ПриОткрытии")
+        );
+        assert!(model.module.contains("Процедура ПриОткрытии"));
     }
 
     #[test]

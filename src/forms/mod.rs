@@ -105,6 +105,8 @@ pub struct FormModel {
     pub command_handlers: BTreeMap<String, String>,
     /// 1C module of the form (source text, possibly empty).
     pub module: String,
+    /// Element name -> computed geometry `(x, y, width, height)`.
+    pub layout_geometry: BTreeMap<String, (f64, f64, f64, f64)>,
 }
 
 fn names_eq(a: &str, b: &str) -> bool {
@@ -112,6 +114,46 @@ fn names_eq(a: &str, b: &str) -> bool {
 }
 
 impl FormModel {
+    /// Applies a parsed `<form>.0` layout from metadata: computes auto-layout
+    /// geometry for elements without explicit coordinates, maps layout items to
+    /// form elements, attaches the module and resolves event handlers.
+    pub fn apply_layout(&mut self, form: &crate::meta::FormMeta) {
+        let Some(layout) = &form.layout else {
+            return;
+        };
+        let mut layout = layout.clone();
+        layout.compute_auto_geometry(800.0, 600.0);
+        self.layout_geometry = layout
+            .elements
+            .iter()
+            .filter_map(|e| e.geometry.map(|g| (e.name.clone(), g)))
+            .collect();
+        if !layout.elements.is_empty() {
+            self.elements = layout
+                .elements
+                .iter()
+                .map(|e| FormElement {
+                    name: e.name.clone(),
+                    kind: match e.tag {
+                        29 => ElementKind::Button,
+                        22 => ElementKind::Label,
+                        _ => ElementKind::Field,
+                    },
+                    data_path: e.name.clone(),
+                    title: e.name.clone(),
+                    children: Vec::new(),
+                    visible: true,
+                })
+                .collect();
+        }
+        if !form.module.is_empty() {
+            let _ = self.attach_module(&form.module);
+        }
+        for (event, handler) in layout.resolved_events() {
+            self.events.insert(event, handler);
+        }
+    }
+
     /// Build the list form of a catalog/document from metadata.
     pub fn build_list(config: &Configuration, object_name: &str) -> Option<FormModel> {
         let obj = config.object(object_name)?;
@@ -157,6 +199,7 @@ impl FormModel {
         };
         elements.push(table);
         Some(FormModel {
+        layout_geometry: BTreeMap::new(),
             object: obj.name.clone(),
             object_kind: obj.kind.clone(),
             kind: FormKind::List,
@@ -253,6 +296,7 @@ impl FormModel {
             });
         }
         Some(FormModel {
+        layout_geometry: BTreeMap::new(),
             object: obj.name.clone(),
             object_kind: obj.kind.clone(),
             kind: FormKind::Item,
