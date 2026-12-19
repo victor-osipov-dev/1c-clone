@@ -816,29 +816,41 @@ pub fn build_dt_db(
             continue;
         };
         for row in rows {
-            let Some(parent_pos) = ts
-                .parent_field
-                .as_ref()
-                .and_then(|f| row_position(&ts.fields, f, row.len()))
-            else {
+            // Real `VT` rows start with the parent object id followed by
+            // service values, while the schema fields are right-aligned:
+            // `row.len() - ts.fields.len()` is the offset of `LineNo`.
+            let (parent_id, data): (Vec<u8>, &[Option<DtValue>]) =
+                if row.len() > ts.fields.len() {
+                    let offset = row.len() - ts.fields.len();
+                    let parent = at(row, 0).and_then(binary_key).unwrap_or_default();
+                    (parent, &row[offset..])
+                } else {
+                    let Some(parent_pos) = ts
+                        .parent_field
+                        .as_ref()
+                        .and_then(|f| row_position(&ts.fields, f, row.len()))
+                    else {
+                        continue;
+                    };
+                    let parent = at(row, parent_pos).and_then(binary_key).unwrap_or_default();
+                    (parent, row.as_slice())
+                };
+            if parent_id.is_empty() {
                 continue;
-            };
-            let line_pos = row_position(&ts.fields, &ts.line_no_field, row.len());
-            let Some(parent_id) = at(row, parent_pos).and_then(binary_key) else {
-                continue;
-            };
+            }
+            let line_pos = row_position(&ts.fields, &ts.line_no_field, data.len());
             let Some(parent) = id_map.get(&parent_id) else {
                 continue;
             };
             let mut tabular_row = TabularRow::new();
             if let Some(p) = line_pos {
-                if let Some(v) = at(row, p) {
+                if let Some(v) = at(data, p) {
                     tabular_row.insert(ts.line_no_field.clone(), Value::Number(dt_number(v)));
                 }
             }
             for (attr_name, field) in &ts.attributes {
-                let value = row_position(&ts.fields, &field.name, row.len())
-                    .and_then(|p| at(row, p))
+                let value = row_position(&ts.fields, &field.name, data.len())
+                    .and_then(|p| at(data, p))
                     .map(|v| decode_with_refs(v, field, &ref_maps))
                     .unwrap_or(Value::Null);
                 tabular_row.insert(attr_name.clone(), value);
@@ -1655,12 +1667,12 @@ mod tests {
             tabular: vec![DtTabularTable {
                 section: "Штрихкоды".into(),
                 table: "VT90".into(),
-                fields: ["LineNo1", "ID", "Fld2"]
+                fields: ["LineNo1", "Fld2"]
                     .iter()
                     .map(|f| f.to_string())
                     .collect(),
                 line_no_field: "LineNo1".into(),
-                parent_field: Some("ID".into()),
+                parent_field: None,
                 attributes: vec![("Штрих".into(), text_field)],
             }],
         }];
@@ -1671,9 +1683,12 @@ mod tests {
             Some(DtValue::Str("Товар".into())),
             Some(DtValue::Num(0)),
         ]];
+        // Real `VT` row: parent id first, service values, then right-aligned
+        // schema fields (`LineNo`, `Fld2`).
         let ts_rows = vec![vec![
-            Some(DtValue::Num(1)),
             Some(item_id),
+            Some(DtValue::Num(0)),
+            Some(DtValue::Num(1)),
             Some(DtValue::Str("460000000001".into())),
         ]];
         let mut ts_collected = HashMap::new();
