@@ -1390,6 +1390,43 @@ pub(crate) fn decode_config_file(filename: String, raw: &[u8]) -> Option<ConfigF
     })
 }
 
+fn process_config_entry(
+    entry: &crate::storage::dt::DtEntry,
+) -> (Option<ConfigFile>, Option<(String, String)>) {
+    if !entry.name.contains('.') {
+        return (decode_config_file(entry.name.clone(), &entry.data), None);
+    }
+    if !entry.name.ends_with(".0") {
+        return (None, None);
+    }
+    let decoded = match crate::storage::deflate::inflate_raw(&entry.data) {
+        Ok(d) => d,
+        Err(_) => entry.data.clone(),
+    };
+    let Ok(text) = std::str::from_utf8(&decoded) else {
+        return (None, None);
+    };
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    if trimmed.starts_with("Процедура")
+        || trimmed.starts_with("Функция")
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("Перем")
+        || trimmed.starts_with("#Область")
+    {
+        let base = entry
+            .name
+            .split('.')
+            .next()
+            .unwrap_or(&entry.name)
+            .to_ascii_lowercase();
+        return (
+            None,
+            Some((base, text.trim_start_matches('\u{feff}').to_string())),
+        );
+    }
+    (None, None)
+}
+
 fn parse_synonym(value: &V8Value) -> Option<String> {
     let list = value.as_list()?;
     if list.len() >= 3 {
@@ -2033,15 +2070,11 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
         schema.tables.len()
     ));
     let started = std::time::Instant::now();
-    // Only plain `<guid>`, `root`, `version`... files are metadata; the
-    // `<guid>.0`, `<guid>.1`, `<guid>.1c` entries are resources (form layouts,
-    // MOXCEL templates, help) that `Configuration` does not read.
-    let config_entries: Vec<crate::storage::dt::DtEntry> = folders
-        .remove("Config")
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|entry| !entry.name.contains('.'))
-        .collect();
+    // Plain `<guid>`, `root`, `version`... files are metadata; `.0` payloads
+    // are main resources and may hold BSL module source (the text starts with
+    // `Процедура`/`Функция`/`//`). `.1`/`.1c` resources are not read.
+    let config_entries: Vec<crate::storage::dt::DtEntry> =
+        folders.remove("Config").unwrap_or_default();
     let total_entries = config_entries.len();
     let workers = std::env::var("DT_WORKERS")
         .ok()
@@ -2054,59 +2087,99 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
                 .min(4)
         })
         .min(total_entries.max(1));
-    let files: Vec<ConfigFile> = if workers <= 1 {
-        config_entries
-            .into_iter()
-            .filter_map(|entry| decode_config_file(entry.name, &entry.data))
-            .collect()
+    let (files, modules): (Vec<ConfigFile>, Vec<(String, String)>) = if workers <= 1 {
+        let mut files = Vec::new();
+        let mut modules = Vec::new();
+        for entry in &config_entries {
+            let (file, module) = process_config_entry(entry);
+            if let Some(f) = file {
+                files.push(f);
+            }
+            if let Some(m) = module {
+                modules.push(m);
+            }
+        }
+        (files, modules)
     } else {
-        let mut buckets: Vec<Vec<(usize, crate::storage::dt::DtEntry)>> =
+        let mut buckets: Vec<Vec<(usize, &crate::storage::dt::DtEntry)>> =
             (0..workers).map(|_| Vec::new()).collect();
-        for (index, entry) in config_entries.into_iter().enumerate() {
+        for (index, entry) in config_entries.iter().enumerate() {
             buckets[index % workers].push((index, entry));
         }
-        let mut decoded: Vec<(usize, ConfigFile)> = std::thread::scope(|scope| {
+        let (mut indexed_files, modules) = std::thread::scope(|scope| {
             let handles: Vec<_> = buckets
                 .into_iter()
                 .map(|bucket| {
                     scope.spawn(move || {
-                        bucket
-                            .into_iter()
-                            .filter_map(|(index, entry)| {
-                                decode_config_file(entry.name, &entry.data)
-                                    .map(|file| (index, file))
-                            })
-                            .collect::<Vec<_>>()
+                        let mut files = Vec::new();
+                        let mut modules = Vec::new();
+                        for (index, entry) in bucket {
+                            let (file, module) = process_config_entry(entry);
+                            if let Some(f) = file {
+                                files.push((index, f));
+                            }
+                            if let Some(m) = module {
+                                modules.push(m);
+                            }
+                        }
+                        (files, modules)
                     })
                 })
                 .collect();
-            let mut out = Vec::new();
+            let mut files = Vec::new();
+            let mut modules = Vec::new();
             for handle in handles {
-                out.extend(handle.join().unwrap_or_default());
+                if let Ok((f, m)) = handle.join() {
+                    files.extend(f);
+                    modules.extend(m);
+                }
             }
-            out
+            (files, modules)
         });
-        decoded.sort_by_key(|(index, _)| *index);
-        decoded.into_iter().map(|(_, file)| file).collect()
+        indexed_files.sort_by_key(|(index, _)| *index);
+        let files = indexed_files.into_iter().map(|(_, file)| file).collect();
+        (files, modules)
     };
     if files.is_empty() {
         return Err("Config file store has no metadata files".to_string());
     }
     crate::core::dt_load::timing_log(&format!(
-        "timing plans.decode_config_files: {:.2}s ({} files of {}, workers {})",
+        "timing plans.decode_config_files: {:.2}s ({} files, {} modules of {}, workers {})",
         started.elapsed().as_secs_f64(),
         files.len(),
+        modules.len(),
         total_entries,
         workers
     ));
     let started = std::time::Instant::now();
-    let config = build_configuration_from_files(&files, &mappings, Some(&schema))?;
-    crate::core::dt_load::timing_log(&format!(
-        "timing plans.build_configuration: {:.2}s",
-        started.elapsed().as_secs_f64()
-    ));
+    let mut config = build_configuration_from_files(&files, &mappings, Some(&schema))?;
+    let build_seconds = started.elapsed().as_secs_f64();
     let started = std::time::Instant::now();
     let config_guids = config_object_guids(&files);
+    let mut guid_to_name: HashMap<String, &str> = HashMap::new();
+    for g in &config_guids {
+        guid_to_name
+            .entry(g.object_guid.to_ascii_lowercase())
+            .or_insert(g.object_name.as_str());
+        if !g.type_guid.is_empty() {
+            guid_to_name
+                .entry(g.type_guid.to_ascii_lowercase())
+                .or_insert(g.object_name.as_str());
+        }
+    }
+    let mut modules_attached = 0usize;
+    for (base, source) in &modules {
+        if let Some(name) = guid_to_name.get(base) {
+            if let Some(index) = config.objects.iter().position(|o| o.name == *name) {
+                config.objects[index].module = source.clone();
+                modules_attached += 1;
+            }
+        }
+    }
+    crate::core::dt_load::timing_log(&format!(
+        "timing plans.build_configuration: {:.2}s ({} object modules attached)",
+        build_seconds, modules_attached
+    ));
     crate::core::dt_load::timing_log(&format!(
         "timing plans.config_guids: {:.2}s ({} objects)",
         started.elapsed().as_secs_f64(),
@@ -2733,6 +2806,24 @@ pub fn load_database(file: &Cd1File) -> Result<(Configuration, crate::core::Db),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extracts_bsl_module_from_config_zero_resource() {
+        let entry = crate::storage::dt::DtEntry {
+            name: "abcdef01-2345-6789-abcd-ef0123456789.0".into(),
+            data: "// Модуль объекта\nПроцедура ПриЗаписи(Отказ)\nКонецПроцедуры".as_bytes().to_vec(),
+        };
+        let (file, module) = process_config_entry(&entry);
+        assert!(file.is_none());
+        let (base, source) = module.expect("module source");
+        assert_eq!(base, "abcdef01-2345-6789-abcd-ef0123456789");
+        assert!(source.starts_with("// Модуль объекта"));
+        let later_part = crate::storage::dt::DtEntry {
+            name: "abcdef01-2345-6789-abcd-ef0123456789.1".into(),
+            data: entry.data.clone(),
+        };
+        assert!(process_config_entry(&later_part).1.is_none());
+    }
 
     #[test]
     fn parses_accounting_form_metadata_descriptor() {

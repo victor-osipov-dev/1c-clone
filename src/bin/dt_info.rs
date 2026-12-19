@@ -69,10 +69,16 @@ fn main() {
             let started = std::time::Instant::now();
             match load_dt_database(&mut file) {
                 Ok((config, db, tables)) => {
+                    let objects_with_modules = config
+                        .objects
+                        .iter()
+                        .filter(|o| !o.module.trim().is_empty())
+                        .count();
                     println!(
-                        "imported: objects={} mapped_tables={}",
+                        "imported: objects={} mapped_tables={} objects_with_modules={}",
                         config.objects.len(),
-                        tables.len()
+                        tables.len(),
+                        objects_with_modules
                     );
                     let mut catalogs: Vec<(usize, &str)> = Vec::new();
                     let mut documents: Vec<(usize, &str)> = Vec::new();
