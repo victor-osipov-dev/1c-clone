@@ -19,6 +19,7 @@ use clone1c_rust::lang::debug_session::{DebugEvent, DebugSession};
 use clone1c_rust::lang::DebugCommand;
 use clone1c_rust::meta::config_edit::rewrite_configuration_in_file;
 use clone1c_rust::meta::{Attribute, AttributeRole, Configuration, FormKind, MetadataObject, ObjectKind, TypeDef};
+use clone1c_rust::query::builder::JoinKind;
 use clone1c_rust::query::constructor::QueryConstructor;
 use clone1c_rust::ui::designer_skin::{self, TreeIcon};
 use clone1c_rust::ui::kit::*;
@@ -1723,6 +1724,11 @@ struct App {
     query_field_input: String,
     query_condition_input: String,
     query_order_input: String,
+    query_join_kind: JoinKind,
+    query_join_table_input: String,
+    query_join_on_input: String,
+    query_group_input: String,
+    query_having_input: String,
     query_output: String,
     query_error: String,
     /// Debugger window (F3): module source, breakpoints, active session.
@@ -1871,6 +1877,11 @@ impl Default for App {
             query_field_input: String::new(),
             query_condition_input: String::new(),
             query_order_input: String::new(),
+            query_join_kind: JoinKind::Left,
+            query_join_table_input: String::new(),
+            query_join_on_input: String::new(),
+            query_group_input: String::new(),
+            query_having_input: String::new(),
             query_output: String::new(),
             query_error: String::new(),
             debug_window_open: false,
@@ -7290,6 +7301,35 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
                     }
                 });
                 ui.horizontal(|ui| {
+                    ui.label("Соединение:");
+                    egui::ComboBox::from_id_salt("query_join_kind")
+                        .selected_text(match self.query_join_kind {
+                            JoinKind::Inner => "Внутреннее",
+                            JoinKind::Left => "Левое",
+                            JoinKind::Right => "Правое",
+                            JoinKind::Full => "Полное",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.query_join_kind, JoinKind::Inner, "Внутреннее");
+                            ui.selectable_value(&mut self.query_join_kind, JoinKind::Left, "Левое");
+                            ui.selectable_value(&mut self.query_join_kind, JoinKind::Right, "Правое");
+                            ui.selectable_value(&mut self.query_join_kind, JoinKind::Full, "Полное");
+                        });
+                    ui.text_edit_singleline(&mut self.query_join_table_input);
+                    ui.label("ПО:");
+                    ui.text_edit_singleline(&mut self.query_join_on_input);
+                    if ui.button("+ Соединение").clicked() {
+                        let table = self.query_join_table_input.trim().to_string();
+                        let on = self.query_join_on_input.trim().to_string();
+                        if !table.is_empty() && !on.is_empty() {
+                            self.query_ctor
+                                .add_join(self.query_join_kind, table, on);
+                            self.query_join_table_input.clear();
+                            self.query_join_on_input.clear();
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
                     ui.label("Поле:");
                     ui.text_edit_singleline(&mut self.query_field_input);
                     if ui.button("+ Поле").clicked() {
@@ -7308,6 +7348,26 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
                         if !cond.is_empty() {
                             self.query_ctor.add_condition(cond);
                             self.query_condition_input.clear();
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Группировка:");
+                    ui.text_edit_singleline(&mut self.query_group_input);
+                    if ui.button("+ Группа").clicked() {
+                        let group = self.query_group_input.trim().to_string();
+                        if !group.is_empty() {
+                            self.query_ctor.add_group(group);
+                            self.query_group_input.clear();
+                        }
+                    }
+                    ui.label("Имеющие:");
+                    ui.text_edit_singleline(&mut self.query_having_input);
+                    if ui.button("+ Имеющие").clicked() {
+                        let having = self.query_having_input.trim().to_string();
+                        if !having.is_empty() {
+                            self.query_ctor.add_having(having);
+                            self.query_having_input.clear();
                         }
                     }
                 });
@@ -7335,9 +7395,11 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
                     }
                 });
                 ui.label(format!(
-                    "Полей: {}, условий: {}, сортировок: {}",
+                    "Соединений: {}, полей: {}, условий: {}, группировок: {}, сортировок: {}",
+                    self.query_ctor.joins.len(),
                     self.query_ctor.select.len(),
                     self.query_ctor.conditions.len(),
+                    self.query_ctor.group_by.len(),
                     self.query_ctor.order_by.len()
                 ));
                 if !self.query_error.is_empty() {
