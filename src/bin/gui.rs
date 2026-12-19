@@ -17,6 +17,7 @@ use clone1c_rust::designer::project::{default_recent_path, Project, RecentProjec
 use clone1c_rust::forms::{ElementKind, FormModel, ItemForm, RegisterListForm};
 use clone1c_rust::meta::config_edit::rewrite_configuration_in_file;
 use clone1c_rust::meta::{Attribute, AttributeRole, Configuration, FormKind, MetadataObject, ObjectKind, TypeDef};
+use clone1c_rust::query::constructor::QueryConstructor;
 use clone1c_rust::ui::designer_skin::{self, TreeIcon};
 use clone1c_rust::ui::kit::*;
 use clone1c_rust::ui::skin::*;
@@ -1713,6 +1714,15 @@ struct App {
     register_list: Option<RegisterListForm>,
     /// Attribute edited in the generic item screen (field_focus == 3).
     generic_field: Option<String>,
+    /// Query constructor window (F2): state and edit buffers.
+    query_window_open: bool,
+    query_ctor: QueryConstructor,
+    query_from_input: String,
+    query_field_input: String,
+    query_condition_input: String,
+    query_order_input: String,
+    query_output: String,
+    query_error: String,
 }
 
 impl Default for App {
@@ -1844,6 +1854,14 @@ impl Default for App {
             enterprise_commands,
             register_list: None,
             generic_field: None,
+            query_window_open: false,
+            query_ctor: QueryConstructor::new(),
+            query_from_input: String::new(),
+            query_field_input: String::new(),
+            query_condition_input: String::new(),
+            query_order_input: String::new(),
+            query_output: String::new(),
+            query_error: String::new(),
         };
         // Optional startup project: CLONE1C_PROJECT=<path> opens a saved
         // configurator project (designer mode only).
@@ -7092,6 +7110,89 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
         }
     }
 
+    /// Overlay window of the visual query constructor (toggled with F2).
+    fn draw_query_constructor(&mut self, ctx: &egui::Context) {
+        if !self.query_window_open {
+            return;
+        }
+        let mut open = self.query_window_open;
+        egui::Window::new("Конструктор запросов")
+            .open(&mut open)
+            .default_width(520.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Источник:");
+                    ui.text_edit_singleline(&mut self.query_from_input);
+                    if ui.button("Установить").clicked() {
+                        let source = self.query_from_input.trim().to_string();
+                        if !source.is_empty() {
+                            self.query_ctor.from(source);
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Поле:");
+                    ui.text_edit_singleline(&mut self.query_field_input);
+                    if ui.button("+ Поле").clicked() {
+                        let field = self.query_field_input.trim().to_string();
+                        if !field.is_empty() {
+                            self.query_ctor.add_field(field);
+                            self.query_field_input.clear();
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Условие:");
+                    ui.text_edit_singleline(&mut self.query_condition_input);
+                    if ui.button("+ Условие").clicked() {
+                        let cond = self.query_condition_input.trim().to_string();
+                        if !cond.is_empty() {
+                            self.query_ctor.add_condition(cond);
+                            self.query_condition_input.clear();
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Сортировка:");
+                    ui.text_edit_singleline(&mut self.query_order_input);
+                    if ui.button("+ Порядок").clicked() {
+                        let order = self.query_order_input.trim().to_string();
+                        if !order.is_empty() {
+                            self.query_ctor.add_order(order, false);
+                            self.query_order_input.clear();
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.query_ctor.distinct, "Различные");
+                    if ui.button("Собрать запрос").clicked() {
+                        match self.query_ctor.build() {
+                            Ok(text) => {
+                                self.query_output = text;
+                                self.query_error.clear();
+                            }
+                            Err(e) => self.query_error = e.to_string(),
+                        }
+                    }
+                });
+                ui.label(format!(
+                    "Полей: {}, условий: {}, сортировок: {}",
+                    self.query_ctor.select.len(),
+                    self.query_ctor.conditions.len(),
+                    self.query_ctor.order_by.len()
+                ));
+                if !self.query_error.is_empty() {
+                    ui.colored_label(egui::Color32::RED, &self.query_error);
+                }
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.query_output)
+                        .desired_rows(6)
+                        .interactive(false),
+                );
+            });
+        self.query_window_open = open;
+    }
+
     /// Item form of any configuration object, driven by the ItemForm model:
     /// header, command bar, attributes and tabular sections, with Back.
     fn draw_generic_item(
@@ -7548,6 +7649,9 @@ impl eframe::App for App {
         let y = rect.top();
         let w = rect.width();
         let ctx = ui.ctx().clone();
+        if ctx.input(|i| i.key_pressed(egui::Key::F2)) {
+            self.query_window_open = !self.query_window_open;
+        }
         // "Еще" menu is a modal overlay: while open, underlying clicks are
         // suppressed and the wheel scrolls the menu content instead.
         let menu_open = self.menu.is_some();
@@ -7594,6 +7698,7 @@ impl eframe::App for App {
             }
         }
 
+        self.draw_query_constructor(&ctx);
         if self.mode_designer {
             self.draw_designer(&p, rect, &ctx, pointer, clicked, now);
             return;
