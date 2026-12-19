@@ -26,6 +26,8 @@ pub struct FormLayoutElement {
     pub name: String,
     /// Optional explicit geometry `(x, y, width, height)`.
     pub geometry: Option<(f64, f64, f64, f64)>,
+    /// Index of the enclosing group element in `FormLayout::elements`.
+    pub parent: Option<usize>,
 }
 
 /// Extracted structure of a form layout.
@@ -105,46 +107,82 @@ impl FormLayout {
         let width = width.max(80.0);
         let _ = height;
         let margin = 8.0;
-        let row_h = 24.0;
-        let gap = 4.0;
-        let mut x = margin;
-        let mut y = margin;
-        let content_w = (width - 2.0 * margin).max(40.0);
-        for element in &mut self.elements {
-            if let Some((_, ey, _, eh)) = element.geometry {
-                y = y.max(ey + eh + gap);
-                x = margin;
-                continue;
-            }
-            match element.tag {
-                29 => {
-                    let w = 96.0;
-                    if x + w > width - margin {
-                        x = margin;
-                        y += row_h + gap;
-                    }
-                    element.geometry = Some((x, y, w, row_h));
-                    x += w + gap;
-                }
-                22 => {
-                    if x > margin {
-                        x = margin;
-                        y += row_h + gap;
-                    }
-                    element.geometry = Some((margin, y, content_w, row_h));
-                    y += row_h + gap;
-                }
-                _ => {
-                    if x > margin {
-                        x = margin;
-                        y += row_h + gap;
-                    }
-                    let w = content_w.min(240.0);
-                    element.geometry = Some((margin, y, w, row_h));
-                    y += row_h + gap;
-                }
+        let len = self.elements.len();
+        let mut children: Vec<Vec<usize>> = vec![Vec::new(); len];
+        let mut roots: Vec<usize> = Vec::new();
+        for (index, element) in self.elements.iter().enumerate() {
+            match element.parent {
+                Some(parent) if parent < len => children[parent].push(index),
+                _ => roots.push(index),
             }
         }
+        fn layout_level(
+            indices: &[usize],
+            children: &[Vec<usize>],
+            elements: &mut [FormLayoutElement],
+            x: f64,
+            start_y: f64,
+            width: f64,
+        ) -> f64 {
+            const ROW_H: f64 = 24.0;
+            const GAP: f64 = 4.0;
+            const BUTTON_W: f64 = 96.0;
+            let mut cursor_x = x;
+            let mut cursor_y = start_y;
+            for &index in indices {
+                if let Some((_, ey, _, eh)) = elements[index].geometry {
+                    cursor_y = cursor_y.max(ey + eh + GAP);
+                    cursor_x = x;
+                    continue;
+                }
+                match elements[index].tag {
+                    29 => {
+                        if cursor_x + BUTTON_W > x + width {
+                            cursor_x = x;
+                            cursor_y += ROW_H + GAP;
+                        }
+                        elements[index].geometry = Some((cursor_x, cursor_y, BUTTON_W, ROW_H));
+                        cursor_x += BUTTON_W + GAP;
+                    }
+                    22 => {
+                        if cursor_x > x {
+                            cursor_x = x;
+                            cursor_y += ROW_H + GAP;
+                        }
+                        let inner = &children[index];
+                        let height = if inner.is_empty() {
+                            ROW_H
+                        } else {
+                            let bottom = layout_level(
+                                inner,
+                                children,
+                                elements,
+                                x + 8.0,
+                                cursor_y + 8.0,
+                                (width - 16.0).max(40.0),
+                            );
+                            (bottom - cursor_y + 4.0).max(ROW_H)
+                        };
+                        elements[index].geometry = Some((x, cursor_y, width, height));
+                        cursor_y += height + GAP;
+                        cursor_x = x;
+                    }
+                    _ => {
+                        if cursor_x > x {
+                            cursor_x = x;
+                            cursor_y += ROW_H + GAP;
+                        }
+                        let w = width.min(240.0);
+                        elements[index].geometry = Some((x, cursor_y, w, ROW_H));
+                        cursor_y += ROW_H + GAP;
+                        cursor_x = x;
+                    }
+                }
+            }
+            cursor_y
+        }
+        let content_w = (width - 2.0 * margin).max(40.0);
+        layout_level(&roots, &children, &mut self.elements, margin, margin, content_w);
     }
 }
 
@@ -157,11 +195,11 @@ pub fn parse_form_layout_text(text: &str) -> Result<FormLayout, String> {
 /// Extracts controls, event bindings and module source from a parsed layout.
 pub fn parse_form_layout(value: &V8Value) -> FormLayout {
     let mut layout = FormLayout::default();
-    walk(value, &mut layout);
+    walk(value, &mut layout, None);
     layout
 }
 
-fn walk(value: &V8Value, layout: &mut FormLayout) {
+fn walk(value: &V8Value, layout: &mut FormLayout, parent: Option<usize>) {
     match value {
         V8Value::Str(s) | V8Value::Atom(s) => {
             let trimmed = s.trim_start_matches('\u{feff}').trim_start();
@@ -175,6 +213,7 @@ fn walk(value: &V8Value, layout: &mut FormLayout) {
             }
         }
         V8Value::List(items) => {
+            let mut child_parent = parent;
             if let Some(tag) = items.first().and_then(|v| v.as_f64()) {
                 if tag == 4.0 && items.len() >= 4 {
                     if let (Some(event), Some(guid)) =
@@ -195,16 +234,21 @@ fn walk(value: &V8Value, layout: &mut FormLayout) {
                         items.get(6).and_then(|v| v.as_str())
                     };
                     if let Some(name) = name.filter(|s| !s.is_empty()) {
+                        let index = layout.elements.len();
                         layout.elements.push(FormLayoutElement {
                             tag: tag as i64,
                             name: name.to_string(),
                             geometry: find_geometry(&items[9.min(items.len())..]),
+                            parent,
                         });
+                        if tag == 22.0 {
+                            child_parent = Some(index);
+                        }
                     }
                 }
             }
             for item in items {
-                walk(item, layout);
+                walk(item, layout, child_parent);
             }
         }
         _ => {}
@@ -306,5 +350,23 @@ mod tests {
         assert_eq!(b1.geometry, Some((8.0, 36.0, 96.0, 24.0)));
         let b2 = &layout.elements[2];
         assert_eq!(b2.geometry, Some((108.0, 36.0, 96.0, 24.0)));
+    }
+
+    #[test]
+    fn auto_layout_places_nested_group_children_inside_parent() {
+        let text = r#"{3,{22,0,0,0,0,0,"Группа",{1,0},1,{0},{0},2,1,
+            {22,0,0,0,0,0,"Вложенная",{1,0},1,{0},{0},2,1}}}"#;
+        let mut layout = parse_form_layout_text(text).expect("layout");
+        assert_eq!(layout.elements.len(), 2);
+        assert_eq!(layout.elements[0].name, "Группа");
+        assert_eq!(layout.elements[1].name, "Вложенная");
+        assert_eq!(layout.elements[1].parent, Some(0));
+        layout.compute_auto_geometry(400.0, 600.0);
+        let outer = layout.elements[0].geometry.unwrap();
+        let inner = layout.elements[1].geometry.unwrap();
+        assert_eq!((outer.0, outer.1, outer.2), (8.0, 8.0, 384.0));
+        assert!(outer.3 > 24.0, "group must grow around its children");
+        assert_eq!((inner.0, inner.1, inner.2, inner.3), (16.0, 16.0, 368.0, 24.0));
+        assert!(inner.1 >= outer.1 && inner.1 + inner.3 <= outer.1 + outer.3);
     }
 }

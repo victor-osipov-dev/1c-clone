@@ -685,6 +685,7 @@ mod tests {
                 tag: 29,
                 name: "КомандаПоиск".into(),
                 geometry: None,
+                parent: None,
             }],
             events: vec![FormEventBinding {
                 event: "ПриОткрытии".into(),
