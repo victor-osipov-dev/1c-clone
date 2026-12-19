@@ -264,6 +264,14 @@ fn main() {
                     }
                     let planned_objects: HashSet<&str> =
                         tables.iter().map(|t| t.object.as_str()).collect();
+                    let mut kind_stats: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+                    for o in &config.objects {
+                        let entry = kind_stats.entry(format!("{:?}", o.kind)).or_default();
+                        entry.0 += 1;
+                        if planned_objects.contains(o.name.as_str()) {
+                            entry.1 += 1;
+                        }
+                    }
                     println!(
                         "config_objects={} plans={} plan_tables={} unplanned={}",
                         config.objects.len(),
@@ -271,6 +279,7 @@ fn main() {
                         planned.len(),
                         unplanned
                     );
+                    println!("kinds (objects, planned): {:?}", kind_stats);
                     let missing: Vec<&str> = config
                         .objects
                         .iter()
