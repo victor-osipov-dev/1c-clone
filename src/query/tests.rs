@@ -104,6 +104,68 @@ fn catalog_select_with_where_and_star() {
 }
 
 #[test]
+fn union_all_distinct_order_and_parameters() {
+    let db = demo_db();
+    let all = execute(
+        &db,
+        "ВЫБРАТЬ Наименование КАК Имя ИЗ Номенклатура \
+         ОБЪЕДИНИТЬ ВСЕ \
+         ВЫБРАТЬ Наименование КАК Имя ИЗ Номенклатура",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(all.columns, vec!["Имя"]);
+    assert_eq!(all.rows.len(), 4);
+
+    let distinct = execute(
+        &db,
+        "ВЫБРАТЬ Наименование КАК Имя ИЗ Номенклатура \
+         ОБЪЕДИНИТЬ \
+         ВЫБРАТЬ Наименование КАК Имя ИЗ Номенклатура \
+         УПОРЯДОЧИТЬ ПО Имя УБЫВ",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(distinct.columns, vec!["Имя"]);
+    assert_eq!(distinct.rows.len(), 2);
+    assert_eq!(distinct.rows[0][0], Value::String("Демо-товар".into()));
+    assert_eq!(distinct.rows[1][0], Value::String("ДТест-товар".into()));
+
+    let with_params = execute(
+        &db,
+        "ВЫБРАТЬ Цена ИЗ Номенклатура ГДЕ Цена >= &Мин \
+         ОБЪЕДИНИТЬ ВСЕ \
+         ВЫБРАТЬ Цена ИЗ Номенклатура ГДЕ Цена < &Мин \
+         УПОРЯДОЧИТЬ ПО 1",
+        &params(&[("Мин", Value::Number(200.0))]),
+    )
+    .unwrap();
+    assert_eq!(
+        with_params.rows,
+        vec![
+            vec![Value::Number(100.0)],
+            vec![Value::Number(250.0)],
+        ]
+    );
+
+    // Parenthesized branches and a mismatched column count.
+    let nested = execute(
+        &db,
+        "(ВЫБРАТЬ Код ИЗ Номенклатура) ОБЪЕДИНИТЬ (ВЫБРАТЬ Код ИЗ Номенклатура)",
+        &params(&[]),
+    )
+    .unwrap();
+    assert_eq!(nested.rows.len(), 2);
+    let err = execute(
+        &db,
+        "ВЫБРАТЬ Код ИЗ Номенклатура ОБЪЕДИНИТЬ ВЫБРАТЬ Код, Наименование ИЗ Номенклатура",
+        &params(&[]),
+    )
+    .unwrap_err();
+    assert!(matches!(err, QueryError::Syntax(_)));
+}
+
+#[test]
 fn document_order_desc_top_and_date_chronology() {
     let db = demo_db();
     let res = execute(

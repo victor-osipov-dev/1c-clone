@@ -2328,6 +2328,136 @@ pub fn execute_query(
     query: &Query,
     params: &BTreeMap<String, Value>,
 ) -> Result<QueryResult, QueryError> {
+    if query.unions.is_empty() {
+        return execute_query_single(db, query, params);
+    }
+    let mut base_query = query.clone();
+    base_query.unions.clear();
+    base_query.order_by.clear();
+    base_query.auto_order = false;
+    let mut result = execute_query_single(db, &base_query, params)?;
+    for branch in &query.unions {
+        let branch_result = execute_query(db, &branch.query, params)?;
+        if branch_result.columns.len() != result.columns.len() {
+            return Err(QueryError::Syntax(format!(
+                "UNION queries return different column counts: {} and {}",
+                result.columns.len(),
+                branch_result.columns.len()
+            )));
+        }
+        if branch.all {
+            result.rows.extend(branch_result.rows);
+        } else {
+            let mut unique: Vec<Vec<Value>> = Vec::new();
+            for row in result.rows.drain(..) {
+                if !unique.contains(&row) {
+                    unique.push(row);
+                }
+            }
+            for row in branch_result.rows {
+                if !unique.contains(&row) {
+                    unique.push(row);
+                }
+            }
+            result.rows = unique;
+        }
+    }
+    if !query.order_by.is_empty() {
+        apply_union_order(db, query, &mut result, params)?;
+    }
+    Ok(result)
+}
+
+/// Sorts the combined rows of a UNION query by the trailing ORDER BY, using
+/// the output columns of the first branch as a synthetic row schema.
+fn apply_union_order(
+    db: &Db,
+    query: &Query,
+    result: &mut QueryResult,
+    params: &BTreeMap<String, Value>,
+) -> Result<(), QueryError> {
+    let mut schema = SourceSchema::default();
+    for col in &result.columns {
+        schema.add_bare_name(col);
+    }
+    let rows: Vec<RowData> = result
+        .rows
+        .iter()
+        .map(|row| {
+            let mut data = RowData::default();
+            for (i, col) in result.columns.iter().enumerate() {
+                data.bare.insert(
+                    col.to_lowercase(),
+                    row.get(i).cloned().unwrap_or(Value::Undefined),
+                );
+            }
+            data
+        })
+        .collect();
+    let source = SourceData {
+        schema,
+        columns: result.columns.clone(),
+        rows,
+    };
+    let env = EvalEnv {
+        db,
+        params,
+        subqueries: HashMap::new(),
+    };
+    let mut orders: Vec<(OrderKey, bool)> = Vec::new();
+    for item in &query.order_by {
+        if let Expr::Number(n) = item.expr {
+            if n.fract() == 0.0 && n >= 1.0 && (n as usize) <= result.columns.len() {
+                orders.push((OrderKey::Output(n as usize - 1), item.desc));
+                continue;
+            }
+        }
+        if let Expr::Field(path) = &item.expr {
+            if path.len() == 1 {
+                let lower = path[0].to_lowercase();
+                if let Some(idx) = result
+                    .columns
+                    .iter()
+                    .position(|c| c.to_lowercase() == lower)
+                {
+                    orders.push((OrderKey::Output(idx), item.desc));
+                    continue;
+                }
+            }
+        }
+        validate_expr(&item.expr, &source.schema)?;
+        orders.push((OrderKey::Expr(item.expr.clone()), item.desc));
+    }
+    let mut keyed: Vec<(Vec<Value>, Vec<Value>)> = Vec::with_capacity(result.rows.len());
+    for (idx, row) in result.rows.iter().enumerate() {
+        let mut keys = Vec::with_capacity(orders.len());
+        for (key, _) in &orders {
+            let value = match key {
+                OrderKey::Output(i) => row.get(*i).cloned().unwrap_or(Value::Undefined),
+                OrderKey::Expr(expr) => eval_expr(expr, &source.rows[idx], &env)?,
+            };
+            keys.push(value);
+        }
+        keyed.push((keys, row.clone()));
+    }
+    keyed.sort_by(|a, b| {
+        for (i, (_, desc)) in orders.iter().enumerate() {
+            let cmp = compare_sort_values(&a.0[i], &b.0[i], *desc);
+            if cmp != Ordering::Equal {
+                return cmp;
+            }
+        }
+        Ordering::Equal
+    });
+    result.rows = keyed.into_iter().map(|(_, row)| row).collect();
+    Ok(())
+}
+
+fn execute_query_single(
+    db: &Db,
+    query: &Query,
+    params: &BTreeMap<String, Value>,
+) -> Result<QueryResult, QueryError> {
     // AUTOORDER is accepted for compatibility; applies no implicit ordering
     // beyond an explicit ORDER BY (modeled).
     let _ = query.auto_order;

@@ -19,6 +19,15 @@ pub struct QueryConstructor {
     pub group_by: Vec<String>,
     pub having: Vec<String>,
     pub order_by: Vec<OrderBy>,
+    /// `ОБЪЕДИНИТЬ [ВСЕ]` branches appended after the main query.
+    pub unions: Vec<UnionConstructor>,
+}
+
+/// One UNION branch of the constructor state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnionConstructor {
+    pub all: bool,
+    pub query: QueryConstructor,
 }
 
 impl QueryConstructor {
@@ -112,6 +121,13 @@ impl QueryConstructor {
         self
     }
 
+    /// Appends another constructor as `ОБЪЕДИНИТЬ` (`all=false`) or
+    /// `ОБЪЕДИНИТЬ ВСЕ` (`all=true`).
+    pub fn add_union(&mut self, query: QueryConstructor, all: bool) -> &mut Self {
+        self.unions.push(UnionConstructor { all, query });
+        self
+    }
+
     /// Renders the current state into 1C query text.
     pub fn build(&self) -> Result<String, QueryError> {
         let mut builder = QueryBuilder::new().distinct(self.distinct);
@@ -139,10 +155,37 @@ impl QueryConstructor {
         for having in &self.having {
             builder = builder.having(having.clone());
         }
-        for order in &self.order_by {
-            builder = builder.order_by(order.expression.clone(), order.descending);
+        if self.unions.is_empty() {
+            for order in &self.order_by {
+                builder = builder.order_by(order.expression.clone(), order.descending);
+            }
+            return builder.build();
         }
-        builder.build()
+        let mut text = builder.build()?;
+        for branch in &self.unions {
+            text.push_str(if branch.all {
+                " ОБЪЕДИНИТЬ ВСЕ "
+            } else {
+                " ОБЪЕДИНИТЬ "
+            });
+            text.push_str(&branch.query.build()?);
+        }
+        if !self.order_by.is_empty() {
+            let items: Vec<String> = self
+                .order_by
+                .iter()
+                .map(|order| {
+                    if order.descending {
+                        format!("{} УБЫВ", order.expression)
+                    } else {
+                        order.expression.clone()
+                    }
+                })
+                .collect();
+            text.push_str(" УПОРЯДОЧИТЬ ПО ");
+            text.push_str(&items.join(", "));
+        }
+        Ok(text)
     }
 }
 
@@ -176,6 +219,27 @@ mod tests {
         assert!(text.contains("СГРУППИРОВАТЬ ПО Т.Наименование"));
         assert!(text.contains("ИМЕЮЩИЕ СУММА(Т.Количество) > 0"));
         assert!(text.contains("УПОРЯДОЧИТЬ ПО Товар"));
+    }
+
+    #[test]
+    fn constructor_renders_union_branches_and_global_order() {
+        let mut currencies = QueryConstructor::new();
+        currencies
+            .from("Справочник.Валюты")
+            .add_field_as("Ссылка", "Элемент")
+            .add_field_as("Наименование", "Имя");
+        let mut q = QueryConstructor::new();
+        q.from("Справочник.Номенклатура")
+            .add_field_as("Ссылка", "Элемент")
+            .add_field_as("Наименование", "Имя")
+            .add_union(currencies, true)
+            .add_order("Имя", false);
+        let text = q.build().expect("union constructor");
+        let union_at = text.find("ОБЪЕДИНИТЬ ВСЕ").expect("UNION ALL");
+        let order_at = text.find("УПОРЯДОЧИТЬ ПО").expect("ORDER BY");
+        assert!(union_at < order_at);
+        assert!(text.contains("Справочник.Валюты"));
+        assert!(text.ends_with("УПОРЯДОЧИТЬ ПО Имя"));
     }
 
     #[test]

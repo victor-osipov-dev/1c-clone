@@ -16,6 +16,15 @@ pub struct Query {
     pub having: Option<Expr>,
     pub order_by: Vec<OrderItem>,
     pub auto_order: bool,
+    /// `ОБЪЕДИНИТЬ [ВСЕ]` branches appended to this query (left-to-right).
+    pub unions: Vec<UnionQuery>,
+}
+
+/// One `ОБЪЕДИНИТЬ` / `ОБЪЕДИНИТЬ ВСЕ` branch.
+#[derive(Debug, Clone)]
+pub struct UnionQuery {
+    pub all: bool,
+    pub query: Query,
 }
 
 #[derive(Debug, Clone)]
@@ -150,6 +159,8 @@ fn is_clause_word(word: &str) -> bool {
             "order",
             "автоупорядочивание",
             "autoorder",
+            "объединить",
+            "union",
         ],
     )
 }
@@ -264,6 +275,69 @@ impl Parser {
     }
 
     fn parse(&mut self) -> Result<Query, QueryError> {
+        let mut query = if self.eat_tok(&Tok::LParen) {
+            let inner = self.parse()?;
+            while self.eat_tok(&Tok::Semicolon) {}
+            if !self.eat_tok(&Tok::RParen) {
+                return Err(QueryError::Syntax(format!(
+                    "expected ')' after parenthesized query, found {:?}",
+                    self.peek()
+                )));
+            }
+            inner
+        } else {
+            self.parse_select_no_order()?
+        };
+        while self.eat_word(&["объединить", "union"]) {
+            let all = self.eat_word(&["все", "all"]);
+            let branch = if self.eat_tok(&Tok::LParen) {
+                let branch = self.parse()?;
+                while self.eat_tok(&Tok::Semicolon) {}
+                if !self.eat_tok(&Tok::RParen) {
+                    return Err(QueryError::Syntax(format!(
+                        "expected ')' after UNION branch, found {:?}",
+                        self.peek()
+                    )));
+                }
+                branch
+            } else {
+                self.parse_select_no_order()?
+            };
+            query.unions.push(UnionQuery { all, query: branch });
+        }
+
+        let mut order_by = Vec::new();
+        let mut auto_order = false;
+        loop {
+            if order_by.is_empty() && self.peek_word(&["упорядочить", "order"]) {
+                self.advance();
+                self.expect_word(&["по", "by"], "ПО/BY")?;
+                loop {
+                    let expr = self.parse_expr()?;
+                    let desc = if self.eat_word(&["убыв", "desc"]) {
+                        true
+                    } else {
+                        let _ = self.eat_word(&["возр", "asc"]);
+                        false
+                    };
+                    order_by.push(OrderItem { expr, desc });
+                    if self.eat_tok(&Tok::Comma) {
+                        continue;
+                    }
+                    break;
+                }
+            } else if self.eat_word(&["автоупорядочивание", "autoorder"]) {
+                auto_order = true;
+            } else {
+                break;
+            }
+        }
+        query.order_by = order_by;
+        query.auto_order = auto_order;
+        Ok(query)
+    }
+
+    fn parse_select_no_order(&mut self) -> Result<Query, QueryError> {
         self.expect_word(&["выбрать", "select"], "ВЫБРАТЬ/SELECT")?;
         let mut distinct = false;
         let mut top = None;
@@ -376,33 +450,6 @@ impl Parser {
             None
         };
 
-        let mut order_by = Vec::new();
-        let mut auto_order = false;
-        loop {
-            if order_by.is_empty() && self.peek_word(&["упорядочить", "order"]) {
-                self.advance();
-                self.expect_word(&["по", "by"], "ПО/BY")?;
-                loop {
-                    let expr = self.parse_expr()?;
-                    let desc = if self.eat_word(&["убыв", "desc"]) {
-                        true
-                    } else {
-                        let _ = self.eat_word(&["возр", "asc"]);
-                        false
-                    };
-                    order_by.push(OrderItem { expr, desc });
-                    if self.eat_tok(&Tok::Comma) {
-                        continue;
-                    }
-                    break;
-                }
-            } else if self.eat_word(&["автоупорядочивание", "autoorder"]) {
-                auto_order = true;
-            } else {
-                break;
-            }
-        }
-
         Ok(Query {
             distinct,
             top,
@@ -412,8 +459,9 @@ impl Parser {
             where_expr,
             group_by,
             having,
-            order_by,
-            auto_order,
+            order_by: Vec::new(),
+            auto_order: false,
+            unions: Vec::new(),
         })
     }
 
