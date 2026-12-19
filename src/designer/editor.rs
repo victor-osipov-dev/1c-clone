@@ -439,6 +439,61 @@ pub fn set_preserved_tabular_attribute_required(
     Ok(())
 }
 
+pub fn add_preserved_form_element(
+    project: &mut Project,
+    object: &str,
+    form: &str,
+    element: &str,
+    tag: i64,
+) -> Result<(), ModelError> {
+    project
+        .model
+        .add_preserved_form_element(object, form, element, tag)?;
+    project.mark_dirty();
+    Ok(())
+}
+
+pub fn remove_preserved_form_element(
+    project: &mut Project,
+    object: &str,
+    form: &str,
+    element: &str,
+) -> Result<(), ModelError> {
+    project
+        .model
+        .remove_preserved_form_element(object, form, element)?;
+    project.mark_dirty();
+    Ok(())
+}
+
+pub fn rename_preserved_form_element(
+    project: &mut Project,
+    object: &str,
+    form: &str,
+    old: &str,
+    new: &str,
+) -> Result<(), ModelError> {
+    project
+        .model
+        .rename_preserved_form_element(object, form, old, new)?;
+    project.mark_dirty();
+    Ok(())
+}
+
+pub fn set_preserved_form_element_tag(
+    project: &mut Project,
+    object: &str,
+    form: &str,
+    element: &str,
+    tag: i64,
+) -> Result<(), ModelError> {
+    project
+        .model
+        .set_preserved_form_element_tag(object, form, element, tag)?;
+    project.mark_dirty();
+    Ok(())
+}
+
 pub fn add_preserved_form(
     project: &mut Project,
     object: &str,

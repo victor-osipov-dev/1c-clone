@@ -1971,6 +1971,147 @@ impl ConfigModel {
         })
     }
 
+    fn update_preserved_form<F>(
+        &mut self,
+        object: &str,
+        form_name: &str,
+        edit: F,
+    ) -> Result<(), ModelError>
+    where
+        F: FnOnce(&mut meta::FormMeta) -> Result<(), ModelError>,
+    {
+        let form_name = form_name.to_string();
+        self.update_preserved_object(object, |meta| {
+            let form = meta
+                .forms
+                .iter_mut()
+                .find(|f| f.name == form_name)
+                .ok_or_else(|| ModelError::NotFound {
+                    kind: "form".into(),
+                    name: form_name.clone(),
+                })?;
+            edit(form)
+        })
+    }
+
+    pub fn add_preserved_form_element(
+        &mut self,
+        object: &str,
+        form: &str,
+        element: &str,
+        tag: i64,
+    ) -> Result<(), ModelError> {
+        check_name(element)?;
+        self.update_preserved_form(object, form, |f| {
+            let layout = f.layout.get_or_insert_with(Default::default);
+            ensure_unique(
+                layout.elements.iter().map(|e| e.name.as_str()),
+                element,
+                "form element",
+            )?;
+            layout
+                .elements
+                .push(meta::form_layout::FormLayoutElement {
+                    tag,
+                    name: element.to_string(),
+                    geometry: None,
+                    parent: None,
+                });
+            Ok(())
+        })
+    }
+
+    pub fn remove_preserved_form_element(
+        &mut self,
+        object: &str,
+        form: &str,
+        element: &str,
+    ) -> Result<(), ModelError> {
+        self.update_preserved_form(object, form, |f| {
+            let layout = f.layout.as_mut().ok_or_else(|| ModelError::NotFound {
+                kind: "form element".into(),
+                name: element.to_string(),
+            })?;
+            let pos = layout
+                .elements
+                .iter()
+                .position(|e| e.name == element)
+                .ok_or_else(|| ModelError::NotFound {
+                    kind: "form element".into(),
+                    name: element.to_string(),
+                })?;
+            layout.elements.remove(pos);
+            for item in &mut layout.elements {
+                if let Some(parent) = item.parent {
+                    if parent == pos {
+                        item.parent = None;
+                    } else if parent > pos {
+                        item.parent = Some(parent - 1);
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn rename_preserved_form_element(
+        &mut self,
+        object: &str,
+        form: &str,
+        old: &str,
+        new: &str,
+    ) -> Result<(), ModelError> {
+        check_name(new)?;
+        self.update_preserved_form(object, form, |f| {
+            let layout = f.layout.as_mut().ok_or_else(|| ModelError::NotFound {
+                kind: "form element".into(),
+                name: old.to_string(),
+            })?;
+            if old != new {
+                ensure_unique(
+                    layout.elements.iter().map(|e| e.name.as_str()),
+                    new,
+                    "form element",
+                )?;
+            }
+            let element = layout
+                .elements
+                .iter_mut()
+                .find(|e| e.name == old)
+                .ok_or_else(|| ModelError::NotFound {
+                    kind: "form element".into(),
+                    name: old.to_string(),
+                })?;
+            element.name = new.to_string();
+            Ok(())
+        })
+    }
+
+    pub fn set_preserved_form_element_tag(
+        &mut self,
+        object: &str,
+        form: &str,
+        element: &str,
+        tag: i64,
+    ) -> Result<(), ModelError> {
+        self.update_preserved_form(object, form, |f| {
+            let layout = f.layout.as_mut().ok_or_else(|| ModelError::NotFound {
+                kind: "form element".into(),
+                name: element.to_string(),
+            })?;
+            let target = layout
+                .elements
+                .iter_mut()
+                .find(|e| e.name == element)
+                .ok_or_else(|| ModelError::NotFound {
+                    kind: "form element".into(),
+                    name: element.to_string(),
+                })?;
+            target.tag = tag;
+            Ok(())
+        })
+    }
+
     pub fn add_preserved_form(
         &mut self,
         object: &str,
@@ -3963,6 +4104,39 @@ mod tests {
             editable.to_configuration().object("СтавкиНДС").unwrap().forms.len(),
             1
         );
+        editable
+            .add_preserved_form_element("СтавкиНДС", "ФормаНовая", "Поле1", 29)
+            .unwrap();
+        assert!(editable
+            .add_preserved_form_element("СтавкиНДС", "ФормаНовая", "Поле1", 29)
+            .is_err());
+        editable
+            .rename_preserved_form_element("СтавкиНДС", "ФормаНовая", "Поле1", "Поле2")
+            .unwrap();
+        editable
+            .set_preserved_form_element_tag("СтавкиНДС", "ФормаНовая", "Поле2", 22)
+            .unwrap();
+        let exported = editable.to_configuration();
+        let elements = &exported.object("СтавкиНДС").unwrap().forms[0]
+            .layout
+            .as_ref()
+            .unwrap()
+            .elements;
+        assert_eq!(elements.len(), 2);
+        assert_eq!(elements[0].name, "Кнопка");
+        assert_eq!(elements[1].name, "Поле2");
+        assert_eq!(elements[1].tag, 22);
+        editable
+            .remove_preserved_form_element("СтавкиНДС", "ФормаНовая", "Поле2")
+            .unwrap();
+        let exported = editable.to_configuration();
+        let elements = &exported.object("СтавкиНДС").unwrap().forms[0]
+            .layout
+            .as_ref()
+            .unwrap()
+            .elements;
+        assert_eq!(elements.len(), 1);
+        assert_eq!(elements[0].name, "Кнопка");
     }
 
     fn sample_model() -> ConfigModel {
