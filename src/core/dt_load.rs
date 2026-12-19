@@ -159,14 +159,22 @@ pub fn derive_dt_tables(
     config_guids: &[ConfigObjectGuid],
 ) -> Vec<DtObjectTable> {
     let mut out = Vec::new();
-    let mapping_index: HashMap<(&str, &str), &MetaObjectMapping> = name_mappings
-        .iter()
-        .map(|m| ((m.kind.as_str(), m.name.as_str()), m))
-        .collect();
-    let config_guid_index: HashMap<&str, &ConfigObjectGuid> = config_guids
-        .iter()
-        .map(|g| (g.object_name.as_str(), g))
-        .collect();
+    // Several metadata files can share a display name (forms, nested elements
+    // and the top-level object itself); keep every candidate and select the one
+    // whose GUID matches the resolved DBNames table.
+    let mut mapping_index: HashMap<(&str, &str), &MetaObjectMapping> = HashMap::new();
+    for m in name_mappings {
+        mapping_index
+            .entry((m.kind.as_str(), m.name.as_str()))
+            .or_insert(m);
+    }
+    let mut config_guid_index: HashMap<&str, Vec<&ConfigObjectGuid>> = HashMap::new();
+    for g in config_guids {
+        config_guid_index
+            .entry(g.object_name.as_str())
+            .or_default()
+            .push(g);
+    }
     let schema_index: HashMap<String, &crate::meta::loader::SchemaTable> = schema
         .tables
         .iter()
@@ -198,32 +206,54 @@ pub fn derive_dt_tables(
         let mapping = mapping_index
             .get(&(prefix, object.name.as_str()))
             .copied();
-        let config_guid = config_guid_index.get(object.name.as_str()).copied();
+        let candidates: &[&ConfigObjectGuid] = config_guid_index
+            .get(object.name.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let table_prefix = match object.kind {
+            ObjectKind::Catalog => "Reference",
+            ObjectKind::Document => "Document",
+            ObjectKind::InformationRegister => "InfoRg",
+            ObjectKind::AccumulationRegister => "AccumRg",
+            ObjectKind::Constant => "Const",
+            ObjectKind::Enumeration => "Enum",
+            _ => continue,
+        };
         // Table name: the `.si` name map when present, otherwise `DBNames`
-        // (object GUID -> `Reference<id>` / `Document<id>`).
-        let table_name = match mapping {
-            Some(m) => Some(m.table_name.clone()),
+        // (object/type/file GUID -> table id).
+        let (table_name, table_id) = match mapping {
+            Some(m) => (Some(m.table_name.clone()), Some(m.table_id)),
             None => {
-                let table_prefix = match object.kind {
-                    ObjectKind::Catalog => "Reference",
-                    ObjectKind::Document => "Document",
-                    ObjectKind::InformationRegister => "InfoRg",
-                    ObjectKind::AccumulationRegister => "AccumRg",
-                    ObjectKind::Constant => "Const",
-                    ObjectKind::Enumeration => "Enum",
-                    _ => continue,
-                };
-                config_guid
-                    .and_then(|g| {
-                        db_id(table_prefix, &g.object_guid)
-                            .or_else(|| db_id(table_prefix, &g.type_guid))
-                    })
-                    .map(|id| format!("{}{}", table_prefix, id))
+                let found = candidates.iter().find_map(|g| {
+                    db_id(table_prefix, &g.object_guid)
+                        .or_else(|| db_id(table_prefix, &g.type_guid))
+                        .or_else(|| db_id(table_prefix, &g.file_guid))
+                        .map(|id| (id, *g))
+                });
+                match found {
+                    Some((id, _)) => (Some(format!("{}{}", table_prefix, id)), Some(id)),
+                    None => (None, None),
+                }
             }
         };
         let Some(table_name) = table_name else {
             continue;
         };
+        let config_guid = table_id
+            .and_then(|id| {
+                db_names
+                    .iter()
+                    .find(|e| e.name.eq_ignore_ascii_case(table_prefix) && e.id == id)
+                    .map(|e| e.guid.to_ascii_lowercase())
+            })
+            .and_then(|table_guid| {
+                candidates.iter().copied().find(|g| {
+                    g.object_guid.eq_ignore_ascii_case(&table_guid)
+                        || g.type_guid.eq_ignore_ascii_case(&table_guid)
+                        || g.file_guid.eq_ignore_ascii_case(&table_guid)
+                })
+            })
+            .or_else(|| candidates.first().copied());
         let Some(table) = schema_index.get(&table_name.to_ascii_lowercase()).copied() else {
             continue;
         };
@@ -1185,6 +1215,7 @@ mod tests {
             ConfigObjectGuid {
                 object_name: "Товары".into(),
                 object_guid: "obj-guid".into(),
+                file_guid: String::new(),
                 type_guid: "obj-type-guid".into(),
                 attributes: vec![crate::meta::loader::ConfigNamedGuid {
                     name: "Артикул".into(),
@@ -1195,6 +1226,7 @@ mod tests {
             ConfigObjectGuid {
                 object_name: "Заказ".into(),
                 object_guid: "doc-guid".into(),
+                file_guid: String::new(),
                 type_guid: "doc-type-guid".into(),
                 attributes: Vec::new(),
                 tabular_sections: vec![crate::meta::loader::ConfigTabularGuid {
@@ -1290,6 +1322,7 @@ mod tests {
         let config_guids = vec![ConfigObjectGuid {
             object_name: "Товары".into(),
             object_guid: "obj-guid".into(),
+            file_guid: String::new(),
             type_guid: "obj-type-guid".into(),
             attributes: Vec::new(),
             tabular_sections: Vec::new(),
@@ -1712,6 +1745,72 @@ mod tests {
     }
 
     #[test]
+    fn resolves_table_guid_from_the_metadata_file_name() {
+        let config = Configuration {
+            name: "Тест".into(),
+            synonym: "Тест".into(),
+            version: "1".into(),
+            objects: vec![MetadataObject {
+                name: "Товары".into(),
+                synonym: "Товары".into(),
+                kind: ObjectKind::Catalog,
+                attributes: Vec::new(),
+                tabular_sections: Vec::new(),
+                forms: Vec::new(),
+                module: String::new(),
+                posting: false,
+                number_length: 0,
+                number_auto: false,
+                periodic: false,
+            }],
+            subsystems: Vec::new(),
+        };
+        let schema = DbSchema {
+            version: 0,
+            tables: vec![crate::meta::loader::SchemaTable {
+                name: "Reference53".into(),
+                kind: "N".into(),
+                id: 53,
+                owner: String::new(),
+                fields: ["ID", "Code", "Description"]
+                    .iter()
+                    .map(|f| schema_field(f))
+                    .collect(),
+                sub_tables: Vec::new(),
+                indexes: Vec::new(),
+                category: "R".into(),
+                flags: 1,
+            }],
+        };
+        let db_names = vec![DbNameEntry {
+            guid: "file-guid".into(),
+            name: "Reference".into(),
+            id: 53,
+        }];
+        // A same-named nested metadata file comes first; the top-level entry
+        // is identified by its file GUID matching the DBNames table entry.
+        let nested = ConfigObjectGuid {
+            object_name: "Товары".into(),
+            object_guid: "nested-obj".into(),
+            type_guid: "nested-type".into(),
+            file_guid: "nested-file".into(),
+            attributes: Vec::new(),
+            tabular_sections: Vec::new(),
+        };
+        let top = ConfigObjectGuid {
+            object_name: "Товары".into(),
+            object_guid: "top-obj".into(),
+            type_guid: "top-type".into(),
+            file_guid: "file-guid".into(),
+            attributes: Vec::new(),
+            tabular_sections: Vec::new(),
+        };
+        let tables = derive_dt_tables(&config, &schema, &[], &db_names, &[nested, top]);
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].table, "Reference53");
+    }
+
+    #[test]
     fn flattens_the_schema_depth_first() {
         let table = |name: &str, subs: Vec<crate::meta::loader::SchemaTable>| {
             crate::meta::loader::SchemaTable {
@@ -1883,6 +1982,7 @@ mod tests {
             ConfigObjectGuid {
                 object_name: "Товары".into(),
                 object_guid: "obj-guid".into(),
+                file_guid: String::new(),
                 type_guid: "obj-type-guid".into(),
                 attributes: vec![crate::meta::loader::ConfigNamedGuid {
                     name: "Артикул".into(),
@@ -1893,6 +1993,7 @@ mod tests {
             ConfigObjectGuid {
                 object_name: "Заказ".into(),
                 object_guid: "doc-guid".into(),
+                file_guid: String::new(),
                 type_guid: "doc-type-guid".into(),
                 attributes: Vec::new(),
                 tabular_sections: vec![crate::meta::loader::ConfigTabularGuid {

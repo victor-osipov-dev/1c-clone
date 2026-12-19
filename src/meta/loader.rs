@@ -2397,6 +2397,9 @@ pub struct ConfigObjectGuid {
     pub object_guid: String,
     /// GUID of the object's type (the one `DBNames` uses for its tables).
     pub type_guid: String,
+    /// Base name of the CONFIG metadata file; DBNames keys constant (and
+    /// some other) tables by this GUID rather than by the descriptor GUID.
+    pub file_guid: String,
     pub attributes: Vec<ConfigNamedGuid>,
     pub tabular_sections: Vec<ConfigTabularGuid>,
 }
@@ -2478,10 +2481,17 @@ pub(crate) fn config_object_guids(files: &[ConfigFile]) -> Vec<ConfigObjectGuid>
                 }
             }
         }
+        let file_guid = cf
+            .filename
+            .split('.')
+            .next()
+            .unwrap_or(&cf.filename)
+            .to_ascii_lowercase();
         out.push(ConfigObjectGuid {
             object_name: desc.name,
             object_guid: desc.guid,
             type_guid: type_guid.unwrap_or_default(),
+            file_guid,
             attributes,
             tabular_sections,
         });
