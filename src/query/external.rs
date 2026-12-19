@@ -92,6 +92,45 @@ impl ExternalTableData {
         }
     }
 
+    /// Loads a CSV file into rows typed according to the table metadata.
+    /// Delimiter (`,` or `;`) is auto-detected; quoted fields with doubled
+    /// quotes are supported; an optional header matching the column names is
+    /// skipped.
+    pub fn load_csv(
+        source: &ExternalDataSource,
+        table: &str,
+        path: &std::path::Path,
+    ) -> Result<Self, ExternalDataError> {
+        let meta = source
+            .table(table)
+            .ok_or_else(|| ExternalDataError::Io(format!("unknown external table {}", table)))?;
+        let mut data = Self::from_meta(source, table)
+            .ok_or_else(|| ExternalDataError::Io(format!("unknown external table {}", table)))?;
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| ExternalDataError::Io(format!("{}: {}", path.display(), e)))?;
+        let text = text.trim_start_matches('\u{feff}');
+        let delimiter = detect_delimiter(text);
+        let mut records = parse_csv_records(text, delimiter);
+        if let Some(first) = records.first() {
+            let is_header = first.len() == data.columns.len()
+                && first.iter().zip(&data.columns).all(|(cell, column)| {
+                    cell.trim().eq_ignore_ascii_case(column)
+                });
+            if is_header {
+                records.remove(0);
+            }
+        }
+        for record in records {
+            let mut row = Vec::with_capacity(data.columns.len());
+            for (index, field) in meta.fields.iter().enumerate() {
+                let cell = record.get(index).map(|s| s.trim()).unwrap_or("");
+                row.push(parse_external_cell(cell, &field.ty));
+            }
+            data.push_row(row)?;
+        }
+        Ok(data)
+    }
+
     /// Runs composition settings (filter, calculated fields, grouping,
     /// aggregates, order) over the external rows.
     pub fn compose(&self, settings: &Settings) -> CompositionResult {
@@ -112,6 +151,96 @@ impl ExternalTableData {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExternalDataError {
     ColumnCount { expected: usize, got: usize },
+    /// Provider/file loading error or unknown table.
+    Io(String),
+    /// Malformed provider data (e.g. unterminated CSV quote).
+    Parse(String),
+}
+
+fn detect_delimiter(text: &str) -> char {
+    let first_line = text.lines().next().unwrap_or("");
+    let semicolons = first_line.matches(';').count();
+    let commas = first_line.matches(',').count();
+    if semicolons > commas {
+        ';'
+    } else {
+        ','
+    }
+}
+
+fn parse_csv_records(text: &str, delimiter: char) -> Vec<Vec<String>> {
+    let mut records = Vec::new();
+    let mut record = Vec::new();
+    let mut field = String::new();
+    let mut chars = text.chars().peekable();
+    let mut in_quotes = false;
+    let mut any_field = false;
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push(c);
+            }
+            continue;
+        }
+        match c {
+            '"' if field.is_empty() => {
+                in_quotes = true;
+                any_field = true;
+            }
+            c if c == delimiter => {
+                record.push(std::mem::take(&mut field));
+                any_field = true;
+            }
+            '\r' => {}
+            '\n' => {
+                if any_field || !field.is_empty() {
+                    record.push(std::mem::take(&mut field));
+                    records.push(std::mem::take(&mut record));
+                    any_field = false;
+                }
+            }
+            _ => {
+                field.push(c);
+                any_field = true;
+            }
+        }
+    }
+    if any_field || !field.is_empty() {
+        record.push(field);
+        records.push(record);
+    }
+    records
+}
+
+fn parse_external_cell(cell: &str, ty: &crate::meta::TypeDef) -> Value {
+    use crate::meta::TypeDef;
+    if cell.is_empty() {
+        return Value::Undefined;
+    }
+    match ty {
+        TypeDef::Number { .. } => Value::Number(
+            cell.replace(',', ".")
+                .replace(' ', "")
+                .parse::<f64>()
+                .unwrap_or(0.0),
+        ),
+        TypeDef::Boolean => {
+            let lower = cell.to_lowercase();
+            Value::Bool(matches!(
+                lower.as_str(),
+                "1" | "true" | "истина" | "да" | "yes"
+            ))
+        }
+        TypeDef::Date => Value::Date(cell.to_string()),
+        _ => Value::String(cell.to_string()),
+    }
 }
 
 impl fmt::Display for ExternalDataError {
@@ -122,6 +251,8 @@ impl fmt::Display for ExternalDataError {
                 "row has {} value(s), table has {} column(s)",
                 got, expected
             ),
+            ExternalDataError::Io(message) => write!(f, "external source I/O: {}", message),
+            ExternalDataError::Parse(message) => write!(f, "external source parse error: {}", message),
         }
     }
 }
@@ -190,6 +321,28 @@ mod tests {
         data.push_row_lenient(vec![s("Д"), n(1.0), s("лишнее")]);
         assert_eq!(data.rows.last().unwrap(), &vec![s("Д"), n(1.0)]);
         assert_eq!(data.len(), 5);
+    }
+
+    #[test]
+    fn loads_csv_file_with_header_types_and_quotes() {
+        let source = source();
+        let path = std::env::temp_dir().join(format!(
+            "clone1c_external_{}.csv",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            "Наименование;Цена\n\"Товар \"\"А\"\"\";100,5\nТовар Б;250\n",
+        )
+        .unwrap();
+        let data = ExternalTableData::load_csv(&source, "Товары", &path).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(data.columns, vec!["Наименование", "Цена"]);
+        assert_eq!(data.rows.len(), 2);
+        assert_eq!(data.rows[0][0], s("Товар \"А\""));
+        assert_eq!(data.rows[0][1], n(100.5));
+        assert_eq!(data.rows[1][0], s("Товар Б"));
+        assert_eq!(data.rows[1][1], n(250.0));
     }
 
     #[test]
