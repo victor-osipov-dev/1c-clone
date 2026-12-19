@@ -13,7 +13,7 @@
 //! Identifiers and builtins are matched case-insensitively (1C rule).
 
 use super::ast::*;
-use super::debug::{DebugTrace, TraceEntry};
+use super::debug::{Debugger, DebugTrace, TraceEntry};
 use crate::core::{CatalogItem, Db, DocumentObject, Ref, Value};
 use crate::meta::{MetadataObject, ObjectKind, TypeDef};
 use crate::query::QueryResult as EngineQueryResult;
@@ -286,6 +286,12 @@ pub struct Interp {
     current_routine: Option<String>,
     /// Executed statements when tracing is enabled.
     trace: Option<Vec<TraceEntry>>,
+    /// Interactive debugger state, when attached.
+    debugger: Option<Debugger>,
+    /// Called whenever the debugger pauses; receives the debugger and a
+    /// snapshot of the current frame so it can inspect values and issue a
+    /// `DebugCommand` directly.
+    debug_hook: Option<Box<dyn FnMut(&mut Debugger, &HashMap<String, Value>)>>,
     /// Text of the error caught by the innermost exception handler; exposed
     /// through `ОписаниеОшибки`/`ИнформацияОбОшибке` while the handler runs.
     last_error: Option<String>,
@@ -320,6 +326,8 @@ impl Interp {
             routine_stack: Vec::new(),
             current_routine: None,
             trace: None,
+            debugger: None,
+            debug_hook: None,
             last_error: None,
         }
     }
@@ -342,6 +350,53 @@ impl Interp {
 
     pub fn is_tracing(&self) -> bool {
         self.trace.is_some()
+    }
+
+    /// Attaches a debugger to be driven by statement execution.
+    pub fn set_debugger(&mut self, debugger: Debugger) {
+        self.debugger = Some(debugger);
+    }
+
+    pub fn debugger(&self) -> Option<&Debugger> {
+        self.debugger.as_ref()
+    }
+
+    pub fn debugger_mut(&mut self) -> Option<&mut Debugger> {
+        self.debugger.as_mut()
+    }
+
+    /// Registers a pause handler; call `Debugger::command` inside it to
+    /// continue, step or stop.
+    pub fn set_debug_hook(
+        &mut self,
+        hook: impl FnMut(&mut Debugger, &HashMap<String, Value>) + 'static,
+    ) {
+        self.debug_hook = Some(Box::new(hook));
+    }
+
+    fn debug_statement(&mut self, line: usize) -> Result<(), LangError> {
+        let Some(mut debugger) = self.debugger.take() else {
+            return Ok(());
+        };
+        let paused = debugger.on_statement(line, |_| true);
+        if paused {
+            if let Some(hook) = self.debug_hook.as_mut() {
+                let locals = self.frames.last().cloned().unwrap_or_default();
+                hook(&mut debugger, &locals);
+            }
+        }
+        let stopped = debugger.is_stopped();
+        let still_paused = debugger.is_paused();
+        self.debugger = Some(debugger);
+        if stopped {
+            return Err(LangError::Runtime("отладка остановлена".into()));
+        }
+        if still_paused {
+            return Err(LangError::Runtime(
+                "отладчик остался на паузе без команды продолжения".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Stops tracing and returns the recorded steps.
@@ -369,6 +424,11 @@ impl Interp {
         }
         for v in &module.vars {
             self.frames[0].insert(norm(v), Value::Undefined);
+        }
+        if let Some(debugger) = self.debugger.as_mut() {
+            if debugger.depth() == 0 {
+                debugger.enter_routine(None, 1);
+            }
         }
         match self.exec_block(&module.body)? {
             Flow::None | Flow::Return(_) => Ok(()),
@@ -770,6 +830,7 @@ impl Interp {
         self.tick()?;
         match stmt {
             Stmt::Located(line, inner) => {
+                self.debug_statement(*line)?;
                 if self.trace.is_some() {
                     let locals: BTreeMap<String, Value> = self
                         .frames
@@ -1393,7 +1454,13 @@ impl Interp {
                 frame.insert(norm(p), args.get(i).cloned().unwrap_or(Value::Undefined));
             }
             self.frames.push(frame);
+            if let Some(debugger) = self.debugger.as_mut() {
+                debugger.enter_routine(Some(name), 1);
+            }
             let result = self.exec_block(&f.body);
+            if let Some(debugger) = self.debugger.as_mut() {
+                debugger.leave_routine();
+            }
             self.frames.pop();
             self.routine_stack.pop();
             self.current_routine = previous_routine;
@@ -3899,6 +3966,30 @@ fn parse_date_literal(s: &str) -> Value {
 mod tests {
     use super::*;
     use crate::lang::run_module;
+
+    #[test]
+    fn debugger_pauses_on_breakpoint_and_steps_statements() {
+        use crate::lang::debug::{DebugCommand, Debugger};
+        let source = "Перем А;\r\nА = 1;\r\nА = А + 1;\r\nА = А + 1;\r\n";
+        let module = crate::lang::parse_module(source).unwrap();
+        let mut debugger = Debugger::new();
+        debugger.set_breakpoint(3, None);
+        let hits = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let recorded = hits.clone();
+        let mut interp = Interp::new();
+        interp.set_debugger(debugger);
+        interp.set_debug_hook(move |debugger, _locals| {
+            let line = debugger.paused().unwrap().position.line;
+            recorded.borrow_mut().push(line);
+            if line == 3 {
+                debugger.command(DebugCommand::StepInto);
+            } else {
+                debugger.command(DebugCommand::Continue);
+            }
+        });
+        interp.run(&module).unwrap();
+        assert_eq!(*hits.borrow(), vec![3, 4]);
+    }
 
     #[test]
     fn executes_functions_loops_and_builtins() {
