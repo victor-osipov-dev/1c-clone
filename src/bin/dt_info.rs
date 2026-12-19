@@ -74,11 +74,21 @@ fn main() {
                         .iter()
                         .filter(|o| !o.module.trim().is_empty())
                         .count();
+                    let forms_with_modules: usize = config
+                        .objects
+                        .iter()
+                        .flat_map(|o| o.forms.iter())
+                        .filter(|f| !f.module.trim().is_empty())
+                        .count();
+                    let total_forms: usize =
+                        config.objects.iter().map(|o| o.forms.len()).sum();
                     println!(
-                        "imported: objects={} mapped_tables={} objects_with_modules={}",
+                        "imported: objects={} mapped_tables={} objects_with_modules={} forms={} forms_with_modules={}",
                         config.objects.len(),
                         tables.len(),
-                        objects_with_modules
+                        objects_with_modules,
+                        total_forms,
+                        forms_with_modules
                     );
                     let mut catalogs: Vec<(usize, &str)> = Vec::new();
                     let mut documents: Vec<(usize, &str)> = Vec::new();

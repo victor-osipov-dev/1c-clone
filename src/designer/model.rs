@@ -1886,6 +1886,7 @@ fn form_to_meta(form: &FormDef) -> meta::FormMeta {
     meta::FormMeta {
         name: form.name.clone(),
         kind: form_kind_to_meta(&form.kind),
+        module: String::new(),
     }
 }
 

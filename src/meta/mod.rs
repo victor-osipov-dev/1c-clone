@@ -97,6 +97,8 @@ pub enum FormKind {
 pub struct FormMeta {
     pub name: String,
     pub kind: FormKind,
+    /// Form module source (BSL) when present, empty otherwise.
+    pub module: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -1427,6 +1427,50 @@ fn process_config_entry(
     (None, None)
 }
 
+/// Extracts the BSL module source embedded in a parsed form layout (`<form>.0`).
+fn layout_module_source(value: &V8Value) -> Option<String> {
+    fn walk(value: &V8Value, best: &mut Option<String>) {
+        match value {
+            V8Value::Str(s) | V8Value::Atom(s) => {
+                let trimmed = s.trim_start_matches('\u{feff}').trim_start();
+                let looks_bsl = (s.contains("Процедура")
+                    && (s.contains("КонецПроцедуры")
+                        || trimmed.starts_with("#Область")
+                        || trimmed.starts_with("//")))
+                    || (s.contains("Функция") && s.contains("КонецФункции"));
+                if looks_bsl && best.as_ref().map_or(true, |b| s.len() > b.len()) {
+                    *best = Some(trimmed.to_string());
+                }
+            }
+            V8Value::List(items) => {
+                for item in items {
+                    walk(item, best);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut best = None;
+    walk(value, &mut best);
+    best
+}
+
+fn extract_layout_module(
+    entry: &crate::storage::dt::DtEntry,
+    form_file_to_guid: &HashMap<String, String>,
+) -> Option<(String, String)> {
+    if !entry.name.ends_with(".0") {
+        return None;
+    }
+    let base = entry.name[..entry.name.len() - 2].to_ascii_lowercase();
+    let guid = form_file_to_guid.get(&base)?.clone();
+    let decoded = crate::storage::deflate::inflate_raw(&entry.data)
+        .unwrap_or_else(|_| entry.data.clone());
+    let text = std::str::from_utf8(&decoded).ok()?;
+    let value = parse_v8_json(text).ok()?;
+    layout_module_source(&value).map(|module| (guid, module))
+}
+
 fn parse_synonym(value: &V8Value) -> Option<String> {
     let list = value.as_list()?;
     if list.len() >= 3 {
@@ -1788,11 +1832,15 @@ fn build_configuration_from_files(
             // Modeled/inferred: FormMeta has no explicit kind in the decoded
             // 1C form metadata header, so derive it from the form name.
             let kind = infer_form_kind(&desc.name);
+            let guid_key = desc.guid.to_ascii_lowercase();
             forms_by_guid.insert(
-                desc.guid.to_ascii_lowercase(),
+                guid_key.clone(),
                 FormMeta {
                     name: desc.name,
                     kind,
+                    // Temporarily carries the form GUID; `load_dt_plans`
+                    // replaces it with the form module source or clears it.
+                    module: guid_key,
                 },
             );
         }
@@ -2190,18 +2238,112 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
                 .or_insert(g.object_name.as_str());
         }
     }
-    let mut modules_attached = 0usize;
+    // A resource `<file>.0` belongs to the metadata file with its base name;
+    // translate file names to the descriptor GUIDs stored in Configuration.
+    let mut file_to_guid: HashMap<String, String> = HashMap::new();
+    let mut form_file_to_guid: HashMap<String, String> = HashMap::new();
+    for cf in &files {
+        let key = cf.filename.to_ascii_lowercase();
+        if let Some((desc, _, _)) = object_metadata_info(&cf.value) {
+            file_to_guid.insert(key.clone(), desc.guid.to_ascii_lowercase());
+        }
+        if let Some(desc) = form_metadata_desc(&cf.value) {
+            let guid = desc.guid.to_ascii_lowercase();
+            file_to_guid.insert(key.clone(), guid.clone());
+            form_file_to_guid.insert(key, guid);
+        }
+    }
+    // Form modules live inside the form layout JSON resource (`<formfile>.0`).
+    let layout_started = std::time::Instant::now();
+    let layout_entries: Vec<&crate::storage::dt::DtEntry> = config_entries
+        .iter()
+        .filter(|entry| {
+            entry.name.ends_with(".0") && {
+                let base = entry.name[..entry.name.len() - 2].to_ascii_lowercase();
+                form_file_to_guid.contains_key(&base)
+            }
+        })
+        .collect();
+    let form_modules: Vec<(String, String)> = if layout_entries.is_empty() {
+        Vec::new()
+    } else if workers <= 1 {
+        layout_entries
+            .iter()
+            .filter_map(|entry| extract_layout_module(entry, &form_file_to_guid))
+            .collect()
+    } else {
+        let mut buckets: Vec<Vec<&crate::storage::dt::DtEntry>> =
+            (0..workers).map(|_| Vec::new()).collect();
+        for (index, entry) in layout_entries.iter().enumerate() {
+            buckets[index % workers].push(entry);
+        }
+        let form_map = &form_file_to_guid;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = buckets
+                .into_iter()
+                .map(|bucket| {
+                    scope.spawn(move || {
+                        bucket
+                            .into_iter()
+                            .filter_map(|entry| extract_layout_module(entry, form_map))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let mut out = Vec::new();
+            for handle in handles {
+                if let Ok(items) = handle.join() {
+                    out.extend(items);
+                }
+            }
+            out
+        })
+    };
+    crate::core::dt_load::timing_log(&format!(
+        "timing plans.form_layout_modules: {:.2}s ({} modules from {} layouts)",
+        layout_started.elapsed().as_secs_f64(),
+        form_modules.len(),
+        layout_entries.len()
+    ));
+    let form_module_map: HashMap<String, String> = form_modules.into_iter().collect();
+    let mut module_map: HashMap<String, &str> = HashMap::new();
     for (base, source) in &modules {
+        module_map.insert(base.clone(), source.as_str());
+        if let Some(guid) = file_to_guid.get(base) {
+            module_map.insert(guid.clone(), source.as_str());
+        }
+    }
+    let mut modules_attached = 0usize;
+    for (base, source) in &module_map {
         if let Some(name) = guid_to_name.get(base) {
             if let Some(index) = config.objects.iter().position(|o| o.name == *name) {
-                config.objects[index].module = source.clone();
+                config.objects[index].module = (*source).to_string();
                 modules_attached += 1;
             }
         }
     }
+    let mut form_modules_attached = 0usize;
+    for obj in &mut config.objects {
+        for form in &mut obj.forms {
+            let guid_key = form.module.to_ascii_lowercase();
+            match module_map.get(&guid_key) {
+                Some(source) => {
+                    form.module = (*source).to_string();
+                    form_modules_attached += 1;
+                }
+                None => match form_module_map.get(&guid_key) {
+                    Some(source) => {
+                        form.module = source.clone();
+                        form_modules_attached += 1;
+                    }
+                    None => form.module.clear(),
+                },
+            }
+        }
+    }
     crate::core::dt_load::timing_log(&format!(
-        "timing plans.build_configuration: {:.2}s ({} object modules attached)",
-        build_seconds, modules_attached
+        "timing plans.build_configuration: {:.2}s ({} object modules, {} form modules attached)",
+        build_seconds, modules_attached, form_modules_attached
     ));
     crate::core::dt_load::timing_log(&format!(
         "timing plans.config_guids: {:.2}s ({} objects)",
@@ -2829,6 +2971,16 @@ pub fn load_database(file: &Cd1File) -> Result<(Configuration, crate::core::Db),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extracts_module_source_from_form_layout() {
+        let layout = parse_v8_json(
+            r#"{4,{"ru","Форма"},"  #Область Переменные Перем А; Процедура Тест() КонецПроцедуры"}"#,
+        )
+        .unwrap();
+        let module = layout_module_source(&layout).expect("module");
+        assert!(module.contains("Процедура Тест()"));
+    }
 
     #[test]
     fn extracts_bsl_module_from_config_zero_resource() {

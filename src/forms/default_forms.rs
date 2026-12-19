@@ -641,11 +641,11 @@ mod tests {
         let configured = catalog(vec![
             FormMeta {
                 name: "ФормаЭлемента".into(),
-                kind: FormKind::Item,
+                kind: FormKind::Item, module: String::new(),
             },
             FormMeta {
                 name: "ФормаСписка".into(),
-                kind: FormKind::List,
+                kind: FormKind::List, module: String::new(),
             },
         ]);
         assert!(!uses_default_item_form(&configured));
@@ -656,7 +656,7 @@ mod tests {
     fn configured_form_still_wins() {
         let configured = catalog(vec![FormMeta {
             name: "МояФормаЭлемента".into(),
-            kind: FormKind::Item,
+            kind: FormKind::Item, module: String::new(),
         }]);
         let model = item_form(&configured);
         assert_eq!(model.title, "МояФормаЭлемента");
@@ -678,7 +678,7 @@ mod tests {
 
         let configured = catalog(vec![FormMeta {
             name: "ФормаВыбора".into(),
-            kind: FormKind::Choice,
+            kind: FormKind::Choice, module: String::new(),
         }]);
         assert!(!uses_default_choice_form(&configured));
         assert_eq!(choice_form(&configured).title, "ФормаВыбора");
@@ -955,11 +955,11 @@ mod tests {
             vec![
                 FormMeta {
                     name: "МояФормаСписка".into(),
-                    kind: FormKind::List,
+                    kind: FormKind::List, module: String::new(),
                 },
                 FormMeta {
                     name: "МояФормаЗаписи".into(),
-                    kind: FormKind::Item,
+                    kind: FormKind::Item, module: String::new(),
                 },
             ],
         );
