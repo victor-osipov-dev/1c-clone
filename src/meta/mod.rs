@@ -139,14 +139,50 @@ impl MetadataObject {
     }
 }
 
+/// Reference to another metadata object found inside a subsystem or a
+/// command interface (`{"#",type_guid,{1,guid}}`). `kind_code` is the raw
+/// metadata class code decoded from the referenced object's file (0 when the
+/// target is not a metadata file, e.g. a platform/interface identifier).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetadataRef {
+    pub guid: String,
+    pub kind_code: i64,
+    pub name: String,
+    pub synonym: String,
+}
+
+/// Subsystem (раздел/подсистема) decoded from CONFIG metadata class 21.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Subsystem {
+    pub guid: String,
+    pub name: String,
+    pub synonym: String,
+    /// Parent subsystem name (`None` for a top-level subsystem).
+    pub parent: Option<String>,
+    /// Direct child subsystem names in metadata order.
+    pub children: Vec<String>,
+    /// Subsystem content resolved to metadata names (form layouts and object
+    /// references stay in metadata order; unresolvable platform references are
+    /// dropped).
+    pub content: Vec<MetadataRef>,
+    /// Included in the configuration's section panel (decoded from the root
+    /// configuration `.a` interface resource when available).
+    pub in_panel: bool,
+    /// Position in the section panel order (`usize::MAX` when hidden).
+    pub panel_order: usize,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Configuration {
     pub name: String,
     pub synonym: String,
     pub version: String,
     pub objects: Vec<MetadataObject>,
-    /// Ordered list of subsystem (section) names shown in the enterprise shell.
+    /// Names of the top-level subsystems shown in the section panel, in panel
+    /// order. Empty for modeled/demo configurations without subsystem metadata.
     pub subsystems: Vec<String>,
+    /// Full subsystem metadata decoded from the configuration.
+    pub subsystem_defs: Vec<Subsystem>,
 }
 
 impl Configuration {

@@ -502,28 +502,57 @@ fn draw_search_combo(ctx: &egui::Context, p: &egui::Painter, x: f32, y: f32) {
 
 /// Beige client background, divider lines, and the workspace frame.
 pub fn draw_client(p: &egui::Painter, x: f32, y: f32, w: f32, client_bottom: f32) {
+    draw_client_w(p, x, y, w, client_bottom, PANEL_W);
+}
+
+/// [`draw_client`] with a resizable left panel width.
+pub fn draw_client_w(
+    p: &egui::Painter,
+    x: f32,
+    y: f32,
+    w: f32,
+    client_bottom: f32,
+    panel_w: f32,
+) {
+    let panel_w = panel_w.max(120.0);
     let client_h = (client_bottom - (y + 98.0)).max(0.0);
     fill(p, x, y + 98.0, w, client_h, CLIENT_FILL);
     // horizontal divider under the toolbar: only right of the tree panel
-    hpx(p, x + PANEL_W, y + 98.0, w - PANEL_W, SEP_DARK);
-    hpx(p, x + PANEL_W, y + 99.0, w - PANEL_W, SEP_DARK2);
+    hpx(p, x + panel_w, y + 98.0, w - panel_w, SEP_DARK);
+    hpx(p, x + panel_w, y + 99.0, w - panel_w, SEP_DARK2);
     // vertical divider between panel splitter and workspace
-    vpx(p, x + WORK_X, y + 98.0, client_h, SEP_DARK);
-    vpx(p, x + WORK_X + 1.0, y + 98.0, client_h, SEP_DARK2);
-    // cream splitter strip between panel and workspace (x 250..253)
-    fill(p, x + PANEL_W, y + 98.0, 4.0, client_h, CREAM);
+    let work_x = x + panel_w + 4.0;
+    vpx(p, work_x, y + 98.0, client_h, SEP_DARK);
+    vpx(p, work_x + 1.0, y + 98.0, client_h, SEP_DARK2);
+    // cream splitter strip between panel and workspace
+    fill(p, x + panel_w, y + 98.0, 4.0, client_h, CREAM);
 }
 
 /// Left tree panel chrome: header, "Действия" toolbar, search field and frame.
 pub fn draw_panel_chrome(ctx: &egui::Context, p: &egui::Painter, x: f32, y: f32, client_bottom: f32) {
+    draw_panel_chrome_w(ctx, p, x, y, client_bottom, PANEL_W);
+}
+
+/// [`draw_panel_chrome`] with a resizable panel width: right-anchored controls
+/// (pin/close, clear button, scrollbar edge) follow `panel_w`.
+pub fn draw_panel_chrome_w(
+    ctx: &egui::Context,
+    p: &egui::Painter,
+    x: f32,
+    y: f32,
+    client_bottom: f32,
+    panel_w: f32,
+) {
+    let panel_w = panel_w.max(120.0);
+    let delta = panel_w - PANEL_W;
     // 1px white line above the header, then the header bar
-    hpx(p, x, y + 98.0, PANEL_W, egui::Color32::WHITE);
-    fill(p, x, y + HEADER_Y, PANEL_W, HEADER_H, PANEL_HEADER);
+    hpx(p, x, y + 98.0, panel_w, egui::Color32::WHITE);
+    fill(p, x, y + HEADER_Y, panel_w, HEADER_H, PANEL_HEADER);
     text_bold(p, x + 4.5, y + HEADER_Y - 0.5, "Конфигурация", 11.0, egui::Color32::BLACK);
-    sprite_src(ctx, p, Spr::PanelPin, x, y);
-    sprite_src(ctx, p, Spr::PanelClose, x, y);
+    sprite(ctx, p, Spr::PanelPin, x + 221.0 + delta, y + 100.0);
+    sprite(ctx, p, Spr::PanelClose, x + 235.0 + delta, y + 101.0);
     // actions band (cream) with "Действия" + real small buttons
-    fill(p, x, y + ACTIONS_Y, PANEL_W, ACTIONS_H, CREAM);
+    fill(p, x, y + ACTIONS_Y, panel_w, ACTIONS_H, CREAM);
     text(p, x + 4.5, y + ACTIONS_Y + 5.0, "Действия", 11.0, egui::Color32::BLACK);
     for s in [
         Spr::ActDropdown,
@@ -538,14 +567,17 @@ pub fn draw_panel_chrome(ctx: &egui::Context, p: &egui::Painter, x: f32, y: f32,
         sprite_src(ctx, p, s, x, y);
     }
     // search field (white, 2px rounded olive border)
-    let sr = egui::Rect::from_min_size(egui::pos2(x + 1.0, y + SEARCH_Y), egui::vec2(248.0, SEARCH_H));
+    let sr = egui::Rect::from_min_size(
+        egui::pos2(x + 1.0, y + SEARCH_Y),
+        egui::vec2(248.0 + delta, SEARCH_H),
+    );
     p.rect_filled(sr, egui::CornerRadius::same(2), egui::Color32::WHITE);
-    // beige gradient behind the clear (X) button, x 234..247, y 141..158
+    // beige gradient behind the clear (X) button, anchored to the right edge
     for j in 0..17 {
         let t = j as f32 / 16.0;
         fill(
             p,
-            x + 234.0,
+            x + 234.0 + delta,
             y + 141.0 + j as f32,
             14.0,
             1.0,
@@ -559,18 +591,21 @@ pub fn draw_panel_chrome(ctx: &egui::Context, p: &egui::Painter, x: f32, y: f32,
         egui::StrokeKind::Inside,
     );
     text(p, x + 3.0, y + SEARCH_Y + 3.0, "Поиск (Ctrl+Alt+M)", 10.4, PLACEHOLDER);
-    sprite_src(ctx, p, Spr::SearchClear, x, y);
+    sprite(ctx, p, Spr::SearchClear, x + 234.0 + delta, y + 144.0);
     // tree frame
     let frame_top = y + TREE_FRAME_Y;
     let frame_bottom = client_bottom - 1.0;
-    hpx(p, x, frame_top, PANEL_W, TREE_TOP_HILITE);
+    hpx(p, x, frame_top, panel_w, TREE_TOP_HILITE);
     let body = egui::Rect::from_min_size(
-        egui::pos2(x, y + TREE_FRAME_Y + 1.0),
-        egui::vec2(PANEL_W, (frame_bottom - (y + TREE_FRAME_Y + 1.0)).max(0.0)),
+        egui::pos2(x + 1.0, y + TREE_FRAME_Y + 1.0),
+        egui::vec2(panel_w - 2.0, (frame_bottom - (y + TREE_FRAME_Y + 1.0)).max(0.0)),
     );
     p.rect_filled(body, 0.0, egui::Color32::WHITE);
     p.rect_stroke(
-        body,
+        egui::Rect::from_min_size(
+            egui::pos2(x, y + TREE_FRAME_Y + 1.0),
+            egui::vec2(panel_w, (frame_bottom - (y + TREE_FRAME_Y + 1.0)).max(0.0)),
+        ),
         0.0,
         egui::Stroke::new(1.0, OLIVE_BORDER),
         egui::StrokeKind::Inside,
@@ -588,7 +623,33 @@ pub fn draw_tree_scrollbar(
     content_h: f32,
     tree_h: f32,
 ) {
-    let x0 = x + 233.0; // left border of the scrollbar
+    draw_tree_scrollbar_w(
+        p,
+        x,
+        y,
+        client_bottom,
+        PANEL_W,
+        scroll,
+        max_scroll,
+        content_h,
+        tree_h,
+    );
+}
+
+/// [`draw_tree_scrollbar`] anchored to a resizable panel right edge.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_tree_scrollbar_w(
+    p: &egui::Painter,
+    x: f32,
+    y: f32,
+    client_bottom: f32,
+    panel_w: f32,
+    scroll: f32,
+    max_scroll: f32,
+    content_h: f32,
+    tree_h: f32,
+) {
+    let x0 = x + panel_w - 17.0; // left border of the scrollbar
     let top = y + TREE_ROWS_Y; // y 162
     let bottom = client_bottom - 2.0; // inside bottom border (y 697)
     let h = (bottom - top).max(0.0);
@@ -824,6 +885,80 @@ pub fn draw_tree_row(
         }
     }
     p.galley(egui::pos2(tx, ty), galley, color);
+}
+
+/// Small padlock icon showing the supplier-support state of a configuration
+/// object: 0 = not editable, 1 = editable with support preservation,
+/// 2 = removed from support. Top-left at `(x, y)`, about 9x12 px.
+pub fn draw_support_icon(p: &egui::Painter, x: f32, y: f32, state: u8) {
+    let (body, edge, shine) = match state {
+        1 => (
+            egui::Color32::from_rgb(0xF2, 0xCF, 0x4A),
+            egui::Color32::from_rgb(0x8F, 0x6C, 0x0E),
+            egui::Color32::from_rgb(0xFF, 0xEC, 0x9E),
+        ),
+        2 => (
+            egui::Color32::from_rgb(0xBD, 0xBD, 0xBD),
+            egui::Color32::from_rgb(0x70, 0x70, 0x70),
+            egui::Color32::from_rgb(0xE2, 0xE2, 0xE2),
+        ),
+        _ => (
+            egui::Color32::from_rgb(0x7F, 0xA3, 0xC7),
+            egui::Color32::from_rgb(0x35, 0x5A, 0x82),
+            egui::Color32::from_rgb(0xC7, 0xDF, 0xF4),
+        ),
+    };
+    // shackle (arch)
+    for dy in 0..4 {
+        let inset = if dy == 0 { 1.0 } else { 0.0 };
+        fill(p, x + 2.0 + inset, y + dy as f32, 5.0 - inset * 2.0, 1.0, edge);
+        fill(p, x + 2.0, y + dy as f32, 1.0, 1.0, edge);
+        fill(p, x + 6.0, y + dy as f32, 1.0, 1.0, edge);
+    }
+    fill(p, x + 2.0, y + 4.0, 1.0, 2.0, edge);
+    fill(p, x + 6.0, y + 4.0, 1.0, 2.0, edge);
+    // body
+    fill(p, x, y + 5.0, 9.0, 7.0, body);
+    fill(p, x, y + 5.0, 9.0, 1.0, edge);
+    fill(p, x, y + 11.0, 9.0, 1.0, edge);
+    fill(p, x, y + 5.0, 1.0, 7.0, edge);
+    fill(p, x + 8.0, y + 5.0, 1.0, 7.0, edge);
+    // highlight + keyhole
+    fill(p, x + 2.0, y + 6.0, 3.0, 1.0, shine);
+    fill(p, x + 4.0, y + 8.0, 1.0, 2.0, edge);
+}
+
+/// Paint a 1C-style yellow hint tooltip near `anchor`, clamped to `bounds`.
+pub fn draw_hint_tooltip(
+    p: &egui::Painter,
+    anchor: egui::Pos2,
+    text: &str,
+    bounds: egui::Rect,
+) {
+    let font = egui::FontId::new(11.0, ui_family());
+    let galley = p.layout_no_wrap(text.to_string(), font, egui::Color32::BLACK);
+    let w = galley.size().x + 8.0;
+    let h = galley.size().y + 4.0;
+    let mut px = anchor.x + 14.0;
+    let mut py = anchor.y + 16.0;
+    if px + w > bounds.right() - 2.0 {
+        px = (bounds.right() - w - 2.0).max(bounds.left() + 2.0);
+    }
+    if py + h > bounds.bottom() - 2.0 {
+        py = anchor.y - h - 4.0;
+    }
+    if py < bounds.top() + 2.0 {
+        py = bounds.top() + 2.0;
+    }
+    let r = egui::Rect::from_min_size(egui::pos2(px, py), egui::vec2(w, h));
+    fill(p, r.left(), r.top(), r.width(), r.height(), egui::Color32::from_rgb(0xFF, 0xFC, 0xDC));
+    p.rect_stroke(
+        r,
+        0.0,
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(0x76, 0x76, 0x76)),
+        egui::StrokeKind::Inside,
+    );
+    p.galley(egui::pos2(px + 4.0, py + 2.0), galley, egui::Color32::BLACK);
 }
 
 /// Width of a label in the tree font (used for selection box hit tests).

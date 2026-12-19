@@ -1211,6 +1211,7 @@ mod tests {
                 },
             ],
             subsystems: Vec::new(),
+        subsystem_defs: Vec::new(),
         };
         let schema = DbSchema {
             version: 0,
@@ -1374,6 +1375,7 @@ mod tests {
                 periodic: false,
             }],
             subsystems: Vec::new(),
+        subsystem_defs: Vec::new(),
         };
         let schema = DbSchema {
             version: 0,
@@ -1469,6 +1471,7 @@ mod tests {
                 periodic: true,
             }],
             subsystems: Vec::new(),
+        subsystem_defs: Vec::new(),
         };
         let tables = vec![DtObjectTable {
             object: "Цены".into(),
@@ -1554,6 +1557,7 @@ mod tests {
                 },
             ],
             subsystems: Vec::new(),
+        subsystem_defs: Vec::new(),
         };
         let text_field = |name: &str| {
             let mut field = schema_field(name);
@@ -1672,6 +1676,7 @@ mod tests {
                 },
             ],
             subsystems: Vec::new(),
+        subsystem_defs: Vec::new(),
         };
         let tables = vec![
             DtObjectTable {
@@ -1764,6 +1769,7 @@ mod tests {
                 periodic: false,
             }],
             subsystems: Vec::new(),
+        subsystem_defs: Vec::new(),
         };
         let mut text_field = schema_field("Fld2");
         text_field.types[0].code = "S".into();
@@ -1843,6 +1849,7 @@ mod tests {
                 periodic: false,
             }],
             subsystems: Vec::new(),
+        subsystem_defs: Vec::new(),
         };
         let schema = DbSchema {
             version: 0,
@@ -1975,6 +1982,7 @@ mod tests {
                 },
             ],
             subsystems: Vec::new(),
+        subsystem_defs: Vec::new(),
         };
         let mut ref_field = schema_field("Fld59");
         ref_field.types[0].code = "R".into();

@@ -2492,6 +2492,7 @@ impl ConfigModel {
             version: String::new(),
             objects,
             subsystems: Vec::new(),
+            subsystem_defs: Vec::new(),
         }
     }
 
@@ -4002,6 +4003,7 @@ mod tests {
                 empty(ObjectKind::Report, "Оборотка", "Оборотка"),
             ],
             subsystems: Vec::new(),
+            subsystem_defs: Vec::new(),
         };
         let model = ConfigModel::from_configuration(&config);
         assert_eq!(model.catalogs.len(), 1);

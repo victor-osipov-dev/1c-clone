@@ -60,8 +60,8 @@
 use std::collections::HashMap;
 
 use crate::meta::{
-    Attribute, AttributeRole, Configuration, FormKind, FormMeta, MetadataObject, ObjectKind,
-    TabularSection, TypeDef,
+    Attribute, AttributeRole, Configuration, FormKind, FormMeta, MetadataObject, MetadataRef,
+    ObjectKind, Subsystem, TabularSection, TypeDef,
 };
 use crate::storage::deflate::inflate_raw;
 use crate::storage::dt::DtValue;
@@ -1977,6 +1977,284 @@ fn extract_version_from_files(files: &[ConfigFile]) -> Option<String> {
         .map(|n| n.to_string())
 }
 
+/// Recursively collect GUID atoms/strings from a decoded V8 value.
+fn collect_guid_tokens(value: &V8Value, out: &mut Vec<String>) {
+    match value {
+        V8Value::Atom(s) | V8Value::Str(s) => {
+            if is_guid_token(s) {
+                out.push(s.to_ascii_lowercase());
+            }
+        }
+        V8Value::List(items) => {
+            for item in items {
+                collect_guid_tokens(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Raw metadata class code (`top[1][0]`) of a decoded metadata file.
+fn metadata_class_code(value: &V8Value) -> Option<i64> {
+    let top = value.as_list()?;
+    if top.first()?.as_f64() != Some(1.0) {
+        return None;
+    }
+    let inner = top.get(1)?.as_list()?;
+    inner.first()?.as_f64().map(|n| n as i64)
+}
+
+/// Parse all subsystem metadata files (class 21) and resolve their content
+/// and child references against the metadata name index of the configuration.
+fn parse_subsystems(files: &[ConfigFile]) -> Vec<Subsystem> {
+    // Index every metadata file by its GUID: (class code, name, synonym).
+    let mut names: HashMap<String, (i64, String, String)> = HashMap::new();
+    for cf in files {
+        if !is_guid_token(&cf.filename) {
+            continue;
+        }
+        let Some(code) = metadata_class_code(&cf.value) else {
+            continue;
+        };
+        let desc = object_metadata_info(&cf.value)
+            .map(|(d, _, _)| d)
+            .or_else(|| form_metadata_desc(&cf.value))
+            .or_else(|| find_named_desc(&cf.value));
+        if let Some(desc) = desc {
+            names.insert(
+                desc.guid.to_ascii_lowercase(),
+                (code, desc.name, desc.synonym),
+            );
+        }
+    }
+
+    struct RawSub {
+        desc: NamedDesc,
+        guid: String,
+        content_guids: Vec<String>,
+        child_guids: Vec<String>,
+    }
+    let mut raw: Vec<RawSub> = Vec::new();
+    for cf in files {
+        if metadata_class_code(&cf.value) != Some(21) {
+            continue;
+        }
+        let Some(top) = cf.value.as_list() else {
+            continue;
+        };
+        let Some(inner) = top.get(1).and_then(|v| v.as_list()) else {
+            continue;
+        };
+        // Subsystem header: {2,{1,0,guid},"Name",{1,"ru","Synonym"},...}
+        let Some(desc) = inner
+            .get(1)
+            .and_then(named_desc)
+            .or_else(|| inner.get(1).and_then(find_named_desc))
+            .or_else(|| find_named_desc(&cf.value))
+        else {
+            continue;
+        };
+        let guid = desc.guid.to_ascii_lowercase();
+        // Content: `{0,N, {"#",type_guid,{1,target_guid}}, ... }` anywhere in
+        // the subsystem body after the header.
+        let mut content_guids = Vec::new();
+        for item in inner.iter().skip(2) {
+            let Some(list) = item.as_list() else {
+                continue;
+            };
+            if list.len() < 2 || list.first().and_then(|v| v.as_f64()) != Some(0.0) {
+                continue;
+            }
+            let n = list.get(1).and_then(|v| v.as_f64()).unwrap_or(-1.0);
+            if n < 0.0 || list.len() != n as usize + 2 {
+                continue;
+            }
+            for entry in list.iter().skip(2) {
+                let mut tokens = Vec::new();
+                collect_guid_tokens(entry, &mut tokens);
+                // `tokens[0]` is the reference type GUID; keep the target.
+                if let Some(target) = tokens
+                    .iter()
+                    .rev()
+                    .find(|g| names.contains_key(g.as_str()))
+                    .or_else(|| tokens.last())
+                {
+                    content_guids.push(target.clone());
+                }
+            }
+            if n > 0.0 {
+                break;
+            }
+        }
+        // Child subsystems: `{37f2fa9a-..., N, guid, guid, ...}` at the end.
+        let mut child_guids = Vec::new();
+        for item in top.iter().skip(2) {
+            let Some(list) = item.as_list() else {
+                continue;
+            };
+            if list.len() < 2 {
+                continue;
+            }
+            let Some(n) = list.get(1).and_then(|v| v.as_f64()) else {
+                continue;
+            };
+            if n < 0.0 || list.len() != n as usize + 2 {
+                continue;
+            }
+            if list.first().and_then(|v| match v {
+                V8Value::Atom(s) | V8Value::Str(s) => Some(is_guid_token(s)),
+                _ => None,
+            }) != Some(true)
+            {
+                continue;
+            }
+            for entry in list.iter().skip(2) {
+                let mut tokens = Vec::new();
+                collect_guid_tokens(entry, &mut tokens);
+                if let Some(g) = tokens.first() {
+                    child_guids.push(g.clone());
+                }
+            }
+            if n > 0.0 {
+                break;
+            }
+        }
+        raw.push(RawSub {
+            desc,
+            guid,
+            content_guids,
+            child_guids,
+        });
+    }
+    // Resolve child GUIDs to subsystem GUIDs (names may repeat across the
+    // configuration, so parent/child links are tracked by GUID).
+    let guid_to_name: HashMap<String, String> = raw
+        .iter()
+        .map(|sub| (sub.guid.clone(), sub.desc.name.clone()))
+        .collect();
+    let mut parent_guid: HashMap<String, String> = HashMap::new();
+    let mut child_guids_of: HashMap<String, Vec<String>> = HashMap::new();
+    for sub in &raw {
+        let kids: Vec<String> = sub
+            .child_guids
+            .iter()
+            .filter(|g| guid_to_name.contains_key(*g))
+            .cloned()
+            .collect();
+        for kid in &kids {
+            parent_guid.insert(kid.clone(), sub.guid.clone());
+        }
+        child_guids_of.insert(sub.guid.clone(), kids);
+    }
+    raw.into_iter()
+        .map(|sub| {
+            let content: Vec<MetadataRef> = sub
+                .content_guids
+                .iter()
+                .filter_map(|g| {
+                    let (code, name, synonym) = names.get(g)?;
+                    Some(MetadataRef {
+                        guid: g.clone(),
+                        kind_code: *code,
+                        name: name.clone(),
+                        synonym: synonym.clone(),
+                    })
+                })
+                .collect();
+            let children = child_guids_of
+                .get(&sub.guid)
+                .map(|kids| {
+                    kids.iter()
+                        .filter_map(|g| guid_to_name.get(g).cloned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let parent = parent_guid
+                .get(&sub.guid)
+                .and_then(|g| guid_to_name.get(g).cloned());
+            Subsystem {
+                guid: sub.guid,
+                name: sub.desc.name.clone(),
+                synonym: sub.desc.synonym,
+                parent,
+                children,
+                content,
+                in_panel: false,
+                panel_order: usize::MAX,
+            }
+        })
+        .collect()
+}
+
+/// Descriptor of the root configuration object: only the root CONFIG file is
+/// the V8 value `{2,{config_guid},7,...}`; its first named descriptor is the
+/// configuration itself (name and synonym).
+fn root_configuration_desc(cf: &ConfigFile) -> Option<NamedDesc> {
+    let top = cf.value.as_list()?;
+    if top.first()?.as_f64() != Some(2.0) || top.len() < 3 {
+        return None;
+    }
+    let id = top.get(1)?.as_list()?;
+    if id.len() != 1 {
+        return None;
+    }
+    let mut descs = Vec::new();
+    collect_named_descs(&cf.value, &mut descs);
+    descs.into_iter().find(|d| !d.name.is_empty())
+}
+
+/// Extract the ordered section-panel subsystem GUIDs from the root
+/// configuration `.a` interface resource (`{7,0,0,0,1,N,guid...}`).
+pub(crate) fn interface_panel_guids(value: &V8Value) -> Vec<String> {
+    let Some(top) = value.as_list() else {
+        return Vec::new();
+    };
+    if top.first().and_then(|v| v.as_f64()) != Some(7.0) || top.len() < 7 {
+        return Vec::new();
+    }
+    let n = top.get(5).and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
+    let mut out = Vec::new();
+    for item in top.iter().skip(6).take(n) {
+        match item {
+            V8Value::Atom(s) | V8Value::Str(s) if is_guid_token(s) => {
+                out.push(s.to_ascii_lowercase())
+            }
+            _ => return Vec::new(),
+        }
+    }
+    out
+}
+
+/// Mark subsystems listed in the section-panel order and fill
+/// [`Configuration::subsystems`] with the visible (non-legacy) sections in
+/// interface order. Legacy `Интерфейс77*` subsystems belong to the old
+/// ordinary interface and are hidden in the modern (Такси) section panel.
+pub(crate) fn apply_interface_panel(config: &mut Configuration, guids: &[String]) {
+    if guids.is_empty() || config.subsystem_defs.is_empty() {
+        return;
+    }
+    for (pos, guid) in guids.iter().enumerate() {
+        if let Some(sub) = config
+            .subsystem_defs
+            .iter_mut()
+            .find(|s| s.guid.eq_ignore_ascii_case(guid))
+        {
+            sub.in_panel = true;
+            sub.panel_order = pos;
+        }
+    }
+    let mut panel: Vec<(usize, String)> = config
+        .subsystem_defs
+        .iter()
+        .filter(|s| s.in_panel && !s.name.starts_with("Интерфейс77"))
+        .map(|s| (s.panel_order, s.name.clone()))
+        .collect();
+    panel.sort_by_key(|(order, _)| *order);
+    if !panel.is_empty() {
+        config.subsystems = panel.into_iter().map(|(_, name)| name).collect();
+    }
+}
+
 fn build_configuration_from_files(
     files: &[ConfigFile],
     mappings: &[MetaObjectMapping],
@@ -2067,18 +2345,10 @@ fn build_configuration_from_files(
 
     let mut config_name = "Конфигурация".to_string();
     let mut config_synonym = None;
-    for cf in files {
-        if !cf.has_config_name {
-            continue;
-        }
-        let mut descs = Vec::new();
-        collect_named_descs(&cf.value, &mut descs);
-        for desc in descs {
-            if desc.name == "Конфигурация" {
-                config_name = desc.name;
-                config_synonym = Some(desc.synonym);
-            }
-        }
+    let root_desc = files.iter().find_map(root_configuration_desc);
+    if let Some(desc) = root_desc {
+        config_name = desc.name;
+        config_synonym = Some(desc.synonym);
     }
     let config_synonym = config_synonym
         .filter(|s| !s.is_empty())
@@ -2242,12 +2512,24 @@ fn build_configuration_from_files(
         }
     }
 
+    // Subsystem metadata (class 21): names, synonyms, content and child tree.
+    let subsystem_defs = parse_subsystems(files);
+    let mut top_subsystems: Vec<String> = subsystem_defs
+        .iter()
+        .filter(|s| s.parent.is_none())
+        .map(|s| s.name.clone())
+        .collect();
+    // When a base has no parsed subsystems fall back to the old empty list.
+    if subsystem_defs.is_empty() {
+        top_subsystems.clear();
+    }
     Ok(Configuration {
         name: config_name,
         synonym: config_synonym,
         version,
         objects,
-        subsystems: Vec::new(), // modeled: no subsystem metadata parsed yet
+        subsystems: top_subsystems,
+        subsystem_defs,
     })
 }
 
@@ -2652,6 +2934,25 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
     ));
     let started = std::time::Instant::now();
     let mut config = build_configuration_from_files(&files, &mappings, Some(&schema))?;
+    // Root configuration `.a` resource holds the command interface section
+    // panel order (visible subsystems for the modern interface).
+    let interface_value: Option<V8Value> = files
+        .iter()
+        .find_map(|cf| {
+            let desc = root_configuration_desc(cf)?;
+            let obj_guid = desc.guid.to_ascii_lowercase();
+            let res_name = format!("{}.a", obj_guid);
+            let entry = config_entries
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case(&res_name))?;
+            let decoded = inflate_raw(&entry.data).ok()?;
+            let text = std::str::from_utf8(&decoded).ok()?;
+            parse_v8_json(text).ok()
+        });
+    if let Some(iface) = interface_value {
+        let panel_guids = interface_panel_guids(&iface);
+        apply_interface_panel(&mut config, &panel_guids);
+    }
     let build_seconds = started.elapsed().as_secs_f64();
     let started = std::time::Instant::now();
     let config_guids = config_object_guids(&files);
@@ -3439,6 +3740,120 @@ pub fn load_database(file: &Cd1File) -> Result<(Configuration, crate::core::Db),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_subsystem_metadata_content_children_and_panel_order() {
+        let sub_bank = parse_v8_json(
+            r##"{1,
+{21,
+{2,
+{1,0,11111111-1111-1111-1111-111111111111},"Банк",
+{1,"ru","Банк"},"",0,1,7f676314-716a-4d54-8335-a71a3857b21c,3,00000000-0000-0000-0000-000000000000},1,
+{0,0},1,
+{4,0,{0},"",-1,-1,1,0,""},
+{0},
+{0,1,{"#",157fa490-4ce9-11d4-9415-008048da11f9,{1,22222222-2222-2222-2222-222222222222}}}
+},1,
+{37f2fa9a-b276-11d4-9435-004095e12fc7,1,33333333-3333-3333-3333-333333333333}
+}"##,
+        )
+        .unwrap();
+        let sub_cash = parse_v8_json(
+            r#"{1,
+{21,
+{2,
+{1,0,33333333-3333-3333-3333-333333333333},"Касса",
+{1,"ru","Касса"},"",0,1,7f676314-716a-4d54-8335-a71a3857b21c,3,00000000-0000-0000-0000-000000000000},1,
+{0,0},1,
+{4,0,{0},"",-1,-1,1,0,""},
+{0},
+{0,0}
+},1,
+{37f2fa9a-b276-11d4-9435-004095e12fc7,0}
+}"#,
+        )
+        .unwrap();
+        let report = parse_v8_json(
+            r#"{1,{19,{2,{1,0,22222222-2222-2222-2222-222222222222},"ОтчетПоБанку",{1,"ru","Отчет по банку"},"",0,0}},0}"#,
+        )
+        .unwrap();
+        let files = vec![
+            ConfigFile {
+                filename: "11111111-1111-1111-1111-111111111111".into(),
+                value: sub_bank,
+                has_config_name: false,
+            },
+            ConfigFile {
+                filename: "33333333-3333-3333-3333-333333333333".into(),
+                value: sub_cash,
+                has_config_name: false,
+            },
+            ConfigFile {
+                filename: "22222222-2222-2222-2222-222222222222".into(),
+                value: report,
+                has_config_name: false,
+            },
+        ];
+        let defs = parse_subsystems(&files);
+        assert_eq!(defs.len(), 2);
+        let bank = defs.iter().find(|s| s.name == "Банк").unwrap();
+        assert_eq!(bank.synonym, "Банк");
+        assert!(bank.parent.is_none());
+        assert_eq!(bank.children, vec!["Касса".to_string()]);
+        assert_eq!(bank.content.len(), 1);
+        assert_eq!(bank.content[0].name, "ОтчетПоБанку");
+        assert_eq!(bank.content[0].kind_code, 19);
+        let cash = defs.iter().find(|s| s.name == "Касса").unwrap();
+        assert_eq!(cash.parent.as_deref(), Some("Банк"));
+        assert!(cash.children.is_empty());
+
+        let iface = parse_v8_json(
+            r#"{7,0,0,0,1,3,33333333-3333-3333-3333-333333333333,11111111-1111-1111-1111-111111111111,eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee,0}"#,
+        )
+        .unwrap();
+        let guids = interface_panel_guids(&iface);
+        assert_eq!(guids.len(), 3);
+        let mut config = Configuration {
+            name: "Тест".into(),
+            synonym: "Тест".into(),
+            version: "1.0".into(),
+            objects: Vec::new(),
+            subsystems: Vec::new(),
+            subsystem_defs: defs,
+        };
+        apply_interface_panel(&mut config, &guids);
+        assert_eq!(config.subsystems, vec!["Касса".to_string(), "Банк".to_string()]);
+        let cash = config.subsystem_defs.iter().find(|s| s.name == "Касса").unwrap();
+        assert!(cash.in_panel);
+        assert_eq!(cash.panel_order, 0);
+        let bank = config.subsystem_defs.iter().find(|s| s.name == "Банк").unwrap();
+        assert_eq!(bank.panel_order, 1);
+    }
+
+    #[test]
+    fn root_configuration_desc_detects_accounting_root_file_only() {
+        let root = parse_v8_json(
+            r#"{2,{e0666db2-45d6-49b4-a200-061c6ba7d569},7,
+{9cd510cd-abfc-11d4-9434-004095e12fc7,{1,{62,{0,{3,{1,0,f0ba0954-a66b-4085-9df1-b8a4283bdbd3},"БухгалтерияПредприятияУчебная",{1,"ru","Бухгалтерия предприятия (учебная), редакция 3.0"},"",0,0,00000000-0000-0000-0000-000000000000,0}},"",1}}}}"#,
+        )
+        .unwrap();
+        let cf = ConfigFile {
+            filename: "e0666db2-45d6-49b4-a200-061c6ba7d569".into(),
+            value: root,
+            has_config_name: false,
+        };
+        let desc = root_configuration_desc(&cf).expect("config descriptor");
+        assert_eq!(desc.name, "БухгалтерияПредприятияУчебная");
+        assert_eq!(desc.synonym, "Бухгалтерия предприятия (учебная), редакция 3.0");
+        assert_eq!(desc.guid, "f0ba0954-a66b-4085-9df1-b8a4283bdbd3");
+        let not_root = ConfigFile {
+            filename: "version".into(),
+            value: parse_v8_json("{1,{62}}").unwrap(),
+            has_config_name: false,
+        };
+        assert!(root_configuration_desc(&not_root).is_none());
+    }
+
 
     #[test]
     fn extracts_module_source_from_form_layout() {

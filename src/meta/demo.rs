@@ -225,5 +225,6 @@ pub fn demo_configuration() -> Configuration {
             "Отчеты".into(),
             "РасчетСтоимостиЗаказа".into(),
         ],
+        subsystem_defs: Vec::new(),
     }
 }

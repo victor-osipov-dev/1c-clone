@@ -2709,6 +2709,7 @@ mod tests {
                 },
             ],
             subsystems: vec![],
+        subsystem_defs: vec![],
         }
     }
 

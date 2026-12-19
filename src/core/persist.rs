@@ -1148,6 +1148,7 @@ fn derive_object_mapping(
         version: String::new(),
         objects: vec![object.clone()],
         subsystems: Vec::new(),
+        subsystem_defs: Vec::new(),
     };
     derive_physical_mapping(source, &config)
 }
