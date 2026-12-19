@@ -14,8 +14,8 @@
 //! [`set_form_module`] when the user applies it.
 
 use super::model::{
-    AttrDef, ConfigModel, FormDef, FormElementDef, FormKind, ModelError, ObjectRef, TabularDef,
-    TypeDef,
+    AttrDef, ConfigModel, FormDef, FormElementDef, FormKind, ModelError, ObjectRef,
+    PreservedObject, TabularDef, TypeDef,
 };
 use super::project::Project;
 
@@ -210,6 +210,30 @@ impl EditOutcome {
 /// Set the configuration synonym.
 pub fn set_config_synonym(project: &mut Project, synonym: &str) -> Result<(), ModelError> {
     project.model.synonym = synonym.to_string();
+    project.mark_dirty();
+    Ok(())
+}
+
+/// Change the synonym of a preserved (non-catalog/document/register) object
+/// and refresh its verbatim V8 snapshot.
+pub fn set_preserved_object_synonym(
+    project: &mut Project,
+    name: &str,
+    synonym: &str,
+) -> Result<(), ModelError> {
+    let not_found = || ModelError::NotFound {
+        kind: "object".into(),
+        name: name.to_string(),
+    };
+    let preserved = project
+        .model
+        .preserved_objects
+        .iter_mut()
+        .find(|p| p.name == name)
+        .ok_or_else(not_found)?;
+    let mut meta = preserved.to_metadata().ok_or_else(not_found)?;
+    meta.synonym = synonym.to_string();
+    *preserved = PreservedObject::from_metadata(&meta).ok_or_else(not_found)?;
     project.mark_dirty();
     Ok(())
 }

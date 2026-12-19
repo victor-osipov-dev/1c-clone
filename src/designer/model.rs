@@ -338,7 +338,8 @@ pub struct PreservedObject {
 }
 
 impl PreservedObject {
-    fn from_meta(object: &meta::MetadataObject) -> Option<Self> {
+    /// Builds a verbatim snapshot of any metadata object.
+    pub fn from_metadata(object: &meta::MetadataObject) -> Option<Self> {
         let value = meta::extension::object_to_v8(object);
         Some(PreservedObject {
             kind: object.kind.clone(),
@@ -348,9 +349,20 @@ impl PreservedObject {
         })
     }
 
-    fn to_meta(&self) -> Option<meta::MetadataObject> {
+    /// Decodes the full metadata object stored in this snapshot.
+    pub fn to_metadata(&self) -> Option<meta::MetadataObject> {
         let value = meta::v8text::parse(&self.raw).ok()?;
         meta::extension::object_from_v8(&value).ok()
+    }
+}
+
+impl PreservedObject {
+    fn from_meta(object: &meta::MetadataObject) -> Option<Self> {
+        Self::from_metadata(object)
+    }
+
+    fn to_meta(&self) -> Option<meta::MetadataObject> {
+        self.to_metadata()
     }
 
     fn from_raw_line(hex_text: &str, line: usize) -> Result<Self, String> {

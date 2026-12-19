@@ -294,6 +294,10 @@ enum NodeTarget {
         form: String,
         element: String,
     },
+    /// Verbatim-preserved object (enumeration, constant, report, ...).
+    PreservedObject {
+        name: String,
+    },
 }
 
 /// Hit rectangles collected while drawing the properties panel; the click
@@ -2912,6 +2916,23 @@ impl App {
         if parts.first() != Some(&"obj") || parts.len() < 2 {
             return None;
         }
+        if parts.len() == 2
+            && self.project_object_ref(parts[1]).is_none()
+            && self
+                .project
+                .as_ref()
+                .map(|p| {
+                    p.model
+                        .preserved_objects
+                        .iter()
+                        .any(|o| o.name == parts[1])
+                })
+                .unwrap_or(false)
+        {
+            return Some(NodeTarget::PreservedObject {
+                name: parts[1].to_string(),
+            });
+        }
         let object = self.project_object_ref(parts[1])?;
         match parts.get(2).copied() {
             None => Some(NodeTarget::Object(object)),
@@ -3182,6 +3203,51 @@ impl App {
                     }
                 }
             }
+            NodeTarget::PreservedObject { name } => {
+                let Some(preserved) = model
+                    .preserved_objects
+                    .iter()
+                    .find(|o| &o.name == name)
+                else {
+                    return Vec::new();
+                };
+                out.push(PLine::Section("Объект".into()));
+                out.push(PLine::Pair("Имя".into(), preserved.name.clone()));
+                out.push(PLine::Edit {
+                    field: PropField::ObjectSynonym,
+                    label: "Синоним".into(),
+                    value: preserved.synonym.clone(),
+                });
+                out.push(PLine::Pair(
+                    "Вид".into(),
+                    object_kind_label(&preserved.kind).into(),
+                ));
+                if let Some(meta) = preserved.to_metadata() {
+                    if !meta.attributes.is_empty() {
+                        out.push(PLine::Section("Реквизиты".into()));
+                        for attribute in &meta.attributes {
+                            out.push(PLine::Pair(
+                                attribute.name.clone(),
+                                type_name(&attribute.ty),
+                            ));
+                        }
+                    }
+                    if !meta.forms.is_empty() {
+                        out.push(PLine::Section("Формы".into()));
+                        for form in &meta.forms {
+                            out.push(PLine::Pair(
+                                form.name.clone(),
+                                form_kind_label(form.kind).into(),
+                            ));
+                        }
+                    }
+                }
+                if let Some((node, message)) = &self.designer_warning {
+                    if node == key {
+                        out.push(PLine::Warning(message.clone()));
+                    }
+                }
+            }
         }
         out
     }
@@ -3230,18 +3296,9 @@ impl App {
         let Some(project) = self.project.as_ref() else {
             return;
         };
+        // Model now preserves all object kinds verbatim, so rebuild the
+        // running configuration directly instead of appending old objects.
         let mut cfg = project.model.to_configuration();
-        for obj in &self.session.db.config.objects {
-            if !matches!(
-                obj.kind,
-                ObjectKind::Catalog
-                    | ObjectKind::Document
-                    | ObjectKind::AccumulationRegister
-                    | ObjectKind::InformationRegister
-            ) {
-                cfg.objects.push(obj.clone());
-            }
-        }
         cfg.version = self.session.db.config.version.clone();
         cfg.subsystems = self.session.db.config.subsystems.clone();
         self.session.db.config = cfg;
@@ -3379,6 +3436,10 @@ impl App {
     }
 
     fn expand_for(&mut self, target: &NodeTarget) {
+        if let NodeTarget::PreservedObject { name } = target {
+            self.designer_expanded.insert(format!("obj:{}", name));
+            return;
+        }
         let (object, extra) = match target {
             NodeTarget::Object(o) => (o, None),
             NodeTarget::Attribute { object, section, .. } => (
@@ -3393,6 +3454,7 @@ impl App {
             NodeTarget::FormElement { object, form, .. } => {
                 (object, Some(format!("form:{}", form)))
             }
+            NodeTarget::PreservedObject { .. } => return,
         };
         let base = format!("obj:{}", object_ref_name(object));
         self.designer_expanded.insert(base.clone());
@@ -3454,6 +3516,9 @@ impl App {
             match (field, &target) {
                 (PropField::ObjectSynonym, NodeTarget::Object(o)) => {
                     editor::set_object_synonym(project, o, &text)
+                }
+                (PropField::ObjectSynonym, NodeTarget::PreservedObject { name }) => {
+                    editor::set_preserved_object_synonym(project, name, &text)
                 }
                 (
                     PropField::AttrSynonym,
