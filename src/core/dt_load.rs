@@ -623,15 +623,13 @@ pub fn build_dt_db(
                         .and_then(|p| at(row, p))
                         .map(|v| text_value(v).unwrap_or_else(|| dt_text(v)))
                         .unwrap_or_default();
-                    if base_number.is_empty() {
-                        continue;
-                    }
                     let date = date_pos
                         .and_then(|p| at(row, p))
                         .map(|v| ticks_to_date(dt_number(v) as i64))
                         .unwrap_or_default();
                     // Keep the same key pass 1 gave the reference, so a
-                    // duplicated number is stored under its disambiguated key.
+                    // duplicated number is stored under its disambiguated key;
+                    // documents without a number use the `#id` fallback key.
                     let number = row_position(&plan.fields, &plan.id_field, row.len())
                         .and_then(|p| at(row, p))
                         .and_then(binary_key)
@@ -642,6 +640,9 @@ pub fn build_dt_db(
                                 .map(|r| r.key.clone())
                         })
                         .unwrap_or(base_number);
+                    if number.is_empty() {
+                        continue;
+                    }
                     let mut attrs = BTreeMap::new();
                     for (attr_name, field) in &plan.attributes {
                         let value = row_position(&plan.fields, &field.name, row.len())
@@ -847,6 +848,10 @@ pub fn build_dt_db(
 
     // Pass 3: attach tabular section rows to their documents.
     let pass3_started = std::time::Instant::now();
+    let mut ts_rows_seen = 0usize;
+    let mut ts_rows_attached = 0usize;
+    let mut ts_missing_parent = 0usize;
+    let mut ts_missing_owner = 0usize;
     for ((plan_index, ts_index), rows) in ts_collected {
         let plan = &tables[*plan_index];
         let ts = &plan.tabular[*ts_index];
@@ -854,6 +859,7 @@ pub fn build_dt_db(
             continue;
         };
         for row in rows {
+            ts_rows_seen += 1;
             // Real `VT` rows start with the parent object id followed by
             // service values, while the schema fields are right-aligned:
             // `row.len() - ts.fields.len()` is the offset of `LineNo`.
@@ -874,10 +880,26 @@ pub fn build_dt_db(
                     (parent, row.as_slice())
                 };
             if parent_id.is_empty() {
+                ts_missing_parent += 1;
+                if timing {
+                    timing_log(&format!(
+                        "timing ts missing parent id in {} for {}",
+                        ts.table, plan.object
+                    ));
+                }
                 continue;
             }
             let line_pos = row_position(&ts.fields, &ts.line_no_field, data.len());
             let Some(parent) = id_map.get(&parent_id) else {
+                ts_missing_parent += 1;
+                if timing {
+                    timing_log(&format!(
+                        "timing ts parent not found in {} for {} (id {})",
+                        ts.table,
+                        plan.object,
+                        hex(&parent_id)
+                    ));
+                }
                 continue;
             };
             let mut tabular_row = TabularRow::new();
@@ -901,6 +923,15 @@ pub fn build_dt_db(
                             .entry(ts.section.clone())
                             .or_default()
                             .push(tabular_row);
+                        ts_rows_attached += 1;
+                    } else {
+                        ts_missing_owner += 1;
+                        if timing {
+                            timing_log(&format!(
+                                "timing ts owner document {} {} not found for {}",
+                                plan.object, parent.key, ts.table
+                            ));
+                        }
                     }
                 }
                 ObjectKind::Catalog => {
@@ -909,11 +940,26 @@ pub fn build_dt_db(
                             .entry(ts.section.clone())
                             .or_default()
                             .push(tabular_row);
+                        ts_rows_attached += 1;
+                    } else {
+                        ts_missing_owner += 1;
+                        if timing {
+                            timing_log(&format!(
+                                "timing ts owner catalog item {} {} not found for {}",
+                                plan.object, parent.key, ts.table
+                            ));
+                        }
                     }
                 }
                 _ => {}
             }
         }
+    }
+    if timing {
+        timing_log(&format!(
+            "timing tabular rows seen={} attached={} missing_parent={} missing_owner={}",
+            ts_rows_seen, ts_rows_attached, ts_missing_parent, ts_missing_owner
+        ));
     }
     timing_log(&format!(
         "timing pass2+pass3 total: {:.2}s (pass3 {:.2}s)",
