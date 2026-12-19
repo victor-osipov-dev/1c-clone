@@ -117,7 +117,7 @@ mod tests {
     #[test]
     #[ignore = "requires a registered 1C COMConnector typelib and a local file infobase"]
     fn com_connector_queries_local_base() {
-        let connection = r#"File="C:\Users\victor\Documents\1C\AccountingEduc\1Cv8.1CD";Usr="";Pwd="";"#;
+        let connection = r#"File="C:\Users\victor\Documents\1C\AccountingEduc";Usr="";Pwd="";"#;
         let out = connect_1c_file_base(connection, "ВЫБРАТЬ ПЕРВЫЕ 1 Ссылка ИЗ Справочник.Валюты")
             .expect("1C COM query");
         assert!(out.starts_with("OK:"));
