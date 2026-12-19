@@ -29,6 +29,19 @@ pub enum ElementKind {
     Label,
 }
 
+/// One element positioned for drawing by the UI layer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenderElement {
+    pub name: String,
+    pub kind: ElementKind,
+    pub title: String,
+    pub data_path: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct FormElement {
     pub name: String,
@@ -114,6 +127,39 @@ fn names_eq(a: &str, b: &str) -> bool {
 }
 
 impl FormModel {
+    /// Positions form elements for drawing: uses `layout_geometry` when
+    /// present and a simple vertical flow otherwise.
+    pub fn render_layout(&self, width: f64, height: f64) -> Vec<RenderElement> {
+        let width = width.max(80.0);
+        let _ = height;
+        let margin = 8.0;
+        let row_h = 24.0;
+        let gap = 4.0;
+        let mut y = margin;
+        let mut out = Vec::with_capacity(self.elements.len());
+        for element in &self.elements {
+            let (x, ey, w, h) = if let Some(rect) = self.layout_geometry.get(&element.name) {
+                *rect
+            } else {
+                let rect = (margin, y, (width - 2.0 * margin).max(40.0).min(240.0), row_h);
+                y += row_h + gap;
+                rect
+            };
+            y = y.max(ey + h + gap);
+            out.push(RenderElement {
+                name: element.name.clone(),
+                kind: element.kind.clone(),
+                title: element.title.clone(),
+                data_path: element.data_path.clone(),
+                x,
+                y: ey,
+                width: w,
+                height: h,
+            });
+        }
+        out
+    }
+
     /// Applies a parsed `<form>.0` layout from metadata: computes auto-layout
     /// geometry for elements without explicit coordinates, maps layout items to
     /// form elements, attaches the module and resolves event handlers.

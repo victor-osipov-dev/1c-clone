@@ -710,6 +710,16 @@ mod tests {
             Some("ПриОткрытии")
         );
         assert!(model.module.contains("Процедура ПриОткрытии"));
+        let rendered = model.render_layout(800.0, 600.0);
+        let button = rendered
+            .iter()
+            .find(|r| r.name == "Команда1")
+            .expect("rendered button");
+        assert_eq!(
+            (button.x, button.y, button.width, button.height),
+            (8.0, 8.0, 96.0, 24.0)
+        );
+        assert_eq!(button.kind, ElementKind::Button);
     }
 
     #[test]
