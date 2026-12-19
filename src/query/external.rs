@@ -114,7 +114,7 @@ impl ExternalTableData {
         table: &str,
         url: &str,
     ) -> Result<Self, ExternalDataError> {
-        let body = http_get_csv(url)?;
+        let body = http_get_text(url)?;
         Self::load_csv_text(source, table, &body)
     }
 
@@ -402,6 +402,98 @@ impl ExternalTableData {
         ))
     }
 
+    /// Loads a JSON file (array of objects keyed by column names, array of
+    /// positional arrays, or `{"rows":[...]}`/`data`/`items`/`records`).
+    pub fn load_json(
+        source: &ExternalDataSource,
+        table: &str,
+        path: &std::path::Path,
+    ) -> Result<Self, ExternalDataError> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| ExternalDataError::Io(format!("{}: {}", path.display(), e)))?;
+        Self::load_json_text(source, table, &text)
+    }
+
+    /// Loads JSON over HTTP (plain `http://host[:port]/path`), typed by table metadata.
+    pub fn load_http_json(
+        source: &ExternalDataSource,
+        table: &str,
+        url: &str,
+    ) -> Result<Self, ExternalDataError> {
+        let body = http_get_text(url)?;
+        Self::load_json_text(source, table, &body)
+    }
+
+    /// Parses JSON text into typed rows according to the metadata of `table`
+    /// in `source`. Accepts a top-level JSON array, a single object row, or an
+    /// object wrapping the row array under `rows`/`data`/`items`/`records`.
+    pub fn load_json_text(
+        source: &ExternalDataSource,
+        table: &str,
+        text: &str,
+    ) -> Result<Self, ExternalDataError> {
+        let meta = source
+            .table(table)
+            .ok_or_else(|| ExternalDataError::Io(format!("unknown external table {}", table)))?;
+        let mut data = Self::from_meta(source, table)
+            .ok_or_else(|| ExternalDataError::Io(format!("unknown external table {}", table)))?;
+        let value = JsonParser::new(text.trim_start_matches('\u{feff}')).parse()?;
+        let items: Vec<JsonValue> = match value {
+            JsonValue::Array(items) => items,
+            JsonValue::Object(pairs) => {
+                let wrapper = pairs.iter().find_map(|(key, value)| {
+                    let is_wrapper = ["rows", "data", "items", "records"]
+                        .iter()
+                        .any(|w| key.eq_ignore_ascii_case(w));
+                    match (is_wrapper, value) {
+                        (true, JsonValue::Array(items)) => Some(items.clone()),
+                        _ => None,
+                    }
+                });
+                match wrapper {
+                    Some(items) => items,
+                    None => vec![JsonValue::Object(pairs)],
+                }
+            }
+            _ => {
+                return Err(ExternalDataError::Parse(
+                    "JSON root must be an array or object".into(),
+                ))
+            }
+        };
+        for item in items {
+            let mut row = Vec::with_capacity(meta.fields.len());
+            match &item {
+                JsonValue::Object(pairs) => {
+                    for field in &meta.fields {
+                        let value = pairs
+                            .iter()
+                            .find(|(key, _)| key.eq_ignore_ascii_case(&field.name))
+                            .map(|(_, value)| json_to_value(value, &field.ty))
+                            .unwrap_or(Value::Undefined);
+                        row.push(value);
+                    }
+                }
+                JsonValue::Array(values) => {
+                    for (index, field) in meta.fields.iter().enumerate() {
+                        let value = values
+                            .get(index)
+                            .map(|value| json_to_value(value, &field.ty))
+                            .unwrap_or(Value::Undefined);
+                        row.push(value);
+                    }
+                }
+                _ => {
+                    return Err(ExternalDataError::Parse(
+                        "JSON row must be an object or array".into(),
+                    ))
+                }
+            }
+            data.push_row(row)?;
+        }
+        Ok(data)
+    }
+
     /// Runs composition settings (filter, calculated fields, grouping,
     /// aggregates, order) over the external rows.
     pub fn compose(&self, settings: &Settings) -> CompositionResult {
@@ -490,7 +582,7 @@ fn parse_csv_records(text: &str, delimiter: char) -> Vec<Vec<String>> {
     records
 }
 
-fn http_get_csv(url: &str) -> Result<String, ExternalDataError> {
+fn http_get_text(url: &str) -> Result<String, ExternalDataError> {
     use std::io::{Read, Write};
     let rest = url
         .strip_prefix("http://")
@@ -532,6 +624,237 @@ fn http_get_csv(url: &str) -> Result<String, ExternalDataError> {
         )));
     }
     Ok(body.to_string())
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum JsonValue {
+    Null,
+    Bool(bool),
+    Number(f64),
+    String(String),
+    Array(Vec<JsonValue>),
+    Object(Vec<(String, JsonValue)>),
+}
+
+struct JsonParser<'a> {
+    text: &'a str,
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(text: &'a str) -> Self {
+        Self { text, pos: 0 }
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.text[self.pos..]
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.rest().chars().next()
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(c) = self.peek() {
+            if c.is_whitespace() {
+                self.pos += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse(mut self) -> Result<JsonValue, ExternalDataError> {
+        let value = self.parse_value()?;
+        self.skip_ws();
+        if !self.rest().is_empty() {
+            return Err(self.error("trailing characters after JSON value"));
+        }
+        Ok(value)
+    }
+
+    fn error(&self, message: &str) -> ExternalDataError {
+        ExternalDataError::Parse(format!("{} at byte {}", message, self.pos))
+    }
+
+    fn parse_value(&mut self) -> Result<JsonValue, ExternalDataError> {
+        self.skip_ws();
+        match self.peek() {
+            Some('{') => self.parse_object(),
+            Some('[') => self.parse_array(),
+            Some('"') => self.parse_string().map(JsonValue::String),
+            Some('t') => self.expect_literal("true", JsonValue::Bool(true)),
+            Some('f') => self.expect_literal("false", JsonValue::Bool(false)),
+            Some('n') => self.expect_literal("null", JsonValue::Null),
+            Some(c) if c == '-' || c.is_ascii_digit() => self.parse_number(),
+            Some(_) => Err(self.error("unexpected JSON token")),
+            None => Err(self.error("unexpected end of JSON")),
+        }
+    }
+
+    fn expect_literal(
+        &mut self,
+        literal: &str,
+        value: JsonValue,
+    ) -> Result<JsonValue, ExternalDataError> {
+        if self.rest().starts_with(literal) {
+            self.pos += literal.len();
+            Ok(value)
+        } else {
+            Err(self.error("invalid JSON literal"))
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, ExternalDataError> {
+        if self.peek() != Some('"') {
+            return Err(self.error("expected string"));
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        loop {
+            let Some(c) = self.peek() else {
+                return Err(self.error("unterminated string"));
+            };
+            self.pos += c.len_utf8();
+            match c {
+                '"' => return Ok(out),
+                '\\' => {
+                    let Some(escape) = self.peek() else {
+                        return Err(self.error("unterminated escape"));
+                    };
+                    self.pos += escape.len_utf8();
+                    match escape {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        '/' => out.push('/'),
+                        'b' => out.push('\u{8}'),
+                        'f' => out.push('\u{c}'),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        'u' => {
+                            let code = self.parse_hex4()?;
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                if self.rest().starts_with("\\u") {
+                                    self.pos += 2;
+                                    let low = self.parse_hex4()?;
+                                    if (0xDC00..=0xDFFF).contains(&low) {
+                                        let cp = 0x10000
+                                            + (((code - 0xD800) as u32) << 10)
+                                            + (low - 0xDC00) as u32;
+                                        out.push(
+                                            char::from_u32(cp).unwrap_or('\u{FFFD}'),
+                                        );
+                                    } else {
+                                        out.push('\u{FFFD}');
+                                    }
+                                } else {
+                                    out.push('\u{FFFD}');
+                                }
+                            } else {
+                                out.push(char::from_u32(code as u32).unwrap_or('\u{FFFD}'));
+                            }
+                        }
+                        _ => return Err(self.error("invalid escape sequence")),
+                    }
+                }
+                c if (c as u32) < 0x20 => return Err(self.error("control character in string")),
+                c => out.push(c),
+            }
+        }
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, ExternalDataError> {
+        let rest = self.rest();
+        if rest.len() < 4 || !rest.as_bytes()[..4].iter().all(u8::is_ascii_hexdigit) {
+            return Err(self.error("invalid \\u escape"));
+        }
+        let value = u16::from_str_radix(&rest[..4], 16)
+            .map_err(|_| self.error("invalid \\u escape"))?;
+        self.pos += 4;
+        Ok(value)
+    }
+
+    fn parse_number(&mut self) -> Result<JsonValue, ExternalDataError> {
+        let start = self.pos;
+        while let Some(c) = self.peek() {
+            if c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E') {
+                self.pos += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let text = &self.text[start..self.pos];
+        text.parse::<f64>()
+            .map(JsonValue::Number)
+            .map_err(|_| self.error("invalid number"))
+    }
+
+    fn parse_array(&mut self) -> Result<JsonValue, ExternalDataError> {
+        self.pos += 1;
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(']') {
+            self.pos += 1;
+            return Ok(JsonValue::Array(items));
+        }
+        loop {
+            items.push(self.parse_value()?);
+            self.skip_ws();
+            match self.peek() {
+                Some(',') => self.pos += 1,
+                Some(']') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Array(items));
+                }
+                _ => return Err(self.error("expected ',' or ']' in array")),
+            }
+        }
+    }
+
+    fn parse_object(&mut self) -> Result<JsonValue, ExternalDataError> {
+        self.pos += 1;
+        let mut pairs = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some('}') {
+            self.pos += 1;
+            return Ok(JsonValue::Object(pairs));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(':') {
+                return Err(self.error("expected ':' after object key"));
+            }
+            self.pos += 1;
+            let value = self.parse_value()?;
+            pairs.push((key, value));
+            self.skip_ws();
+            match self.peek() {
+                Some(',') => self.pos += 1,
+                Some('}') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Object(pairs));
+                }
+                _ => return Err(self.error("expected ',' or '}' in object")),
+            }
+        }
+    }
+}
+
+fn json_to_value(value: &JsonValue, ty: &crate::meta::TypeDef) -> Value {
+    use crate::meta::TypeDef;
+    match value {
+        JsonValue::Null => Value::Undefined,
+        JsonValue::Bool(flag) => Value::Bool(*flag),
+        JsonValue::Number(number) => match ty {
+            TypeDef::String { .. } => Value::String(number.to_string()),
+            _ => Value::Number(*number),
+        },
+        JsonValue::String(text) => parse_external_cell(text.trim(), ty),
+        JsonValue::Array(_) | JsonValue::Object(_) => Value::Undefined,
+    }
 }
 
 fn parse_external_cell(cell: &str, ty: &crate::meta::TypeDef) -> Value {
@@ -619,6 +942,80 @@ mod tests {
         assert_eq!(result.rows.len(), 3);
 
         assert!(ExternalTableData::from_meta(&source(), "Нет").is_none());
+    }
+
+    fn json_source() -> ExternalDataSource {
+        ExternalDataSource::new("JSONSource", ExternalConnectionKind::Http, "http://localhost")
+            .with_table(
+                ExternalTable::new("Items")
+                    .with_field(ExternalField::new("Name", TypeDef::String { length: 50 }))
+                    .with_field(ExternalField::new("Price", TypeDef::Number { length: 15, precision: 2 }))
+                    .with_field(ExternalField::new("Active", TypeDef::Boolean))
+                    .with_field(ExternalField::new("Added", TypeDef::Date)),
+            )
+    }
+
+    #[test]
+    fn loads_json_text_objects_arrays_and_files() {
+        let src = json_source();
+        let text = r#"[{"Name":"\u0422\u043e\u0432\u0430\u0440","Price":100.5,"Active":true,"Added":"2026-01-02"},{"name":"B","price":"250","active":false,"added":null},{"Name":"C"}]"#;
+        let data = ExternalTableData::load_json_text(&src, "Items", text).expect("json");
+        assert_eq!(data.len(), 3);
+        assert_eq!(
+            data.rows[0],
+            vec![
+                Value::String("Товар".into()),
+                Value::Number(100.5),
+                Value::Bool(true),
+                Value::Date("2026-01-02".into()),
+            ]
+        );
+        assert_eq!(
+            data.rows[1],
+            vec![
+                Value::String("B".into()),
+                Value::Number(250.0),
+                Value::Bool(false),
+                Value::Undefined,
+            ]
+        );
+        assert_eq!(
+            data.rows[2],
+            vec![
+                Value::String("C".into()),
+                Value::Undefined,
+                Value::Undefined,
+                Value::Undefined,
+            ]
+        );
+
+        let wrapped = r#"{"rows":[[123,"10.5",true,"2026-02-03"]]}"#;
+        let data = ExternalTableData::load_json_text(&src, "Items", wrapped).expect("wrapper");
+        assert_eq!(
+            data.rows[0],
+            vec![
+                Value::String("123".into()),
+                Value::Number(10.5),
+                Value::Bool(true),
+                Value::Date("2026-02-03".into()),
+            ]
+        );
+
+        let path = std::env::temp_dir().join(format!(
+            "clone1c_external_{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, r#"[{"Name":"Файл","Price":7}]"#).unwrap();
+        let from_file = ExternalTableData::load_json(&src, "Items", &path).expect("json file");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(from_file.len(), 1);
+        assert_eq!(from_file.rows[0][0], Value::String("Файл".into()));
+        assert_eq!(from_file.rows[0][1], Value::Number(7.0));
+
+        assert!(matches!(
+            ExternalTableData::load_json_text(&src, "Items", "[{"),
+            Err(ExternalDataError::Parse(_))
+        ));
     }
 
     #[test]
