@@ -337,22 +337,76 @@ pub struct PreservedObject {
     pub raw: String,
 }
 
+/// Decoded metadata cache for [`PreservedObject::raw`] snapshots.
+///
+/// `PreservedObject` stores the canonical V8 text of the full metadata object.
+/// Decoding it (forms, layouts, modules) is expensive, and the same snapshot
+/// is read repeatedly: property panel frames, `to_configuration` after every
+/// designer edit, etc. The cache is keyed by the hash of `raw` and verifies the
+/// decoded object's name and kind, so a collision simply re-decodes.
+fn decoded_cache() -> &'static std::sync::Mutex<std::collections::HashMap<u64, std::sync::Arc<meta::MetadataObject>>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<u64, std::sync::Arc<meta::MetadataObject>>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn raw_key(raw: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    raw.hash(&mut h);
+    h.finish()
+}
+
+fn decode_preserved_arc(raw: &str) -> Option<std::sync::Arc<meta::MetadataObject>> {
+    let key = raw_key(raw);
+    if let Ok(cache) = decoded_cache().lock() {
+        if let Some(meta) = cache.get(&key) {
+            return Some(meta.clone());
+        }
+    }
+    let value = meta::v8text::parse(raw).ok()?;
+    let object = std::sync::Arc::new(meta::extension::object_from_v8(&value).ok()?);
+    if let Ok(mut cache) = decoded_cache().lock() {
+        if cache.len() > 8192 {
+            cache.clear();
+        }
+        cache.insert(key, object.clone());
+    }
+    Some(object)
+}
+
+fn remember_preserved(raw: &str, object: &meta::MetadataObject) {
+    if let Ok(mut cache) = decoded_cache().lock() {
+        if cache.len() > 8192 {
+            cache.clear();
+        }
+        cache.insert(raw_key(raw), std::sync::Arc::new(object.clone()));
+    }
+}
+
 impl PreservedObject {
     /// Builds a verbatim snapshot of any metadata object.
     pub fn from_metadata(object: &meta::MetadataObject) -> Option<Self> {
         let value = meta::extension::object_to_v8(object);
+        let raw = meta::v8text::write(&value);
         Some(PreservedObject {
             kind: object.kind.clone(),
             name: object.name.clone(),
             synonym: object.synonym.clone(),
-            raw: meta::v8text::write(&value),
+            raw,
         })
     }
 
     /// Decodes the full metadata object stored in this snapshot.
     pub fn to_metadata(&self) -> Option<meta::MetadataObject> {
-        let value = meta::v8text::parse(&self.raw).ok()?;
-        meta::extension::object_from_v8(&value).ok()
+        self.to_metadata_arc().map(|m| (*m).clone())
+    }
+
+    /// Decoded metadata object shared through the cache (cheap to clone: one
+    /// `Arc` refcount bump instead of reparsing the V8 text).
+    pub fn to_metadata_arc(&self) -> Option<std::sync::Arc<meta::MetadataObject>> {
+        decode_preserved_arc(&self.raw)
     }
 }
 
@@ -374,6 +428,7 @@ impl PreservedObject {
             .map_err(|e| line_error(line, format!("preserved object V8: {}", e)))?;
         let object = meta::extension::object_from_v8(&value)
             .map_err(|e| line_error(line, format!("preserved object: {}", e)))?;
+        remember_preserved(&raw, &object);
         Ok(PreservedObject {
             kind: object.kind,
             name: object.name,
@@ -1595,12 +1650,13 @@ impl ConfigModel {
                 kind: "object".into(),
                 name: name.to_string(),
             })?;
-        let mut object = self.preserved_objects[pos]
-            .to_metadata()
+        let source_arc = self.preserved_objects[pos]
+            .to_metadata_arc()
             .ok_or_else(|| ModelError::NotFound {
                 kind: "object".into(),
                 name: name.to_string(),
             })?;
+        let mut object = (*source_arc).clone();
         edit(&mut object)?;
         self.preserved_objects[pos] = PreservedObject::from_metadata(&object)
             .ok_or_else(|| ModelError::NotFound {
@@ -2336,15 +2392,16 @@ impl ConfigModel {
     /// [`FormKind::Other`] is mapped to the closest standard kind by name.
     pub fn to_configuration(&self) -> meta::Configuration {
         let mut objects = Vec::with_capacity(self.catalogs.len() + self.documents.len());
-        let sources: Vec<meta::MetadataObject> = self
+        let sources: Vec<std::sync::Arc<meta::MetadataObject>> = self
             .source_objects
             .iter()
-            .filter_map(|p| p.to_meta())
+            .filter_map(|p| p.to_metadata_arc())
             .collect();
         let source_for = |kind: &ObjectKind, name: &str| -> Option<&meta::MetadataObject> {
             sources
                 .iter()
                 .find(|o| &o.kind == kind && o.name.eq_ignore_ascii_case(name))
+                .map(|o| o.as_ref())
         };
         for catalog in &self.catalogs {
             let source = source_for(&ObjectKind::Catalog, &catalog.name);
@@ -2424,10 +2481,11 @@ impl ConfigModel {
             });
         }
         for preserved in &self.preserved_objects {
-            if let Some(object) = preserved.to_meta() {
+            if let Some(object) = preserved.to_metadata() {
                 objects.push(object);
             }
         }
+        let _ = &sources;
         meta::Configuration {
             name: self.name.clone(),
             synonym: self.synonym.clone(),

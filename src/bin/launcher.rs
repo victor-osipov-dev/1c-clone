@@ -1264,10 +1264,10 @@ fn draw_launch_button(
         }
     }
     p.text(
-        egui::pos2(r.left() + 38.0, r.center().y),
+        egui::pos2(r.left() + 35.0, r.center().y),
         egui::Align2::LEFT_CENTER,
         label,
-        egui::FontId::proportional(15.0),
+        egui::FontId::proportional(14.0),
         if enabled {
             egui::Color32::from_rgb(0x11, 0x11, 0x11)
         } else {

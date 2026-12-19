@@ -294,6 +294,19 @@ impl Session {
         Ok(session)
     }
 
+    /// Loads only the configuration metadata of a 1CD infobase (no table
+    /// rows). Used by the configurator so large file bases open without
+    /// scanning every data table.
+    pub fn open_base_config(path: &Path) -> Result<Session, String> {
+        let file = Cd1File::open(path).map_err(|e| e.to_string())?;
+        let config = crate::meta::loader::load_configuration(&file)?;
+        let mut session = Session::with_db(Db::new(config));
+        session.source_base = Some(
+            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+        );
+        Ok(session)
+    }
+
     /// Loads a `.dt` infobase dump (data included) into a session.
     pub fn open_dt(path: &Path) -> Result<Session, String> {
         let mut file = std::fs::File::open(path)

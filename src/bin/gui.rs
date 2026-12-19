@@ -35,7 +35,7 @@ mod launcher;
 /// A session being loaded on a background thread: the UI stays responsive and
 /// paints a loading screen until the loader thread sends the session back.
 struct AppLoad {
-    rx: std::sync::mpsc::Receiver<Result<Session, String>>,
+    rx: std::sync::mpsc::Receiver<Result<(Session, Option<ConfigModel>), String>>,
     started: std::time::Instant,
     label: String,
     path: String,
@@ -2090,6 +2090,8 @@ struct App {
     source_path: Option<String>,
     /// File where enterprise-mode data changes are persisted.
     data_snapshot_path: Option<PathBuf>,
+    /// Scroll offset (pixels) of the open enterprise list/table.
+    list_scroll: f32,
     /// Open dropdown of the configurator menu bar (index 1..=7).
     designer_menu: Option<usize>,
     /// Search query of the configurator toolbar/tree search fields.
@@ -2120,7 +2122,7 @@ impl Default for App {
         app.mode_designer = designer_mode;
         match base_path {
             Some(p) => app.start_loading(p, designer_mode),
-            None => app.initialize(Session::new(), designer_mode),
+            None => app.initialize(Session::new(), designer_mode, None),
         }
         app
     }
@@ -2224,6 +2226,7 @@ impl App {
             load_error: None,
             source_path: None,
             data_snapshot_path: None,
+            list_scroll: 0.0,
             designer_menu: None,
             designer_search: String::new(),
             designer_search_focus: false,
@@ -2246,18 +2249,31 @@ impl App {
         let (tx, rx) = std::sync::mpsc::channel();
         let path_for_thread = trimmed.clone();
         std::thread::spawn(move || {
-            let raw = PathBuf::from(&path_for_thread);
-            let resolved = clone1c_rust::startup::resolve_base_source(&raw).unwrap_or(raw);
-            let is_dt = clone1c_rust::startup::is_dt_file(&resolved);
-            let result = if is_dt {
-                if designer_mode {
-                    Session::open_dt_config(&resolved)
+            let result = (|| -> Result<(Session, Option<ConfigModel>), String> {
+                let raw = PathBuf::from(&path_for_thread);
+                let resolved = clone1c_rust::startup::resolve_base_source(&raw).unwrap_or(raw);
+                let is_dt = clone1c_rust::startup::is_dt_file(&resolved);
+                let session = if is_dt {
+                    if designer_mode {
+                        Session::open_dt_config(&resolved)
+                    } else {
+                        Session::open_dt(&resolved)
+                    }
+                } else if designer_mode {
+                    // Configurator needs only metadata: do not scan data tables.
+                    Session::open_base_config(&resolved)
                 } else {
-                    Session::open_dt(&resolved)
-                }
-            } else {
-                Session::open_base(&resolved)
-            };
+                    Session::open_base(&resolved)
+                }?;
+                // Building the editable project snapshots every object to V8
+                // text; do it on the loader thread while the spinner runs.
+                let design_model = if designer_mode {
+                    Some(ConfigModel::from_configuration(&session.db.config))
+                } else {
+                    None
+                };
+                Ok((session, design_model))
+            })();
             let _ = tx.send(result);
         });
         self.loading = Some(AppLoad {
@@ -2280,9 +2296,9 @@ impl App {
         let p = ui.painter().clone();
         if let Some(load) = &self.loading {
             match load.rx.try_recv() {
-                Ok(Ok(session)) => {
+                Ok(Ok((session, design_model))) => {
                     let designer = self.mode_designer;
-                    self.initialize(session, designer);
+                    self.initialize(session, designer, design_model);
                     ctx.request_repaint();
                     return;
                 }
@@ -2407,7 +2423,7 @@ impl App {
     /// Initialize the application once a session is available: apply the
     /// startup project / work-dir project, overlay the saved data snapshot,
     /// load form extensions and reset startup navigation.
-    fn initialize(&mut self, mut session: Session, designer_mode: bool) {
+    fn initialize(&mut self, mut session: Session, designer_mode: bool, design_model: Option<ConfigModel>) {
         self.mode_designer = designer_mode;
         self.loading = None;
         self.load_error = None;
@@ -2493,6 +2509,11 @@ impl App {
         // configurator project (designer mode only); otherwise the work-dir
         // project of this base is reopened so edits survive restarts.
         if self.mode_designer {
+            if self.project.is_none() {
+                if let Some(model) = design_model {
+                    self.project = Some(Project::new(model));
+                }
+            }
             if let Some(p) = env_project.or_else(|| {
                 work_project
                     .as_ref()
@@ -2506,8 +2527,6 @@ impl App {
             // a band link) and CLONE1C_GUI_ITEM opens its item form.
             self.apply_startup_navigation();
         }
-        // If startup navigation / project loading changed data, persist it.
-        self.persist_data_snapshot();
     }
 
     /// Save the enterprise data snapshot (catalogs, documents, registers...)
@@ -2794,6 +2813,7 @@ impl App {
                     self.session.go_home();
                     self.session.sel_tab = 1;
                     self.register_list = Some(form);
+                    self.list_scroll = 0.0;
                 }
             }
             EnterpriseObjectKind::Catalog | EnterpriseObjectKind::Document => {
@@ -2802,6 +2822,7 @@ impl App {
                     .apply_op("enterprise.openSection", "", &cmd.name);
                 self.doc_sel = 0;
                 self.cat_sel = 0;
+                self.list_scroll = 0.0;
                 self.doc_search.clear();
                 self.doc_search_focus = false;
             }
@@ -3815,7 +3836,7 @@ impl App {
                     "Вид".into(),
                     object_kind_label(&preserved.kind).into(),
                 ));
-                if let Some(meta) = preserved.to_metadata() {
+                if let Some(meta) = preserved.to_metadata_arc() {
                     out.push(PLine::Section("Реквизиты".into()));
                     out.push(PLine::Buttons(vec![(
                         PropAction::AddAttribute,
@@ -3877,7 +3898,7 @@ impl App {
                     .preserved_objects
                     .iter()
                     .find(|o| &o.name == object)
-                    .and_then(|o| o.to_metadata())
+                    .and_then(|o| o.to_metadata_arc())
                 else {
                     return Vec::new();
                 };
@@ -3931,8 +3952,8 @@ impl App {
                     .preserved_objects
                     .iter()
                     .find(|o| &o.name == object)
-                    .and_then(|o| o.to_metadata())
-                    .and_then(|m| m.tabular_sections.into_iter().find(|s| &s.name == section))
+                    .and_then(|o| o.to_metadata_arc())
+                    .and_then(|m| m.tabular_sections.iter().find(|s| &s.name == section).cloned())
                 else {
                     return Vec::new();
                 };
@@ -3978,11 +3999,12 @@ impl App {
                     .preserved_objects
                     .iter()
                     .find(|o| &o.name == object)
-                    .and_then(|o| o.to_metadata())
+                    .and_then(|o| o.to_metadata_arc())
                     .and_then(|m| {
                         m.tabular_sections
-                            .into_iter()
+                            .iter()
                             .find(|s| &s.name == section)
+                            .cloned()
                     })
                     .and_then(|ts| ts.attributes.into_iter().find(|a| &a.name == attribute))
                 else {
@@ -4031,7 +4053,7 @@ impl App {
                     .preserved_objects
                     .iter()
                     .find(|o| &o.name == object)
-                    .and_then(|o| o.to_metadata())
+                    .and_then(|o| o.to_metadata_arc())
                 else {
                     return Vec::new();
                 };
@@ -4101,10 +4123,19 @@ impl App {
                     .preserved_objects
                     .iter()
                     .find(|o| &o.name == object)
-                    .and_then(|o| o.to_metadata())
-                    .and_then(|m| m.forms.into_iter().find(|f| &f.name == form))
+                    .and_then(|o| o.to_metadata_arc())
+                    .and_then(|m| {
+                        m.forms
+                            .iter()
+                            .find(|f| &f.name == form)
+                            .cloned()
+                    })
                     .and_then(|f| f.layout)
-                    .and_then(|l| l.elements.into_iter().find(|e| &e.name == element))
+                    .and_then(|l| {
+                        l.elements
+                            .into_iter()
+                            .find(|e| &e.name == element)
+                    })
                 else {
                     return Vec::new();
                 };
@@ -4901,8 +4932,8 @@ impl App {
                     .project
                     .as_ref()
                     .and_then(|p| p.model.preserved_object(name))
-                    .and_then(|o| o.to_metadata())
-                    .map(|m| m.attributes.into_iter().map(|a| a.name).collect())
+                    .and_then(|o| o.to_metadata_arc())
+                    .map(|m| m.attributes.iter().map(|a| a.name.clone()).collect())
                     .unwrap_or_default();
                 let attr_name = unique_name("Реквизит", &existing);
                 if let Some(project) = self.project.as_mut() {
@@ -4940,9 +4971,13 @@ impl App {
                     .project
                     .as_ref()
                     .and_then(|p| p.model.preserved_object(object))
-                    .and_then(|o| o.to_metadata())
-                    .and_then(|m| m.attributes.into_iter().find(|a| &a.name == attribute))
-                    .map(|a| a.required)
+                    .and_then(|o| o.to_metadata_arc())
+                    .and_then(|m| {
+                        m.attributes
+                            .iter()
+                            .find(|a| &a.name == attribute)
+                            .map(|a| a.required)
+                    })
                     .unwrap_or(false);
                 if let Some(project) = self.project.as_mut() {
                     result = editor::set_preserved_attribute_required(
@@ -4958,11 +4993,11 @@ impl App {
                     .project
                     .as_ref()
                     .and_then(|p| p.model.preserved_object(name))
-                    .and_then(|o| o.to_metadata())
+                    .and_then(|o| o.to_metadata_arc())
                     .map(|m| {
                         m.tabular_sections
-                            .into_iter()
-                            .map(|s| s.name)
+                            .iter()
+                            .map(|s| s.name.clone())
                             .collect()
                     })
                     .unwrap_or_default();
@@ -5002,13 +5037,19 @@ impl App {
                     .project
                     .as_ref()
                     .and_then(|p| p.model.preserved_object(object))
-                    .and_then(|o| o.to_metadata())
+                    .and_then(|o| o.to_metadata_arc())
                     .and_then(|m| {
                         m.tabular_sections
-                            .into_iter()
+                            .iter()
                             .find(|s| &s.name == section)
+                            .cloned()
                     })
-                    .map(|s| s.attributes.into_iter().map(|a| a.name).collect())
+                    .map(|s| {
+                        s.attributes
+                            .into_iter()
+                            .map(|a| a.name)
+                            .collect()
+                    })
                     .unwrap_or_default();
                 let attr_name = unique_name("Реквизит", &existing);
                 if let Some(project) = self.project.as_mut() {
@@ -5060,11 +5101,12 @@ impl App {
                     .project
                     .as_ref()
                     .and_then(|p| p.model.preserved_object(object))
-                    .and_then(|o| o.to_metadata())
+                    .and_then(|o| o.to_metadata_arc())
                     .and_then(|m| {
                         m.tabular_sections
-                            .into_iter()
+                            .iter()
                             .find(|s| &s.name == section)
+                            .cloned()
                     })
                     .and_then(|ts| ts.attributes.into_iter().find(|a| &a.name == attribute))
                     .map(|a| a.required)
@@ -5111,8 +5153,8 @@ impl App {
                     .project
                     .as_ref()
                     .and_then(|p| p.model.preserved_object(name))
-                    .and_then(|o| o.to_metadata())
-                    .map(|m| m.forms.into_iter().map(|f| f.name).collect())
+                    .and_then(|o| o.to_metadata_arc())
+                    .map(|m| m.forms.iter().map(|f| f.name.clone()).collect())
                     .unwrap_or_default();
                 let form_name = unique_name("Форма", &existing);
                 if let Some(project) = self.project.as_mut() {
@@ -5146,8 +5188,13 @@ impl App {
                     .project
                     .as_ref()
                     .and_then(|p| p.model.preserved_object(object))
-                    .and_then(|o| o.to_metadata())
-                    .and_then(|m| m.forms.into_iter().find(|f| &f.name == form))
+                    .and_then(|o| o.to_metadata_arc())
+                    .and_then(|m| {
+                        m.forms
+                            .iter()
+                            .find(|f| &f.name == form)
+                            .cloned()
+                    })
                     .and_then(|f| f.layout)
                     .map(|l| l.elements.into_iter().map(|e| e.name).collect())
                     .unwrap_or_default();
@@ -5319,6 +5366,9 @@ impl App {
             .map(|r| r.label.clone())
             .unwrap_or_default();
         let lines = self.designer_props_lines(&pkey);
+        // Hit data for fields/modules is only needed when the pointer is over
+        // the panel: avoids cloning the whole module source on every frame.
+        let interactive = pointer.map(|pt| props_rect.contains(pt)).unwrap_or(false);
         p.rect_filled(props_rect, 0.0, egui::Color32::WHITE);
         let hdr = egui::Rect::from_min_size(props_rect.min, egui::vec2(props_rect.width(), 21.0));
         p.rect_filled(hdr, 0.0, egui::Color32::from_rgb(0xCC, 0xCC, 0xCC));
@@ -5419,7 +5469,9 @@ impl App {
                             value.as_str()
                         };
                         draw_prop_input(&bp, input, shown, focused);
+                        if interactive {
                         hit.fields.push((input, *field, value.clone()));
+                    }
                     }
                     PLine::Module {
                         field,
@@ -5446,7 +5498,9 @@ impl App {
                             source.as_str()
                         };
                         draw_prop_module(&bp, boxr, shown, focused);
-                        hit.fields.push((boxr, *field, source.clone()));
+                        if interactive {
+                            hit.fields.push((boxr, *field, source.clone()));
+                        }
                     }
                     PLine::Type { label, value } => {
                         text(&bp, body.left() + 6.0, ly + 3.0, label, 13.0, pair_label);
@@ -7192,6 +7246,8 @@ impl App {
         let mut find_key = false;
         let mut undo_key = false;
         let mut redo_key = false;
+        let mut run_enterprise = false;
+        let mut help_key = false;
         ctx.input(|i| {
             for ev in &i.events {
                 match ev {
@@ -7248,6 +7304,16 @@ impl App {
                             cancel = true;
                         }
                     }
+                    egui::Event::Key {
+                        key: egui::Key::F5,
+                        pressed: true,
+                        ..
+                    } if !editing && !dialog_open => run_enterprise = true,
+                    egui::Event::Key {
+                        key: egui::Key::F1,
+                        pressed: true,
+                        ..
+                    } => help_key = true,
                     egui::Event::Key {
                         key,
                         pressed: true,
@@ -7330,6 +7396,12 @@ impl App {
             }
             if save {
                 self.do_file_action(FileAction::Save, now);
+            }
+            if help_key {
+                self.designer_help = true;
+            }
+            if run_enterprise && self.path_dialog.is_none() && self.designer_delete.is_none() {
+                self.launch_enterprise(now);
             }
         }
     }
@@ -7914,7 +7986,7 @@ impl App {
         links
     }
 
-    fn draw_doc_list(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, pointer: Option<egui::Pos2>, clicked: bool, dbl_clicked: bool, now: f64) {
+    fn draw_doc_list(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, bottom: f32, pointer: Option<egui::Pos2>, clicked: bool, dbl_clicked: bool, now: f64) {
         let x = base.x;
         let top = base.y + CONTENT_Y;
         let title = self
@@ -7965,53 +8037,88 @@ impl App {
 
         let visible = self.doc_search_matches();
         let doc_rows = self.doc_rows();
-        for (vi, &ri) in visible.iter().enumerate() {
-            let ry = ty + 28.0 + 4.0 + (vi as f32) * 29.0;
+        // Virtualized rows with a scroll offset: only rows in the viewport
+        // are drawn.
+        let visible_top = ty + 28.0 + 4.0;
+        let view_bottom = (bottom - 6.0).max(visible_top + 29.0);
+        let view_h = view_bottom - visible_top;
+        let content_h = visible.len() as f32 * 29.0;
+        let max_scroll = (content_h - view_h).max(0.0);
+        if let Some(pt) = pointer {
+            if pt.x >= x && pt.x < x + w && pt.y >= ty && pt.y < view_bottom {
+                let dy = p.ctx().input(|i| i.smooth_scroll_delta.y);
+                if dy != 0.0 {
+                    self.list_scroll -= dy;
+                }
+            }
+        }
+        self.list_scroll = self.list_scroll.clamp(0.0, max_scroll);
+        let first = (self.list_scroll / 29.0).floor().max(0.0) as usize;
+        let shown_count = (view_h / 29.0).ceil() as usize + 1;
+        let last = (first + shown_count).min(visible.len());
+        let table_clip = egui::Rect::from_min_max(
+            egui::pos2(x, visible_top),
+            egui::pos2(x + w - 16.0, view_bottom),
+        );
+        let tp = p.with_clip_rect(table_clip);
+        for vi in first..last {
+            let ri = visible[vi];
+            let ry = visible_top + (vi as f32) * 29.0 - self.list_scroll;
             if ri == self.doc_sel {
-                let date_cell = egui::Rect::from_min_size(egui::pos2(x + 1.0, ry - 2.0), egui::vec2(date_w - 1.0, 29.0));
-                p.rect_filled(date_cell, 0.0, SEL_DATE);
-                p.rect_filled(
-                    egui::Rect::from_min_size(egui::pos2(x + date_w, ry - 2.0), egui::vec2(w - date_w - 1.0, 29.0)),
+                let date_cell = egui::Rect::from_min_size(egui::pos2(x + 1.0, ry), egui::vec2(date_w - 1.0, 29.0));
+                tp.rect_filled(date_cell, 0.0, SEL_DATE);
+                tp.rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(x + date_w, ry), egui::vec2(w - date_w - 1.0, 29.0)),
                     0.0, SEL_FILL,
                 );
                 // focused Дата cell border #FACC1F (top/right/bottom edges)
                 let bc = egui::Color32::from_rgb(0xFA, 0xCC, 0x1F);
-                p.line_segment([date_cell.left_top(), date_cell.right_top()], egui::Stroke::new(1.0, bc));
-                p.line_segment([date_cell.right_top(), date_cell.right_bottom()], egui::Stroke::new(1.0, bc));
-                p.line_segment([date_cell.left_bottom(), date_cell.right_bottom()], egui::Stroke::new(1.0, bc));
+                tp.line_segment([date_cell.left_top(), date_cell.right_top()], egui::Stroke::new(1.0, bc));
+                tp.line_segment([date_cell.right_top(), date_cell.right_bottom()], egui::Stroke::new(1.0, bc));
+                tp.line_segment([date_cell.left_bottom(), date_cell.right_bottom()], egui::Stroke::new(1.0, bc));
             } else {
                 let zebra = if vi % 2 == 0 {
                     egui::Color32::WHITE
                 } else {
                     egui::Color32::from_rgb(0xFA, 0xFA, 0xFA)
                 };
-                p.rect_filled(
-                    egui::Rect::from_min_size(egui::pos2(x, ry - 2.0), egui::vec2(w, 29.0)),
+                tp.rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(x, ry), egui::vec2(w, 29.0)),
                     0.0, zebra,
                 );
             }
             let row = doc_rows.get(ri).cloned().unwrap_or_default();
             // doc icon (drawn, measured geometry)
-            let icon = egui::Rect::from_min_size(egui::pos2(x + 10.0, ry + 1.0), egui::vec2(16.0, 14.0));
-            p.rect_filled(icon, 0.0, egui::Color32::WHITE);
-            p.rect_stroke(icon, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(0x9D, 0xA9, 0xB3)), egui::StrokeKind::Inside);
+            let icon = egui::Rect::from_min_size(egui::pos2(x + 10.0, ry + 3.0), egui::vec2(16.0, 14.0));
+            tp.rect_filled(icon, 0.0, egui::Color32::WHITE);
+            tp.rect_stroke(icon, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(0x9D, 0xA9, 0xB3)), egui::StrokeKind::Inside);
             if row.posted {
-                p.line_segment(
+                tp.line_segment(
                     [egui::pos2(icon.right() - 1.0, icon.bottom() - 2.0), egui::pos2(icon.right() + 2.0, icon.bottom() + 1.0)],
                     egui::Stroke::new(2.0, GREEN),
                 );
-                p.line_segment(
+                tp.line_segment(
                     [egui::pos2(icon.right() + 2.0, icon.bottom() + 1.0), egui::pos2(icon.right() + 7.0, icon.bottom() - 5.0)],
                     egui::Stroke::new(2.0, GREEN),
                 );
             }
-            text(p, x + 36.0, ry, &row.date, 13.0, egui::Color32::BLACK);
-            text(p, x + date_w + 10.0, ry, &row.number, 13.0, egui::Color32::BLACK);
+            text(&tp, x + 36.0, ry + 2.0, &row.date, 13.0, egui::Color32::BLACK);
+            text(&tp, x + date_w + 10.0, ry + 2.0, &row.number, 13.0, egui::Color32::BLACK);
             // separator
-            p.line_segment(
+            tp.line_segment(
                 [egui::pos2(x + 1.0, ry + 28.0), egui::pos2(x + w - 1.0, ry + 28.0)],
                 egui::Stroke::new(1.0, egui::Color32::from_rgb(0xE6, 0xE6, 0xE6)),
             );
+        }
+        // vertical scrollbar in the right gutter
+        let sb_x = x + w - 15.0;
+        let track = egui::Rect::from_min_size(egui::pos2(sb_x, visible_top), egui::vec2(13.0, view_h));
+        p.rect_filled(track, 0.0, egui::Color32::from_rgb(0xF0, 0xF0, 0xF0));
+        if max_scroll > 0.0 && content_h > 0.0 {
+            let thumb_h = (view_h * view_h / content_h).clamp(24.0, view_h);
+            let thumb_y = visible_top + (self.list_scroll / max_scroll) * (view_h - thumb_h);
+            let thumb = egui::Rect::from_min_size(egui::pos2(sb_x + 2.0, thumb_y), egui::vec2(9.0, thumb_h));
+            p.rect_filled(thumb, egui::CornerRadius::same(2), egui::Color32::from_rgb(0xC2, 0xC2, 0xC2));
         }
 
         if clicked {
@@ -8056,7 +8163,11 @@ impl App {
                     }
                     return;
                 }
-                let vidx = ((pos.y - (ty + 28.0 + 4.0)) / 29.0).floor() as i32;
+                let vidx = if pos.y >= visible_top && pos.y < view_bottom {
+                    ((pos.y - visible_top + self.list_scroll) / 29.0).floor() as i32
+                } else {
+                    -1
+                };
                 if vidx >= 0 && (vidx as usize) < visible.len() {
                     let idx = visible[vidx as usize] as i32;
                     let dbl = dbl_clicked || (idx == self.last_row && (now - self.last_click) < 1.0);
@@ -9070,7 +9181,7 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
         }
     }
 
-    fn draw_catalog_list(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, pointer: Option<egui::Pos2>, clicked: bool, dbl_clicked: bool, now: f64) {
+    fn draw_catalog_list(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, bottom: f32, pointer: Option<egui::Pos2>, clicked: bool, dbl_clicked: bool, now: f64) {
         let x = base.x;
         let top = base.y + CONTENT_Y;
         form_header(p, x, top, w, &self.session.title());
@@ -9106,25 +9217,61 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
         text(p, x + 8.0, ty + 6.0, "Наименование", 13.0, egui::Color32::BLACK);
         text(p, x + w - 148.0, ty + 5.0, "↓", 13.0, egui::Color32::BLACK);
         text(p, x + w - 118.0, ty + 6.0, "Код", 13.0, egui::Color32::BLACK);
-        let catalog_rows = self.catalog_rows();
-        for (i, (name, code)) in catalog_rows.iter().enumerate() {
-            let ry = ty + 28.0 + 4.0 + (i as f32) * 28.0;
-            if i == self.cat_sel {
-                // measured live agent-a: name part SEL_DATE #FDE68F, code part SEL_FILL #FEF2C7 (boundary approx w-128)
-                p.rect_filled(
-                    egui::Rect::from_min_max(egui::pos2(x + 1.0, ry - 2.0), egui::pos2(x + w - 128.0, ry - 2.0 + 28.0)),
-                    0.0, SEL_DATE,
-                );
-                p.rect_filled(
-                    egui::Rect::from_min_max(egui::pos2(x + w - 128.0, ry - 2.0), egui::pos2(x + w - 1.0, ry - 2.0 + 28.0)),
-                    0.0, SEL_FILL,
-                );
+        // Virtualized table: a real catalog can hold tens of thousands of
+        // items, so only rows intersecting the viewport are drawn and shaped.
+        let visible_top = ty + 28.0 + 2.0;
+        let view_bottom = (bottom - 6.0).max(visible_top + 28.0);
+        let total = self.session.list.as_ref().map(|l| l.rows.len()).unwrap_or(0);
+        let content_h = total as f32 * 28.0;
+        let view_h = view_bottom - visible_top;
+        let max_scroll = (content_h - view_h).max(0.0);
+        if let Some(pt) = pointer {
+            if pt.x >= x && pt.x < x + w && pt.y >= visible_top && pt.y < view_bottom {
+                let dy = p.ctx().input(|i| i.smooth_scroll_delta.y);
+                if dy != 0.0 {
+                    self.list_scroll -= dy;
+                }
             }
-            let icon = egui::Rect::from_min_size(egui::pos2(x + 10.0, ry + 1.0), egui::vec2(12.0, 14.0));
-            p.rect_filled(icon, 0.0, egui::Color32::WHITE);
-            p.rect_stroke(icon, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(0x9D, 0xA9, 0xB3)), egui::StrokeKind::Inside);
-            text(p, x + 36.0, ry, name, 13.0, egui::Color32::BLACK);
-            text(p, x + w - 118.0, ry, code, 13.0, egui::Color32::BLACK);
+        }
+        self.list_scroll = self.list_scroll.clamp(0.0, max_scroll);
+        let first = (self.list_scroll / 28.0).floor().max(0.0) as usize;
+        let visible_count = (view_h / 28.0).ceil() as usize + 1;
+        let last = (first + visible_count).min(total);
+        let table_clip = egui::Rect::from_min_max(
+            egui::pos2(x, visible_top),
+            egui::pos2(x + w - 16.0, view_bottom),
+        );
+        let tp = p.with_clip_rect(table_clip);
+        if let Some(list) = self.session.list.as_ref() {
+            for i in first..last {
+                let row = &list.rows[i];
+                let ry = visible_top + (i as f32) * 28.0 - self.list_scroll;
+                if i == self.cat_sel {
+                    tp.rect_filled(
+                        egui::Rect::from_min_max(egui::pos2(x + 1.0, ry), egui::pos2(x + w - 128.0, ry + 28.0)),
+                        0.0, SEL_DATE,
+                    );
+                    tp.rect_filled(
+                        egui::Rect::from_min_max(egui::pos2(x + w - 128.0, ry), egui::pos2(x + w - 1.0, ry + 28.0)),
+                        0.0, SEL_FILL,
+                    );
+                }
+                let icon = egui::Rect::from_min_size(egui::pos2(x + 10.0, ry + 3.0), egui::vec2(12.0, 14.0));
+                tp.rect_filled(icon, 0.0, egui::Color32::WHITE);
+                tp.rect_stroke(icon, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(0x9D, 0xA9, 0xB3)), egui::StrokeKind::Inside);
+                text(&tp, x + 36.0, ry + 2.0, &row.description, 13.0, egui::Color32::BLACK);
+                text(&tp, x + w - 118.0, ry + 2.0, &row.key, 13.0, egui::Color32::BLACK);
+            }
+        }
+        // vertical scrollbar in the right gutter
+        let sb_x = x + w - 15.0;
+        let track = egui::Rect::from_min_size(egui::pos2(sb_x, visible_top), egui::vec2(13.0, view_h));
+        p.rect_filled(track, 0.0, egui::Color32::from_rgb(0xF0, 0xF0, 0xF0));
+        if max_scroll > 0.0 && content_h > 0.0 {
+            let thumb_h = (view_h * view_h / content_h).clamp(24.0, view_h);
+            let thumb_y = visible_top + (self.list_scroll / max_scroll) * (view_h - thumb_h);
+            let thumb = egui::Rect::from_min_size(egui::pos2(sb_x + 2.0, thumb_y), egui::vec2(9.0, thumb_h));
+            p.rect_filled(thumb, egui::CornerRadius::same(2), egui::Color32::from_rgb(0xC2, 0xC2, 0xC2));
         }
         if self.del_confirm {
             return;
@@ -9138,20 +9285,28 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
                     self.editing = false;
                     return;
                 }
-                let rows = self.catalog_rows();
-                let idx = ((pos.y - (ty + 28.0 + 4.0)) / 28.0).floor() as i32;
-                if idx >= 0 && (idx as usize) < rows.len() {
-                    let dbl = dbl_clicked || (idx as usize == self.cat_sel && (now - self.last_click) < 1.0 && self.last_row == idx);
-                    self.last_click = now;
-                    self.last_row = idx;
-                    self.cat_sel = idx as usize;
-                    if dbl {
-                        let (name, code) = rows[idx as usize].clone();
-                        self.begin_catalog_gui(Some(&code));
-                        self.field_focus = 3;
-                        self.field_buf = name;
-                        self.editing = false;
-                        self.picker_open = false;
+                if pos.y >= visible_top && pos.y < view_bottom {
+                    let idx = ((pos.y - visible_top + self.list_scroll) / 28.0).floor() as i32;
+                    let total_now = self.session.list.as_ref().map(|l| l.rows.len()).unwrap_or(0);
+                    if idx >= 0 && (idx as usize) < total_now {
+                        let dbl = dbl_clicked || (idx as usize == self.cat_sel && (now - self.last_click) < 1.0 && self.last_row == idx);
+                        self.last_click = now;
+                        self.last_row = idx;
+                        self.cat_sel = idx as usize;
+                        if dbl {
+                            let (name, code) = self
+                                .session
+                                .list
+                                .as_ref()
+                                .and_then(|l| l.rows.get(idx as usize))
+                                .map(|r| (r.description.clone(), r.key.clone()))
+                                .unwrap_or_default();
+                            self.begin_catalog_gui(Some(&code));
+                            self.field_focus = 3;
+                            self.field_buf = name;
+                            self.editing = false;
+                            self.picker_open = false;
+                        }
                     }
                 }
             }
@@ -9290,6 +9445,12 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
     /// Whether the open item belongs to the measured demo pair (the specialized
     /// docItem/catalogItem drawing).
     fn is_demo_item(&self, kind: ObjectKind) -> bool {
+        // The measured demo forms are only used by the built-in demo
+        // configuration; a real base with a catalog «Номенклатура» or a
+        // document «Заказы» must get the generic metadata-driven form.
+        if self.session.db.config.objects.len() > 10 {
+            return false;
+        }
         self.session
             .item
             .as_ref()
@@ -9307,6 +9468,7 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
         p: &egui::Painter,
         base: egui::Pos2,
         w: f32,
+        bottom: f32,
         pointer: Option<egui::Pos2>,
         clicked: bool,
         _now: f64,
@@ -9354,15 +9516,40 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
                 );
             }
         }
-        let mut row_rects: Vec<(egui::Rect, usize)> = Vec::new();
-        for (vi, &ri) in indices.iter().enumerate() {
-            let ry = ty + 28.0 + (vi as f32) * 28.0;
+        // Virtualized rows: information registers hold 100k+ records, so only
+        // rows intersecting the viewport are converted to strings and drawn.
+        let rows_top = ty + 28.0;
+        let view_bottom = (bottom - 6.0).max(rows_top + 28.0);
+        let view_h = view_bottom - rows_top;
+        let content_h = indices.len() as f32 * 28.0;
+        let max_scroll = (content_h - view_h).max(0.0);
+        if let Some(pt) = pointer {
+            if pt.x >= x && pt.x < x + w && pt.y >= ty && pt.y < view_bottom {
+                let dy = p.ctx().input(|i| i.smooth_scroll_delta.y);
+                if dy != 0.0 {
+                    self.list_scroll -= dy;
+                }
+            }
+        }
+        self.list_scroll = self.list_scroll.clamp(0.0, max_scroll);
+        let first = (self.list_scroll / 28.0).floor().max(0.0) as usize;
+        let shown_count = (view_h / 28.0).ceil() as usize + 1;
+        let last = (first + shown_count).min(indices.len());
+        let table_clip = egui::Rect::from_min_max(
+            egui::pos2(x, rows_top),
+            egui::pos2(x + w - 16.0, view_bottom),
+        );
+        let tp = p.with_clip_rect(table_clip);
+        let mut hit_rows: Vec<(f32, usize)> = Vec::new();
+        for vi in first..last {
+            let ri = indices[vi];
+            let ry = rows_top + (vi as f32) * 28.0 - self.list_scroll;
+            hit_rows.push((ry, ri));
             let rr = egui::Rect::from_min_size(egui::pos2(x, ry), egui::vec2(w, 28.0));
-            row_rects.push((rr, ri));
             if reg.list.selected == Some(ri) {
-                p.rect_filled(rr, 0.0, SEL_FILL);
+                tp.rect_filled(rr, 0.0, SEL_FILL);
             } else if vi % 2 == 1 {
-                p.rect_filled(rr, 0.0, egui::Color32::from_rgb(0xFA, 0xFA, 0xFA));
+                tp.rect_filled(rr, 0.0, egui::Color32::from_rgb(0xFA, 0xFA, 0xFA));
             }
             let Some(row) = reg.list.rows.get(ri) else {
                 continue;
@@ -9374,7 +9561,7 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
                     .map(|v| v.to_1c_string())
                     .unwrap_or_default();
                 text(
-                    p,
+                    &tp,
                     x + (ci as f32) * col_w + 8.0,
                     ry + 5.0,
                     &value,
@@ -9382,30 +9569,34 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
                     egui::Color32::BLACK,
                 );
             }
-            p.line_segment(
+            tp.line_segment(
                 [egui::pos2(x + 1.0, ry + 27.0), egui::pos2(x + w - 1.0, ry + 27.0)],
                 egui::Stroke::new(1.0, egui::Color32::from_rgb(0xE6, 0xE6, 0xE6)),
             );
         }
-        let table_bottom = ty + 28.0 + (indices.len() as f32) * 28.0;
-        p.rect_stroke(
-            egui::Rect::from_min_max(egui::pos2(x, ty), egui::pos2(x + w, table_bottom)),
-            0.0,
-            egui::Stroke::new(1.0, BTN_BORDER_A0),
-            egui::StrokeKind::Inside,
-        );
+        let sb_x = x + w - 15.0;
+        let track = egui::Rect::from_min_size(egui::pos2(sb_x, rows_top), egui::vec2(13.0, view_h));
+        p.rect_filled(track, 0.0, egui::Color32::from_rgb(0xF0, 0xF0, 0xF0));
+        if max_scroll > 0.0 && content_h > 0.0 {
+            let thumb_h = (view_h * view_h / content_h).clamp(24.0, view_h);
+            let thumb_y = rows_top + (self.list_scroll / max_scroll) * (view_h - thumb_h);
+            let thumb = egui::Rect::from_min_size(egui::pos2(sb_x + 2.0, thumb_y), egui::vec2(9.0, thumb_h));
+            p.rect_filled(thumb, egui::CornerRadius::same(2), egui::Color32::from_rgb(0xC2, 0xC2, 0xC2));
+        }
         if clicked {
             if let Some(pos) = pointer {
                 if back.contains(pos) {
                     self.register_list = None;
                     return;
                 }
-                for (rr, ri) in &row_rects {
-                    if rr.contains(pos) {
-                        if let Some(reg) = self.register_list.as_mut() {
-                            reg.list.select(*ri);
+                if pos.y >= rows_top && pos.y < view_bottom {
+                    for (ry, ri) in &hit_rows {
+                        if pos.y >= *ry && pos.y < *ry + 28.0 {
+                            if let Some(reg) = self.register_list.as_mut() {
+                                reg.list.select(*ri);
+                            }
+                            break;
                         }
-                        break;
                     }
                 }
             }
@@ -10612,6 +10803,7 @@ impl eframe::App for App {
                 if tab0.contains(pos) {
                     self.session.go_home();
                     self.register_list = None;
+                    self.list_scroll = 0.0;
                     self.editing = false;
                     self.picker_open = false;
                     self.close_confirm = false;
@@ -10642,7 +10834,7 @@ impl eframe::App for App {
         // content form: an open register list wins, then an item form, then the
         // forms runtime list screens (registers are read-only).
         if self.register_list.is_some() {
-            self.draw_register_list(&p, egui::pos2(x, y), w, pointer, clicked && !handled, now);
+            self.draw_register_list(&p, egui::pos2(x, y), w, rect.bottom(), pointer, clicked && !handled, now);
         } else if self.session.item.is_some() {
             match self.session.kind().to_string().as_str() {
                 "docItem" => {
@@ -10663,8 +10855,8 @@ impl eframe::App for App {
             }
         } else if let Some((_, list_kind)) = self.current_list_object() {
             match list_screen(&list_kind) {
-                ListScreen::Documents => self.draw_doc_list(&p, egui::pos2(x, y), w, pointer, clicked && !handled, dbl_clicked, now),
-                ListScreen::Catalogs => self.draw_catalog_list(&p, egui::pos2(x, y), w, pointer, clicked && !handled, dbl_clicked, now),
+                ListScreen::Documents => self.draw_doc_list(&p, egui::pos2(x, y), w, rect.bottom(), pointer, clicked && !handled, dbl_clicked, now),
+                ListScreen::Catalogs => self.draw_catalog_list(&p, egui::pos2(x, y), w, rect.bottom(), pointer, clicked && !handled, dbl_clicked, now),
                 ListScreen::Registers => {}
             }
         }
