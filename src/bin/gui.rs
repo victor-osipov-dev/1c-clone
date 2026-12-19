@@ -1740,6 +1740,8 @@ struct App {
     debug_status: String,
     debug_locals: String,
     debug_result: String,
+    /// Messages panel (F4) showing the event log.
+    messages_window_open: bool,
 }
 
 impl Default for App {
@@ -1892,6 +1894,7 @@ impl Default for App {
             debug_status: "Не запущен".to_string(),
             debug_locals: String::new(),
             debug_result: String::new(),
+            messages_window_open: false,
         };
         // Optional startup project: CLONE1C_PROJECT=<path> opens a saved
         // configurator project (designer mode only).
@@ -7280,6 +7283,56 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
         self.debug_window_open = open;
     }
 
+    /// Overlay window with recent event-log messages (toggled with F4).
+    fn draw_messages_window(&mut self, ctx: &egui::Context) {
+        if !self.messages_window_open {
+            return;
+        }
+        let rows: Vec<String> = self
+            .session
+            .db
+            .event_log
+            .recent(200)
+            .into_iter()
+            .rev()
+            .map(|e| {
+                let mut line = format!("{} [{}] {}", e.date, e.level.as_str(), e.event);
+                if !e.metadata.is_empty() {
+                    line.push(' ');
+                    line.push_str(&e.metadata);
+                }
+                if !e.data.is_empty() {
+                    line.push(' ');
+                    line.push_str(&e.data);
+                }
+                if !e.comment.is_empty() {
+                    line.push_str(" — ");
+                    line.push_str(&e.comment);
+                }
+                line
+            })
+            .collect();
+        let mut open = self.messages_window_open;
+        egui::Window::new("Сообщения")
+            .open(&mut open)
+            .default_width(560.0)
+            .show(ctx, |ui| {
+                ui.label(format!("Записей журнала: {}", rows.len()));
+                egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                    if rows.is_empty() {
+                        ui.label("Журнал событий пуст");
+                    }
+                    for row in &rows {
+                        ui.label(row);
+                    }
+                });
+                if ui.button("Очистить").clicked() {
+                    self.session.db.event_log.clear();
+                }
+            });
+        self.messages_window_open = open;
+    }
+
     /// Overlay window of the visual query constructor (toggled with F2).
     fn draw_query_constructor(&mut self, ctx: &egui::Context) {
         if !self.query_window_open {
@@ -7876,6 +7929,9 @@ impl eframe::App for App {
         if ctx.input(|i| i.key_pressed(egui::Key::F3)) {
             self.debug_window_open = !self.debug_window_open;
         }
+        if ctx.input(|i| i.key_pressed(egui::Key::F4)) {
+            self.messages_window_open = !self.messages_window_open;
+        }
         // "Еще" menu is a modal overlay: while open, underlying clicks are
         // suppressed and the wheel scrolls the menu content instead.
         let menu_open = self.menu.is_some();
@@ -7924,6 +7980,7 @@ impl eframe::App for App {
 
         self.draw_query_constructor(&ctx);
         self.draw_debug_window(&ctx);
+        self.draw_messages_window(&ctx);
         if self.mode_designer {
             self.draw_designer(&p, rect, &ctx, pointer, clicked, now);
             return;
