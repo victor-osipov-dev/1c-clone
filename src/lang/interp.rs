@@ -374,11 +374,22 @@ impl Interp {
         self.debug_hook = Some(Box::new(hook));
     }
 
+    /// Evaluates a conditional-breakpoint expression in the current frame.
+    fn eval_debug_condition(&mut self, text: &str) -> bool {
+        let Ok(expr) = crate::lang::parse_expression(text) else {
+            return true;
+        };
+        match self.eval(&expr) {
+            Ok(value) => value.truthy(),
+            Err(_) => true,
+        }
+    }
+
     fn debug_statement(&mut self, line: usize) -> Result<(), LangError> {
         let Some(mut debugger) = self.debugger.take() else {
             return Ok(());
         };
-        let paused = debugger.on_statement(line, |_| true);
+        let paused = debugger.on_statement(line, |text| self.eval_debug_condition(text));
         if paused {
             if let Some(hook) = self.debug_hook.as_mut() {
                 let locals = self.frames.last().cloned().unwrap_or_default();
@@ -3989,6 +4000,28 @@ mod tests {
         });
         interp.run(&module).unwrap();
         assert_eq!(*hits.borrow(), vec![3, 4]);
+    }
+
+    #[test]
+    fn debugger_respects_conditional_breakpoints() {
+        use crate::lang::debug::{DebugCommand, Debugger};
+        let source = "Перем А;\r\nА = 1;\r\nА = А + 1;\r\nА = А + 1;\r\n";
+        let module = crate::lang::parse_module(source).unwrap();
+        let mut debugger = Debugger::new();
+        debugger.set_breakpoint(3, Some("А = 2".into()));
+        debugger.set_breakpoint(4, Some("А = 2".into()));
+        let hits = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let recorded = hits.clone();
+        let mut interp = Interp::new();
+        interp.set_debugger(debugger);
+        interp.set_debug_hook(move |debugger, _locals| {
+            let line = debugger.paused().unwrap().position.line;
+            recorded.borrow_mut().push(line);
+            debugger.command(DebugCommand::Continue);
+        });
+        interp.run(&module).unwrap();
+        // At line 3 A=1 (condition false); at line 4 A=2 (condition true).
+        assert_eq!(*hits.borrow(), vec![4]);
     }
 
     #[test]

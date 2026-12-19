@@ -26,7 +26,7 @@ pub use interp::{
     LangError, RunResult,
 };
 pub use lexer::{tokenize, Kw, Token};
-pub use parser::parse_module;
+pub use parser::{parse_expression, parse_module};
 pub use check::{
     check_configuration, check_contexts, check_module, check_object_module, enclosing_handler,
     is_valid_module, procedure_contexts, ContextIssue, Diagnostic, ModuleDiagnostic,

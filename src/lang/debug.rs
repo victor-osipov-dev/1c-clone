@@ -290,7 +290,7 @@ impl Debugger {
     pub fn on_statement(
         &mut self,
         line: usize,
-        condition: impl Fn(&str) -> bool,
+        mut condition: impl FnMut(&str) -> bool,
     ) -> bool {
         if self.stopped {
             return true;

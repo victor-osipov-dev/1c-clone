@@ -696,6 +696,13 @@ pub fn parse_module(src: &str) -> Result<Module, String> {
     p.parse_module()
 }
 
+/// Parses a single 1C expression (used for conditional breakpoints).
+pub fn parse_expression(src: &str) -> Result<Expr, String> {
+    let tokens = tokenize(src).map_err(|(m, l, c)| format!("{}:{}: {}", l, c, m))?;
+    let mut p = Parser::new(tokens);
+    p.parse_expr()
+}
+
 /// Maps routine declaration lines to the compilation directive above them.
 fn directive_map(src: &str) -> BTreeMap<usize, RoutineDirective> {
     let mut map = BTreeMap::new();
