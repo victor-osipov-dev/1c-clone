@@ -270,6 +270,55 @@ impl ExtensionManager {
         }
         Ok(result)
     }
+
+    /// Applies the extensions to a live [`crate::core::Db`]: updates
+    /// `db.config`, initialises stores for added catalogs/documents/registers/
+    /// constants/enumerations and updates attached document modules. Existing
+    /// data is preserved.
+    pub fn apply_to_db(&self, db: &mut crate::core::Db) -> Result<(), ExtensionError> {
+        let old = db.config.clone();
+        let applied = self.apply(&old)?;
+        for object in &applied.objects {
+            match object.kind {
+                crate::meta::ObjectKind::Catalog => {
+                    db.catalogs.entry(object.name.clone()).or_default();
+                }
+                crate::meta::ObjectKind::Document => {
+                    db.documents.entry(object.name.clone()).or_default();
+                    let previous = old
+                        .object(&object.name)
+                        .map(|o| o.module.as_str())
+                        .unwrap_or("");
+                    if previous != object.module {
+                        if object.module.trim().is_empty() {
+                            db.clear_document_module(&object.name);
+                        } else {
+                            db.set_document_module(&object.name, &object.module);
+                        }
+                    }
+                }
+                crate::meta::ObjectKind::AccumulationRegister => {
+                    db.registers.entry(object.name.clone()).or_default();
+                }
+                crate::meta::ObjectKind::InformationRegister => {
+                    db.information_registers
+                        .entry(object.name.clone())
+                        .or_default();
+                }
+                crate::meta::ObjectKind::Enumeration => {
+                    db.enumerations.entry(object.name.clone()).or_default();
+                }
+                crate::meta::ObjectKind::Constant => {
+                    db.constants
+                        .entry(object.name.clone())
+                        .or_insert(crate::core::Value::Undefined);
+                }
+                _ => {}
+            }
+        }
+        db.config = applied;
+        Ok(())
+    }
 }
 
 fn apply_change(
@@ -847,6 +896,41 @@ mod tests {
         // The base configuration is untouched.
         assert!(base.object("МР_Валюты").is_none());
         assert_eq!(base.object("Номенклатура").unwrap().synonym, "Номенклатура");
+    }
+
+    #[test]
+    fn applies_extension_to_live_db_preserving_data() {
+        let base = demo_configuration();
+        let doc_name = base
+            .objects
+            .iter()
+            .find(|o| o.kind == super::super::ObjectKind::Document)
+            .unwrap()
+            .name
+            .clone();
+        let mut db = crate::core::Db::new(base.clone());
+        let _ = db.create_catalog_item("Номенклатура", "001", "Существующий товар");
+        db.set_document_module(&doc_name, "Процедура СтарыйМодуль()\nКонецПроцедуры");
+
+        let mut extension = ConfigurationExtension::new("Живое", ExtensionPurpose::Addon)
+            .with_prefix("Ж_");
+        extension.add_object(new_catalog("Ж_Валюты"));
+        extension.change_object(
+            ObjectChange::new(&doc_name).with_module("Процедура НовыйМодуль()\nКонецПроцедуры"),
+        );
+        let mut manager = ExtensionManager::new();
+        manager.add_extension(extension).unwrap();
+        manager.apply_to_db(&mut db).expect("apply to db");
+
+        assert!(db.config.object("Ж_Валюты").is_some());
+        assert!(db.catalogs.contains_key("Ж_Валюты"));
+        assert!(db.documents.contains_key(&doc_name));
+        assert_eq!(
+            db.document_module(&doc_name),
+            Some("Процедура НовыйМодуль()\nКонецПроцедуры")
+        );
+        let item = db.catalog_item("Номенклатура", "001").expect("existing item kept");
+        assert_eq!(item.description, "Существующий товар");
     }
 
     #[test]
