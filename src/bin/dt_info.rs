@@ -153,6 +153,20 @@ fn main() {
                         document_tabular_rows,
                         plan_tabular_sections
                     );
+                    if let Some((enum_name, values)) = db
+                        .enumerations
+                        .iter()
+                        .find(|(_, values)| !values.is_empty())
+                    {
+                        if let Some(Value::Ref(first)) = values.first() {
+                            println!(
+                                "  enum sample {}: {} values, first key {}",
+                                enum_name,
+                                values.len(),
+                                first.key
+                            );
+                        }
+                    }
                     catalogs.sort_by_key(|c| std::cmp::Reverse(c.0));
                     for (count, name) in catalogs.iter().take(10) {
                         println!("  {:>6} items  {}", count, name);

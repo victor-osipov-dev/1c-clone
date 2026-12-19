@@ -1865,8 +1865,31 @@ fn build_configuration_from_files(
         let Some(kind) = kind else {
             continue;
         };
-        let (attributes, tabular_sections, forms) =
+        let (mut attributes, tabular_sections, forms) =
             extract_object_contents(&draft.value, &type_map, &forms_by_guid);
+        if kind == ObjectKind::Enumeration && attributes.is_empty() {
+            // Enum values are named descriptors in the object's collections;
+            // reuse `attributes` to carry their names and synonyms in file
+            // (EnumOrder) order.
+            let mut descs = Vec::new();
+            collect_named_descs(&draft.value, &mut descs);
+            let mut seen_guids = Vec::new();
+            seen_guids.push(draft.desc.guid.to_ascii_lowercase());
+            for desc in descs {
+                let key = desc.guid.to_ascii_lowercase();
+                if seen_guids.contains(&key) {
+                    continue;
+                }
+                seen_guids.push(key);
+                attributes.push(Attribute {
+                    name: desc.name,
+                    synonym: desc.synonym,
+                    ty: TypeDef::String { length: 0 },
+                    required: false,
+                    role: AttributeRole::Attribute,
+                });
+            }
+        }
         let number_length = if kind == ObjectKind::Document {
             mapping
                 .and_then(|m| schema.and_then(|s| s.table(&m.table_name)))

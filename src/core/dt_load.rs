@@ -785,11 +785,19 @@ pub fn build_dt_db(
                     a.0.partial_cmp(&b.0)
                         .unwrap_or(std::cmp::Ordering::Equal)
                 });
+                let names: Vec<String> = config
+                    .object(&plan.object)
+                    .map(|m| m.attributes.iter().map(|a| a.name.clone()).collect())
+                    .unwrap_or_default();
                 db.enumerations.insert(
                     plan.object.clone(),
                     items
                         .into_iter()
-                        .map(|(_, id)| Value::Ref(Ref::new(&plan.object, &id)))
+                        .enumerate()
+                        .map(|(index, (_, id))| {
+                            let key = names.get(index).cloned().unwrap_or(id);
+                            Value::Ref(Ref::new(&plan.object, &key))
+                        })
                         .collect(),
                 );
             }
