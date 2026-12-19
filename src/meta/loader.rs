@@ -1427,38 +1427,10 @@ fn process_config_entry(
     (None, None)
 }
 
-/// Extracts the BSL module source embedded in a parsed form layout (`<form>.0`).
-fn layout_module_source(value: &V8Value) -> Option<String> {
-    fn walk(value: &V8Value, best: &mut Option<String>) {
-        match value {
-            V8Value::Str(s) | V8Value::Atom(s) => {
-                let trimmed = s.trim_start_matches('\u{feff}').trim_start();
-                let looks_bsl = (s.contains("Процедура")
-                    && (s.contains("КонецПроцедуры")
-                        || trimmed.starts_with("#Область")
-                        || trimmed.starts_with("//")))
-                    || (s.contains("Функция") && s.contains("КонецФункции"));
-                if looks_bsl && best.as_ref().map_or(true, |b| s.len() > b.len()) {
-                    *best = Some(trimmed.to_string());
-                }
-            }
-            V8Value::List(items) => {
-                for item in items {
-                    walk(item, best);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut best = None;
-    walk(value, &mut best);
-    best
-}
-
 fn extract_layout_module(
     entry: &crate::storage::dt::DtEntry,
     form_file_to_guid: &HashMap<String, String>,
-) -> Option<(String, String)> {
+) -> Option<(String, crate::meta::form_layout::FormLayout)> {
     if !entry.name.ends_with(".0") {
         return None;
     }
@@ -1468,7 +1440,8 @@ fn extract_layout_module(
         .unwrap_or_else(|_| entry.data.clone());
     let text = std::str::from_utf8(&decoded).ok()?;
     let value = parse_v8_json(text).ok()?;
-    layout_module_source(&value).map(|module| (guid, module))
+    let layout = crate::meta::form_layout::parse_form_layout(&value);
+    Some((guid, layout))
 }
 
 fn parse_synonym(value: &V8Value) -> Option<String> {
@@ -1841,6 +1814,7 @@ fn build_configuration_from_files(
                     // Temporarily carries the form GUID; `load_dt_plans`
                     // replaces it with the form module source or clears it.
                     module: guid_key,
+                    layout: None,
                 },
             );
         }
@@ -2264,7 +2238,7 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
             }
         })
         .collect();
-    let form_modules: Vec<(String, String)> = if layout_entries.is_empty() {
+    let form_modules: Vec<(String, crate::meta::form_layout::FormLayout)> = if layout_entries.is_empty() {
         Vec::new()
     } else if workers <= 1 {
         layout_entries
@@ -2300,12 +2274,17 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
         })
     };
     crate::core::dt_load::timing_log(&format!(
-        "timing plans.form_layout_modules: {:.2}s ({} modules from {} layouts)",
+        "timing plans.form_layout_modules: {:.2}s ({} layouts from {}, {} with module)",
         layout_started.elapsed().as_secs_f64(),
         form_modules.len(),
-        layout_entries.len()
+        layout_entries.len(),
+        form_modules
+            .iter()
+            .filter(|(_, layout)| !layout.module.is_empty())
+            .count()
     ));
-    let form_module_map: HashMap<String, String> = form_modules.into_iter().collect();
+    let form_module_map: HashMap<String, crate::meta::form_layout::FormLayout> =
+        form_modules.into_iter().collect();
     let mut module_map: HashMap<String, &str> = HashMap::new();
     for (base, source) in &modules {
         module_map.insert(base.clone(), source.as_str());
@@ -2332,9 +2311,12 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
                     form_modules_attached += 1;
                 }
                 None => match form_module_map.get(&guid_key) {
-                    Some(source) => {
-                        form.module = source.clone();
-                        form_modules_attached += 1;
+                    Some(layout) => {
+                        form.module = layout.module.clone();
+                        form.layout = Some(layout.clone());
+                        if !form.module.is_empty() {
+                            form_modules_attached += 1;
+                        }
                     }
                     None => form.module.clear(),
                 },
@@ -2988,7 +2970,7 @@ mod tests {
             r#"{4,{"ru","Форма"},"  #Область Переменные Перем А; Процедура Тест() КонецПроцедуры"}"#,
         )
         .unwrap();
-        let module = layout_module_source(&layout).expect("module");
+        let module = crate::meta::form_layout::parse_form_layout(&layout).module;
         assert!(module.contains("Процедура Тест()"));
     }
 

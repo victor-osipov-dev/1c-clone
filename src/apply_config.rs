@@ -734,6 +734,7 @@ fn meta_form(form: &FormDef) -> meta::FormMeta {
         name: form.name.clone(),
         kind,
         module: String::new(),
+        layout: None,
     }
 }
 

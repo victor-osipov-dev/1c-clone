@@ -83,11 +83,11 @@ pub fn demo_configuration() -> Configuration {
         forms: vec![
             FormMeta {
                 name: "ФормаСписка".into(),
-                kind: FormKind::List, module: String::new(),
+                kind: FormKind::List, module: String::new(), layout: None,
             },
             FormMeta {
                 name: "ФормаЭлемента".into(),
-                kind: FormKind::Item, module: String::new(),
+                kind: FormKind::Item, module: String::new(), layout: None,
             },
         ],
         module: String::new(),
@@ -154,11 +154,11 @@ pub fn demo_configuration() -> Configuration {
         forms: vec![
             FormMeta {
                 name: "ФормаСписка".into(),
-                kind: FormKind::List, module: String::new(),
+                kind: FormKind::List, module: String::new(), layout: None,
             },
             FormMeta {
                 name: "ФормаДокумента".into(),
-                kind: FormKind::Item, module: String::new(),
+                kind: FormKind::Item, module: String::new(), layout: None,
             },
         ],
         module: String::new(),

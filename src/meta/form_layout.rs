@@ -76,7 +76,7 @@ fn walk(value: &V8Value, layout: &mut FormLayout) {
                         }
                     }
                 }
-                if (tag == 29.0 || tag == 22.0) {
+                if tag == 29.0 || tag == 22.0 {
                     let name = if tag == 29.0 {
                         items.get(5).and_then(|v| v.as_str())
                     } else {

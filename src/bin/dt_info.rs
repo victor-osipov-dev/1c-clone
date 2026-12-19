@@ -82,13 +82,36 @@ fn main() {
                         .count();
                     let total_forms: usize =
                         config.objects.iter().map(|o| o.forms.len()).sum();
+                    let forms_with_layout: usize = config
+                        .objects
+                        .iter()
+                        .flat_map(|o| o.forms.iter())
+                        .filter(|f| f.layout.is_some())
+                        .count();
+                    let layout_elements: usize = config
+                        .objects
+                        .iter()
+                        .flat_map(|o| o.forms.iter())
+                        .filter_map(|f| f.layout.as_ref())
+                        .map(|l| l.elements.len())
+                        .sum();
+                    let layout_events: usize = config
+                        .objects
+                        .iter()
+                        .flat_map(|o| o.forms.iter())
+                        .filter_map(|f| f.layout.as_ref())
+                        .map(|l| l.events.len())
+                        .sum();
                     println!(
-                        "imported: objects={} mapped_tables={} objects_with_modules={} forms={} forms_with_modules={}",
+                        "imported: objects={} mapped_tables={} objects_with_modules={} forms={} forms_with_modules={} forms_with_layout={} layout_elements={} layout_events={}",
                         config.objects.len(),
                         tables.len(),
                         objects_with_modules,
                         total_forms,
-                        forms_with_modules
+                        forms_with_modules,
+                        forms_with_layout,
+                        layout_elements,
+                        layout_events
                     );
                     let mut catalogs: Vec<(usize, &str)> = Vec::new();
                     let mut documents: Vec<(usize, &str)> = Vec::new();

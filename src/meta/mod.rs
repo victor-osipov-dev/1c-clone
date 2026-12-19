@@ -100,6 +100,8 @@ pub struct FormMeta {
     pub kind: FormKind,
     /// Form module source (BSL) when present, empty otherwise.
     pub module: String,
+    /// Parsed layout (elements, event bindings, module) when available.
+    pub layout: Option<crate::meta::form_layout::FormLayout>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

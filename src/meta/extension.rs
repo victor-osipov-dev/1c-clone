@@ -389,7 +389,7 @@ mod tests {
                 .remove_attribute("Цена")
                 .add_form(FormMeta {
                     name: "ФормаВыбора".into(),
-                    kind: FormKind::Choice, module: String::new(),
+                    kind: FormKind::Choice, module: String::new(), layout: None,
                 }),
         );
 
