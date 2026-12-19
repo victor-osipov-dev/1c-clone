@@ -1545,10 +1545,25 @@ enum Icon {
 enum MAct {
     None,
     Create,
+    CopyDoc,
+    EditDoc,
+    ToggleMark,
+    DeleteDoc,
+    RefreshList,
     Add,
     PostClose,
     Write,
     Post,
+    Unpost,
+    CopyLink,
+    Find,
+    RefreshItem,
+    ShowInList,
+    CopyRow,
+    DeleteRow,
+    MoveRowUp,
+    MoveRowDown,
+    Help,
     SaveCopy,
 }
 
@@ -1569,81 +1584,93 @@ const fn mi(label: &'static str, hint: &'static str, icon: Icon, action: MAct) -
 const fn mid(label: &'static str, hint: &'static str, icon: Icon) -> MEntry {
     MEntry { label, hint, icon, disabled: true, submenu: false, action: MAct::None, sep: false }
 }
-const fn msub(label: &'static str, icon: Icon) -> MEntry {
-    MEntry { label, hint: "", icon, disabled: false, submenu: true, action: MAct::None, sep: false }
-}
 const fn msep() -> MEntry {
     MEntry { label: "", hint: "", icon: Icon::None, disabled: false, submenu: false, action: MAct::None, sep: true }
 }
 
 static DOCLIST_MENU: &[MEntry] = &[
     mi("Создать", "Ins", Icon::Plus, MAct::Create),
-    mi("Скопировать", "F9", Icon::Copy, MAct::None),
-    mi("Изменить", "F2", Icon::Edit, MAct::None),
-    mi("Пометить на удаление / Снять пометку", "Del", Icon::Flag, MAct::None),
-    mi("Удалить", "Shift+Del", Icon::Delete, MAct::None),
-    mi("Обновить", "F5", Icon::Refresh, MAct::None),
+    mi("Скопировать", "F9", Icon::Copy, MAct::CopyDoc),
+    mi("Изменить", "F2", Icon::Edit, MAct::EditDoc),
+    mi("Пометить на удаление / Снять пометку", "Del", Icon::Flag, MAct::ToggleMark),
+    mi("Удалить", "Shift+Del", Icon::Delete, MAct::DeleteDoc),
+    mi("Обновить", "F5", Icon::Refresh, MAct::RefreshList),
     msep(),
-    mi("Установить период…", "", Icon::Period, MAct::None),
+    mid("Установить период…", "", Icon::Period),
     msep(),
-    mi("Провести", "", Icon::Post, MAct::None),
-    mi("Отменить проведение", "", Icon::Unpost, MAct::None),
+    mi("Провести", "", Icon::Post, MAct::Post),
+    mi("Отменить проведение", "", Icon::Unpost, MAct::Unpost),
     msep(),
-    mi("Найти: Дата - 15.12.2026", "Ctrl+Alt+F", Icon::None, MAct::None),
-    mi("Расширенный поиск", "Alt+F", Icon::SearchAdv, MAct::None),
+    mi("Найти", "Ctrl+F", Icon::Search, MAct::Find),
+    mid("Расширенный поиск", "Alt+F", Icon::SearchAdv),
     mid("Отменить поиск", "Ctrl+Q", Icon::Cancel),
-    mi("Получить ссылку…", "", Icon::Link, MAct::None),
+    mi("Получить ссылку…", "", Icon::Link, MAct::CopyLink),
     msep(),
-    mi("Настроить список…", "", Icon::Settings, MAct::None),
-    mi("Выбрать настройки…", "", Icon::Settings, MAct::None),
-    mi("Сохранить настройки…", "", Icon::Settings, MAct::None),
-    mi("Установить стандартные настройки", "", Icon::None, MAct::None),
+    mid("Настроить список…", "", Icon::Settings),
+    mid("Выбрать настройки…", "", Icon::Settings),
+    mid("Сохранить настройки…", "", Icon::Settings),
+    mid("Установить стандартные настройки", "", Icon::None),
     msep(),
-    mi("Вывести список…", "", Icon::List, MAct::None),
-    msub("Управление поиском", Icon::Search),
-    mi("Изменить форму…", "", Icon::Form, MAct::None),
-    mi("Справка", "F1", Icon::Help, MAct::None),
+    mid("Вывести список…", "", Icon::List),
+    mid("Управление поиском", "", Icon::Search),
+    mid("Изменить форму…", "", Icon::Form),
+    mi("Справка", "F1", Icon::Help, MAct::Help),
     mi("Сохранить базу в копию...", "", Icon::Settings, MAct::SaveCopy),
 ];
 
 static DOCITEM_MENU: &[MEntry] = &[
     mi("Провести и закрыть", "", Icon::Post, MAct::PostClose),
     mi("Записать", "Ctrl+S", Icon::Edit, MAct::Write),
-    mi("Перечитать", "", Icon::Refresh, MAct::None),
-    mi("Скопировать", "", Icon::Copy, MAct::None),
-    mi("Пометить на удаление / Снять пометку", "", Icon::Flag, MAct::None),
-    mi("Удалить", "", Icon::Delete, MAct::None),
+    mi("Перечитать", "", Icon::Refresh, MAct::RefreshItem),
+    mi("Скопировать", "", Icon::Copy, MAct::CopyDoc),
+    mi("Пометить на удаление / Снять пометку", "", Icon::Flag, MAct::ToggleMark),
+    mi("Удалить", "", Icon::Delete, MAct::DeleteDoc),
     msep(),
     mi("Провести", "", Icon::Post, MAct::Post),
-    mi("Отменить проведение", "", Icon::Unpost, MAct::None),
+    mi("Отменить проведение", "", Icon::Unpost, MAct::Unpost),
     msep(),
-    mi("Показать в списке", "", Icon::List, MAct::None),
-    mi("Изменить форму…", "", Icon::Form, MAct::None),
-    mi("Справка", "F1", Icon::Help, MAct::None),
+    mi("Показать в списке", "", Icon::List, MAct::ShowInList),
+    mid("Изменить форму…", "", Icon::Form),
+    mi("Справка", "F1", Icon::Help, MAct::Help),
 ];
 
 static TABULAR_MENU: &[MEntry] = &[
     mi("Добавить", "Ins", Icon::Plus, MAct::Add),
-    mi("Скопировать", "F9", Icon::Copy, MAct::None),
+    mi("Скопировать", "F9", Icon::Copy, MAct::CopyRow),
     mid("Изменить", "F2", Icon::Edit),
-    mi("Удалить", "Del", Icon::Delete, MAct::None),
+    mi("Удалить", "Del", Icon::Delete, MAct::DeleteRow),
     mid("Закончить редактирование", "Shift+F2", Icon::Edit),
-    mi("Найти: N - 1", "Ctrl+Alt+F", Icon::None, MAct::None),
-    mi("Расширенный поиск", "Alt+F", Icon::SearchAdv, MAct::None),
+    mid("Найти: N - 1", "Ctrl+Alt+F", Icon::None),
+    mid("Расширенный поиск", "Alt+F", Icon::SearchAdv),
     mid("Отменить поиск", "Ctrl+Q", Icon::Cancel),
     msep(),
-    mi("Переместить вверх", "Ctrl+Shift+Up", Icon::MoveUp, MAct::None),
-    mi("Переместить вниз", "Ctrl+Shift+Down", Icon::MoveDown, MAct::None),
+    mi("Переместить вверх", "Ctrl+Shift+Up", Icon::MoveUp, MAct::MoveRowUp),
+    mi("Переместить вниз", "Ctrl+Shift+Down", Icon::MoveDown, MAct::MoveRowDown),
     msep(),
     mid("Сортировать по возрастанию", "", Icon::SortUp),
     mid("Сортировать по убыванию", "", Icon::SortDown),
-    mi("Вывести список…", "", Icon::List, MAct::None),
+    mid("Вывести список…", "", Icon::List),
+];
+
+static CATALOG_MENU: &[MEntry] = &[
+    mi("Создать", "Ins", Icon::Plus, MAct::Create),
+    mi("Скопировать", "F9", Icon::Copy, MAct::CopyDoc),
+    mi("Изменить", "F2", Icon::Edit, MAct::EditDoc),
+    mi("Пометить на удаление / Снять пометку", "Del", Icon::Flag, MAct::ToggleMark),
+    mi("Удалить", "Shift+Del", Icon::Delete, MAct::DeleteDoc),
+    mi("Обновить", "F5", Icon::Refresh, MAct::RefreshList),
+    msep(),
+    mi("Найти", "Ctrl+F", Icon::Search, MAct::Find),
+    mi("Получить ссылку…", "", Icon::Link, MAct::CopyLink),
+    msep(),
+    mi("Справка", "F1", Icon::Help, MAct::Help),
 ];
 
 fn menu_entries(kind: u8) -> &'static [MEntry] {
     match kind {
         0 => DOCLIST_MENU,
         1 => DOCITEM_MENU,
+        3 => CATALOG_MENU,
         _ => TABULAR_MENU,
     }
 }
@@ -1652,6 +1679,7 @@ fn menu_width(kind: u8) -> f32 {
     match kind {
         0 => 390.0,
         1 => 340.0,
+        3 => 330.0,
         _ => 347.0,
     }
 }
@@ -2092,6 +2120,8 @@ struct App {
     data_snapshot_path: Option<PathBuf>,
     /// Scroll offset (pixels) of the open enterprise list/table.
     list_scroll: f32,
+    /// Catalog list «фильтр» toggle: show only items marked for deletion.
+    catalog_filter_marked: bool,
     /// Open dropdown of the configurator menu bar (index 1..=7).
     designer_menu: Option<usize>,
     /// Search query of the configurator toolbar/tree search fields.
@@ -2227,6 +2257,7 @@ impl App {
             source_path: None,
             data_snapshot_path: None,
             list_scroll: 0.0,
+            catalog_filter_marked: false,
             designer_menu: None,
             designer_search: String::new(),
             designer_search_focus: false,
@@ -2807,6 +2838,10 @@ impl App {
         self.calendar_open = false;
         self.cal_year_list = false;
         self.register_list = None;
+        self.doc_search.clear();
+        self.doc_search_focus = false;
+        self.catalog_filter_marked = false;
+        self.list_scroll = 0.0;
         match cmd.kind {
             EnterpriseObjectKind::Register => {
                 if let Ok(form) = RegisterListForm::open(&self.session.db, &cmd.name) {
@@ -2997,7 +3032,7 @@ impl App {
         }
     }
 
-    fn handle_keys(&mut self, ctx: &egui::Context) {
+    fn handle_keys(&mut self, ctx: &egui::Context, now: f64) {
         if self.menu.is_some() {
             // menu is modal: only Esc (close) is handled, all other keys ignored
             let events = ctx.input(|i| i.events.clone());
@@ -3059,9 +3094,56 @@ impl App {
         let kind = self.session.kind().to_string();
         if kind == "catalogList" {
             let events = ctx.input(|i| i.events.clone());
+            let mut selected_code = None;
+            if let Some((name, _)) = self.current_list_object() {
+                selected_code = self
+                    .session
+                    .list
+                    .as_ref()
+                    .and_then(|l| l.rows.get(self.cat_sel))
+                    .map(|r| (name, r.key.clone()));
+            }
             for ev in events {
-                if let egui::Event::Key { key: egui::Key::Delete, pressed: true, .. } = ev {
-                    self.del_confirm = true;
+                match ev {
+                    egui::Event::Text(t) => {
+                        if self.doc_search_focus && !t.chars().any(|c| c.is_control()) {
+                            self.doc_search.push_str(&t);
+                        }
+                    }
+                    egui::Event::Paste(t) => {
+                        if self.doc_search_focus {
+                            self.doc_search.push_str(&t);
+                        }
+                    }
+                    egui::Event::Key { key, pressed: true, modifiers, .. } => match key {
+                        egui::Key::F if modifiers.command || modifiers.ctrl => {
+                            self.doc_search_focus = true;
+                        }
+                        egui::Key::Backspace if self.doc_search_focus => {
+                            self.doc_search.pop();
+                        }
+                        egui::Key::Escape if self.doc_search_focus => {
+                            self.doc_search.clear();
+                        }
+                        egui::Key::Insert if !self.doc_search_focus => {
+                            self.begin_catalog_gui(None);
+                            self.field_focus = 3;
+                            self.field_buf.clear();
+                        }
+                        egui::Key::F2 if !self.doc_search_focus => {
+                            if let Some((_, code)) = selected_code.clone() {
+                                self.begin_catalog_gui(Some(&code));
+                            }
+                        }
+                        egui::Key::Delete if !self.doc_search_focus => {
+                            self.del_confirm = true;
+                        }
+                        egui::Key::F5 if !self.doc_search_focus => {
+                            self.reload_current_list();
+                        }
+                        _ => {}
+                    },
+                    _ => {}
                 }
             }
             return;
@@ -3090,6 +3172,26 @@ impl App {
                         }
                         egui::Key::Escape if self.doc_search_focus => {
                             self.doc_search.clear();
+                        }
+                        egui::Key::Insert if !self.doc_search_focus => {
+                            self.create_doc_gui();
+                        }
+                        egui::Key::F2 if !self.doc_search_focus => {
+                            self.activate_menu_item(MAct::EditDoc, now);
+                        }
+                        egui::Key::F9 if !self.doc_search_focus => {
+                            self.activate_menu_item(MAct::CopyDoc, now);
+                        }
+                        egui::Key::Delete if !self.doc_search_focus => {
+                            let act = if modifiers.shift {
+                                MAct::DeleteDoc
+                            } else {
+                                MAct::ToggleMark
+                            };
+                            self.activate_menu_item(act, now);
+                        }
+                        egui::Key::F5 if !self.doc_search_focus => {
+                            self.activate_menu_item(MAct::RefreshList, now);
                         }
                         _ => {}
                     },
@@ -3159,9 +3261,49 @@ impl App {
                                     .generic_field
                                     .clone()
                                     .unwrap_or_else(|| "Наименование".to_string());
-                                let _ = self
-                                    .session
-                                    .item_set_field(&field, Value::String(buf));
+                                if let Some(rest) = field.strip_prefix("table:") {
+                                    let mut parts = rest.splitn(3, ':');
+                                    let parsed = (
+                                        parts.next().map(str::to_string),
+                                        parts.next().and_then(|r| r.parse::<usize>().ok()),
+                                        parts.next().map(str::to_string),
+                                    );
+                                    if let (Some(section), Some(row), Some(col)) = parsed {
+                                        let existing = self
+                                            .session
+                                            .item
+                                            .as_ref()
+                                            .and_then(|i| {
+                                                i.tables
+                                                    .get(&section)
+                                                    .and_then(|rows| rows.get(row))
+                                                    .and_then(|r| r.get(&col))
+                                            })
+                                            .cloned();
+                                        let value = match existing {
+                                            Some(Value::Number(_)) => {
+                                                Value::Number(clone1c_rust::parse_num(&buf))
+                                            }
+                                            Some(Value::Bool(_)) => Value::Bool(matches!(
+                                                buf.trim().to_lowercase().as_str(),
+                                                "да" | "true" | "1"
+                                            )),
+                                            _ => Value::String(buf),
+                                        };
+                                        if let Err(e) = self.session.item_set_cell(
+                                            &section, row, &col, value,
+                                        ) {
+                                            self.show_error(
+                                                format!("Не удалось изменить ячейку: {}", e),
+                                                now,
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    let _ = self
+                                        .session
+                                        .item_set_field(&field, Value::String(buf));
+                                }
                                 self.sync_dirty();
                             }
                             self.field_focus = 0;
@@ -3180,6 +3322,28 @@ impl App {
         }
         if kind != "docItem" {
             if !self.editing {
+                return;
+            }
+        }
+        if kind == "docItem" && self.field_focus == 0 && !self.tab_search_focus {
+            let mut act: Option<MAct> = None;
+            for ev in ctx.input(|i| i.events.clone()) {
+                if let egui::Event::Key { key, pressed: true, modifiers, .. } = ev {
+                    match key {
+                        egui::Key::F5 => act = Some(MAct::RefreshItem),
+                        egui::Key::F1 => act = Some(MAct::Help),
+                        egui::Key::S if modifiers.command || modifiers.ctrl => {
+                            act = Some(MAct::Write)
+                        }
+                        egui::Key::Insert if !self.editing => act = Some(MAct::Add),
+                        egui::Key::F9 if !self.editing => act = Some(MAct::CopyRow),
+                        egui::Key::Delete if !self.editing => act = Some(MAct::DeleteRow),
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(a) = act {
+                self.activate_menu_item(a, now);
                 return;
             }
         }
@@ -8151,11 +8315,26 @@ impl App {
                     return;
                 }
                 if post.contains(pos) {
-                    let (ok, detail) = self.session.apply_op("enterprise.docPostList", "", "");
-                    if ok {
-                        self.persist_data_snapshot();
-                    } else {
-                        self.show_error(format!("Не удалось провести документ: {}", detail), now);
+                    let res = match self.session.list.as_mut() {
+                        Some(list) if list.object_kind == ObjectKind::Document => {
+                            list.select(self.doc_sel);
+                            list.post_selected(&mut self.session.db)
+                                .map_err(|e| e.to_string())
+                        }
+                        _ => Err("нет списка документов".to_string()),
+                    };
+                    match res {
+                        Ok(()) => {
+                            self.persist_data_snapshot();
+                            self.reload_current_list();
+                            if let Some(name) = self.current_list_object().map(|(n, _)| n) {
+                                self.toast_lines =
+                                    Some(("Документ проведён".to_string(), name, now));
+                            }
+                        }
+                        Err(e) => {
+                            self.show_error(format!("Не удалось провести документ: {}", e), now)
+                        }
                     }
                     let n = self.doc_rows().len();
                     if n > 0 && self.doc_sel >= n {
@@ -9199,10 +9378,25 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
             [egui::pos2(post.left() + 13.0, post.top() + 19.0), egui::pos2(post.left() + 22.0, post.top() + 8.0)],
             egui::Stroke::new(2.0, GREEN),
         );
-        searchbox(p, egui::Rect::from_min_size(egui::pos2(x + w - 400.0, cmd_y), egui::vec2(238.0, 26.0)));
-        btn(p, egui::Rect::from_min_size(egui::pos2(x + w - 162.0, cmd_y), egui::vec2(21.0, 26.0)), "⌕", egui::Color32::WHITE, BTN_BORDER_A0, false);
-        btn(p, egui::Rect::from_min_size(egui::pos2(x + w - 131.0, cmd_y), egui::vec2(41.0, 26.0)), "▽▾", egui::Color32::WHITE, BTN_BORDER_A0, false);
-        btn(p, egui::Rect::from_min_size(egui::pos2(x + w - 80.0, cmd_y), egui::vec2(60.0, 26.0)), "Еще ▾", egui::Color32::WHITE, BTN_BORDER_A0, false);
+        let search_rect = egui::Rect::from_min_size(egui::pos2(x + w - 400.0, cmd_y), egui::vec2(238.0, 26.0));
+        let search_clear = search_field(p, search_rect, &self.doc_search, "поиск (Ctrl+F)");
+        let find_btn = egui::Rect::from_min_size(egui::pos2(x + w - 162.0, cmd_y), egui::vec2(21.0, 26.0));
+        btn(p, find_btn, "⌕", egui::Color32::WHITE, BTN_BORDER_A0, false);
+        let filter_btn = egui::Rect::from_min_size(egui::pos2(x + w - 131.0, cmd_y), egui::vec2(41.0, 26.0));
+        btn(
+            p,
+            filter_btn,
+            "▽▾",
+            if self.catalog_filter_marked {
+                SEL_FILL
+            } else {
+                egui::Color32::WHITE
+            },
+            BTN_BORDER_A0,
+            false,
+        );
+        let more_btn = egui::Rect::from_min_size(egui::pos2(x + w - 80.0, cmd_y), egui::vec2(60.0, 26.0));
+        btn(p, more_btn, "Еще ▾", egui::Color32::WHITE, BTN_BORDER_A0, false);
         // table header: Наименование (wide) | Код (right 110px) - C# PaintCatalogList geometry
         let ty = cmd_y + 30.0;
         p.rect_filled(
@@ -9219,9 +9413,24 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
         text(p, x + w - 118.0, ty + 6.0, "Код", 13.0, egui::Color32::BLACK);
         // Virtualized table: a real catalog can hold tens of thousands of
         // items, so only rows intersecting the viewport are drawn and shaped.
+        // The search text filters rows through ListForm::filtered_rows().
+        let indices: Vec<usize> = if let Some(list) = self.session.list.as_mut() {
+            list.search = self.doc_search.clone();
+            let base_indices = list.filtered_rows();
+            if self.catalog_filter_marked {
+                base_indices
+                    .into_iter()
+                    .filter(|&i| list.rows.get(i).map(|r| r.marked).unwrap_or(false))
+                    .collect()
+            } else {
+                base_indices
+            }
+        } else {
+            Vec::new()
+        };
         let visible_top = ty + 28.0 + 2.0;
         let view_bottom = (bottom - 6.0).max(visible_top + 28.0);
-        let total = self.session.list.as_ref().map(|l| l.rows.len()).unwrap_or(0);
+        let total = indices.len();
         let content_h = total as f32 * 28.0;
         let view_h = view_bottom - visible_top;
         let max_scroll = (content_h - view_h).max(0.0);
@@ -9243,10 +9452,13 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
         );
         let tp = p.with_clip_rect(table_clip);
         if let Some(list) = self.session.list.as_ref() {
-            for i in first..last {
-                let row = &list.rows[i];
-                let ry = visible_top + (i as f32) * 28.0 - self.list_scroll;
-                if i == self.cat_sel {
+            for vi in first..last {
+                let row_index = indices[vi];
+                let Some(row) = list.rows.get(row_index) else {
+                    continue;
+                };
+                let ry = visible_top + (vi as f32) * 28.0 - self.list_scroll;
+                if row_index == self.cat_sel {
                     tp.rect_filled(
                         egui::Rect::from_min_max(egui::pos2(x + 1.0, ry), egui::pos2(x + w - 128.0, ry + 28.0)),
                         0.0, SEL_DATE,
@@ -9259,9 +9471,34 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
                 let icon = egui::Rect::from_min_size(egui::pos2(x + 10.0, ry + 3.0), egui::vec2(12.0, 14.0));
                 tp.rect_filled(icon, 0.0, egui::Color32::WHITE);
                 tp.rect_stroke(icon, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(0x9D, 0xA9, 0xB3)), egui::StrokeKind::Inside);
+                if row.marked {
+                    // small red cross marks items flagged for deletion
+                    tp.line_segment(
+                        [egui::pos2(icon.left() + 2.0, icon.top() + 3.0), egui::pos2(icon.right() - 2.0, icon.bottom() - 3.0)],
+                        egui::Stroke::new(1.5, egui::Color32::from_rgb(0xC0, 0x20, 0x20)),
+                    );
+                    tp.line_segment(
+                        [egui::pos2(icon.right() - 2.0, icon.top() + 3.0), egui::pos2(icon.left() + 2.0, icon.bottom() - 3.0)],
+                        egui::Stroke::new(1.5, egui::Color32::from_rgb(0xC0, 0x20, 0x20)),
+                    );
+                }
                 text(&tp, x + 36.0, ry + 2.0, &row.description, 13.0, egui::Color32::BLACK);
                 text(&tp, x + w - 118.0, ry + 2.0, &row.key, 13.0, egui::Color32::BLACK);
             }
+        }
+        if total == 0 {
+            text(
+                p,
+                x + 12.0,
+                visible_top + 8.0,
+                if self.doc_search.trim().is_empty() && !self.catalog_filter_marked {
+                    "Список пуст"
+                } else {
+                    "Ничего не найдено"
+                },
+                13.0,
+                egui::Color32::from_rgb(0x80, 0x80, 0x80),
+            );
         }
         // vertical scrollbar in the right gutter
         let sb_x = x + w - 15.0;
@@ -9278,6 +9515,29 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
         }
         if clicked {
             if let Some(pos) = pointer {
+                if let Some(cr) = search_clear {
+                    if cr.contains(pos) {
+                        self.doc_search.clear();
+                        self.doc_search_focus = true;
+                        return;
+                    }
+                }
+                if search_rect.contains(pos) || find_btn.contains(pos) {
+                    self.doc_search_focus = true;
+                    return;
+                }
+                self.doc_search_focus = false;
+                if filter_btn.contains(pos) {
+                    self.catalog_filter_marked = !self.catalog_filter_marked;
+                    self.list_scroll = 0.0;
+                    return;
+                }
+                if more_btn.contains(pos) {
+                    self.menu = Some(3);
+                    self.menu_scroll = 0.0;
+                    self.menu_hover = None;
+                    return;
+                }
                 if create_rect.contains(pos) {
                     self.begin_catalog_gui(None);
                     self.field_focus = 3;
@@ -9285,20 +9545,52 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
                     self.editing = false;
                     return;
                 }
+                if post.contains(pos) {
+                    let info = self.session.list.as_ref().and_then(|l| {
+                        l.rows
+                            .get(self.cat_sel)
+                            .map(|r| (l.object.clone(), r.key.clone()))
+                    });
+                    match info {
+                        Some((object, key)) => {
+                            let next = self
+                                .session
+                                .db
+                                .catalog_item(&object, &key)
+                                .map(|i| !i.marked)
+                                .unwrap_or(false);
+                            if let Some(item) = self.session.db.catalog_item_mut(&object, &key) {
+                                item.marked = next;
+                            }
+                            self.persist_data_snapshot();
+                            self.reload_current_list();
+                            self.toast_lines = Some((
+                                if next { "Помечен на удаление" } else { "Пометка снята" }.to_string(),
+                                key,
+                                now,
+                            ));
+                        }
+                        None => self.notify("Выберите элемент справочника", now),
+                    }
+                    return;
+                }
                 if pos.y >= visible_top && pos.y < view_bottom {
-                    let idx = ((pos.y - visible_top + self.list_scroll) / 28.0).floor() as i32;
-                    let total_now = self.session.list.as_ref().map(|l| l.rows.len()).unwrap_or(0);
-                    if idx >= 0 && (idx as usize) < total_now {
-                        let dbl = dbl_clicked || (idx as usize == self.cat_sel && (now - self.last_click) < 1.0 && self.last_row == idx);
+                    let vidx = ((pos.y - visible_top + self.list_scroll) / 28.0).floor() as i32;
+                    if vidx >= 0 && (vidx as usize) < indices.len() {
+                        let row_index = indices[vidx as usize];
+                        let dbl = dbl_clicked
+                            || (row_index == self.cat_sel
+                                && (now - self.last_click) < 1.0
+                                && self.last_row == vidx);
                         self.last_click = now;
-                        self.last_row = idx;
-                        self.cat_sel = idx as usize;
+                        self.last_row = vidx;
+                        self.cat_sel = row_index;
                         if dbl {
                             let (name, code) = self
                                 .session
                                 .list
                                 .as_ref()
-                                .and_then(|l| l.rows.get(idx as usize))
+                                .and_then(|l| l.rows.get(row_index))
                                 .map(|r| (r.description.clone(), r.key.clone()))
                                 .unwrap_or_default();
                             self.begin_catalog_gui(Some(&code));
@@ -10020,11 +10312,23 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
             );
         }
         p.rect_stroke(b_save_close, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(0xAA, 0x96, 0x00)), egui::StrokeKind::Inside);
-        p.text(b_save_close.center(), egui::Align2::CENTER_CENTER, "Записать и закрыть", egui::FontId::proportional(13.0), egui::Color32::from_rgb(0x47, 0x47, 0x47));
+        p.text(
+            b_save_close.center(),
+            egui::Align2::CENTER_CENTER,
+            if is_doc { "Провести и закрыть" } else { "Записать и закрыть" },
+            egui::FontId::proportional(13.0),
+            egui::Color32::from_rgb(0x47, 0x47, 0x47),
+        );
         let b_save = egui::Rect::from_min_size(egui::pos2(x + 181.0, by), egui::vec2(83.0, 27.0));
         btn(p, b_save, "Записать", egui::Color32::WHITE, BTN_BORDER, false);
-        let b_back = egui::Rect::from_min_size(egui::pos2(x + w - 80.0, by), egui::vec2(61.0, 27.0));
+        let b_post = egui::Rect::from_min_size(egui::pos2(x + 272.0, by), egui::vec2(75.0, 27.0));
+        if is_doc {
+            btn(p, b_post, "Провести", egui::Color32::WHITE, BTN_BORDER, false);
+        }
+        let b_back = egui::Rect::from_min_size(egui::pos2(x + w - 150.0, by), egui::vec2(61.0, 27.0));
         btn(p, b_back, "Назад", egui::Color32::WHITE, BTN_BORDER, false);
+        let b_more = egui::Rect::from_min_size(egui::pos2(x + w - 80.0, by), egui::vec2(60.0, 27.0));
+        btn(p, b_more, "Еще ▾", egui::Color32::WHITE, BTN_BORDER, false);
 
         let layout_buttons: Vec<(egui::Rect, String, String)> =
             if item.model.layout_geometry.is_empty() {
@@ -10092,25 +10396,58 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
             field_rects.push((fr, name.clone(), value.clone(), 3));
             fy += 30.0;
         }
+        // Editable tabular sections of the generic item form.
+        let mut table_add_rects: Vec<(egui::Rect, String)> = Vec::new();
+        let mut table_cell_rects: Vec<(egui::Rect, String, usize, String, String)> = Vec::new();
+        let mut table_del_rects: Vec<(egui::Rect, String, usize)> = Vec::new();
         for (section, rows) in &tables {
             fy += 8.0;
             text(p, x + 12.0, fy, section, 13.0, egui::Color32::from_gray(90));
-            fy += 20.0;
+            let add_rect = egui::Rect::from_min_size(
+                egui::pos2(x + 20.0 + (section.chars().count() as f32) * 8.0, fy - 2.0),
+                egui::vec2(84.0, 21.0),
+            );
+            btn(p, add_rect, "Добавить", egui::Color32::WHITE, BTN_BORDER, false);
+            table_add_rects.push((add_rect, section.clone()));
+            fy += 24.0;
             let Some(first) = rows.first() else {
                 continue;
             };
             let cols: Vec<String> = first.keys().cloned().collect();
-            let col_w = if cols.is_empty() { w } else { w / cols.len() as f32 };
+            let usable_w = (w - 34.0).max(100.0);
+            let col_w = if cols.is_empty() { usable_w } else { usable_w / cols.len() as f32 };
             p.rect_filled(egui::Rect::from_min_size(egui::pos2(x, fy), egui::vec2(w, 24.0)), 0.0, HDR_FILL);
             for (i, c) in cols.iter().enumerate() {
                 text(p, x + (i as f32) * col_w + 8.0, fy + 4.0, c, 13.0, egui::Color32::BLACK);
             }
             fy += 24.0;
-            for row in rows {
+            for (ri, row) in rows.iter().enumerate() {
                 for (i, c) in cols.iter().enumerate() {
                     let v = row.get(c).map(|v| v.to_1c_string()).unwrap_or_default();
-                    text(p, x + (i as f32) * col_w + 8.0, fy + 4.0, &v, 13.0, egui::Color32::BLACK);
+                    let cell = egui::Rect::from_min_size(
+                        egui::pos2(x + (i as f32) * col_w, fy),
+                        egui::vec2(col_w, 24.0),
+                    );
+                    let key = format!("table:{}:{}:{}", section, ri, c);
+                    let focused = self.field_focus == 3
+                        && self.generic_field.as_deref() == Some(key.as_str());
+                    if focused {
+                        p.rect_filled(cell, 0.0, egui::Color32::WHITE);
+                        p.rect_stroke(
+                            cell,
+                            0.0,
+                            egui::Stroke::new(2.0, FOCUS_YELLOW),
+                            egui::StrokeKind::Inside,
+                        );
+                        text(p, cell.left() + 8.0, fy + 4.0, &self.field_buf, 13.0, egui::Color32::BLACK);
+                    } else {
+                        text(p, cell.left() + 8.0, fy + 4.0, &v, 13.0, egui::Color32::BLACK);
+                    }
+                    table_cell_rects.push((cell, section.clone(), ri, c.clone(), v));
                 }
+                let del = egui::Rect::from_min_size(egui::pos2(x + w - 24.0, fy + 2.0), egui::vec2(20.0, 20.0));
+                btn(p, del, "×", egui::Color32::WHITE, BTN_BORDER, false);
+                table_del_rects.push((del, section.clone(), ri));
                 p.line_segment(
                     [egui::pos2(x, fy + 23.0), egui::pos2(x + w, fy + 23.0)],
                     egui::Stroke::new(1.0, egui::Color32::from_rgb(0xE6, 0xE6, 0xE6)),
@@ -10230,8 +10567,13 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
                     return;
                 }
                 if b_save_close.contains(pos) {
-                    match self.session.write_item_and_close() {
-                        Ok(_) => self.persist_data_snapshot(),
+                    let result = if is_doc {
+                        self.session.post_item_and_close().map(|_| ())
+                    } else {
+                        self.session.write_item_and_close().map(|_| ())
+                    };
+                    match result {
+                        Ok(()) => self.persist_data_snapshot(),
                         Err(e) => {
                             self.show_error(format!("Не удалось записать: {}", e), now);
                             return;
@@ -10250,6 +10592,27 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
                         }
                         Err(e) => self.show_error(format!("Не удалось записать: {}", e), now),
                     }
+                    return;
+                }
+                if is_doc && b_post.contains(pos) {
+                    match self.session.post_item() {
+                        Ok(()) => {
+                            self.persist_data_snapshot();
+                            self.sync_dirty();
+                            self.toast_lines = Some((
+                                "Документ проведён".to_string(),
+                                self.session.item_number(),
+                                now,
+                            ));
+                        }
+                        Err(e) => self.show_error(format!("Не удалось провести: {}", e), now),
+                    }
+                    return;
+                }
+                if b_more.contains(pos) {
+                    self.menu = Some(1);
+                    self.menu_scroll = 0.0;
+                    self.menu_hover = None;
                     return;
                 }
                 for (rect, name, _title) in &layout_buttons {
@@ -10294,6 +10657,44 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
                                 group.show_page(page_name);
                             }
                         }
+                        return;
+                    }
+                }
+                for (r, section) in &table_add_rects {
+                    if r.contains(pos) {
+                        match self.session.item_add_row(section) {
+                            Ok(_) => self.sync_dirty(),
+                            Err(e) => {
+                                self.show_error(format!("Не удалось добавить строку: {}", e), now)
+                            }
+                        }
+                        return;
+                    }
+                }
+                for (r, section, ri) in &table_del_rects {
+                    if r.contains(pos) {
+                        let res = match self.session.item.as_mut() {
+                            Some(f) => f
+                                .remove_table_row(section, *ri)
+                                .map_err(|e| e.to_string()),
+                            None => Err("нет открытой формы".to_string()),
+                        };
+                        match res {
+                            Ok(()) => self.sync_dirty(),
+                            Err(e) => {
+                                self.show_error(format!("Не удалось удалить строку: {}", e), now)
+                            }
+                        }
+                        return;
+                    }
+                }
+                for (r, section, ri, col, value) in &table_cell_rects {
+                    if r.contains(pos) {
+                        self.field_focus = 3;
+                        self.generic_field =
+                            Some(format!("table:{}:{}:{}", section, ri, col));
+                        self.field_buf = value.clone();
+                        self.editing = false;
                         return;
                     }
                 }
@@ -10518,16 +10919,81 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
         }
     }
 
+    fn selected_doc_row(&self) -> Option<DocRowView> {
+        self.doc_rows().get(self.doc_sel).cloned()
+    }
+
+    /// Reopen the current list form from the database, keeping search text and
+    /// selection (used after posting, marking and «Обновить»).
+    fn reload_current_list(&mut self) {
+        let Some((name, kind)) = self.current_list_object() else {
+            return;
+        };
+        let search = self.doc_search.clone();
+        let _ = self.session.apply_op("enterprise.openSection", "", &name);
+        if let Some(list) = self.session.list.as_mut() {
+            list.search = search;
+            if list.rows.is_empty() {
+                return;
+            }
+            if kind == ObjectKind::Document {
+                let idx = self.doc_sel.min(list.rows.len() - 1);
+                list.select(idx);
+            } else {
+                let idx = self.cat_sel.min(list.rows.len() - 1);
+                list.select(idx);
+            }
+        }
+    }
+
     fn activate_menu_item(&mut self, action: MAct, now: f64) {
         match action {
+            MAct::None => {}
             MAct::Create => {
-                self.create_doc_gui();
+                if matches!(
+                    self.current_list_object().map(|(_, k)| k),
+                    Some(ObjectKind::Catalog)
+                ) {
+                    self.begin_catalog_gui(None);
+                    self.field_focus = 3;
+                    self.field_buf.clear();
+                    self.editing = false;
+                } else {
+                    self.create_doc_gui();
+                }
             }
-            MAct::Add => {
-                let _ = self.session.item_add_row("Товары");
-                self.sync_dirty();
-            }
+            MAct::Add => match self.session.item_add_row("Товары") {
+                Ok(row) => {
+                    self.line_sel = row as i32;
+                    self.sync_dirty();
+                }
+                Err(e) => self.show_error(format!("Не удалось добавить строку: {}", e), now),
+            },
             MAct::PostClose => {
+                if self
+                    .session
+                    .item
+                    .as_ref()
+                    .map(|i| i.model.object_kind == ObjectKind::Catalog)
+                    .unwrap_or(false)
+                {
+                    match self.session.write_item_and_close() {
+                        Ok(_) => {
+                            self.persist_data_snapshot();
+                            self.doc_dirty = false;
+                            self.close_confirm = false;
+                            self.editing = false;
+                            self.picker_open = false;
+                            self.field_focus = 0;
+                            self.field_buf.clear();
+                            self.generic_field = None;
+                        }
+                        Err(e) => {
+                            self.show_error(format!("Не удалось записать: {}", e), now)
+                        }
+                    }
+                    return;
+                }
                 let res = if self.session.item.is_some() {
                     self.session.post_item_and_close().map(|_| ())
                 } else {
@@ -10552,18 +11018,635 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
                 }
                 Err(e) => self.show_error(format!("Не удалось записать документ: {}", e), now),
             },
-            MAct::Post => match self.session.post_item() {
-                Ok(()) => {
-                    self.persist_data_snapshot();
-                    self.sync_dirty();
+            MAct::Post => {
+                if self
+                    .session
+                    .item
+                    .as_ref()
+                    .map(|i| i.model.object_kind == ObjectKind::Catalog)
+                    .unwrap_or(false)
+                {
+                    self.notify("Справочники не проводятся", now);
+                    return;
                 }
-                Err(e) => self.show_error(format!("Не удалось провести документ: {}", e), now),
-            },
+                if self.session.item.is_some() {
+                    match self.session.post_item() {
+                        Ok(()) => {
+                            self.persist_data_snapshot();
+                            self.sync_dirty();
+                        }
+                        Err(e) => {
+                            self.show_error(format!("Не удалось провести документ: {}", e), now)
+                        }
+                    }
+                } else {
+                    let res = match self.session.list.as_mut() {
+                        Some(list) if list.object_kind == ObjectKind::Document => {
+                            list.select(self.doc_sel);
+                            list.post_selected(&mut self.session.db)
+                                .map_err(|e| e.to_string())
+                        }
+                        _ => Err("нет открытого списка документов".to_string()),
+                    };
+                    match res {
+                        Ok(()) => {
+                            self.persist_data_snapshot();
+                            self.reload_current_list();
+                            self.toast_lines = Some((
+                                "Документ проведён".to_string(),
+                                "Проведение выполнено".to_string(),
+                                now,
+                            ));
+                        }
+                        Err(e) => {
+                            self.show_error(format!("Не удалось провести документ: {}", e), now)
+                        }
+                    }
+                }
+            }
+            MAct::Unpost => {
+                if let Some(item) = self.session.item.as_ref() {
+                    let obj = item.object.clone();
+                    let number = item.number.clone();
+                    if number.is_empty() {
+                        self.notify("Документ ещё не записан", now);
+                    } else {
+                        match self.session.db.unpost_document(&obj, &number) {
+                            Ok(()) => {
+                                if let Ok(form) =
+                                    ItemForm::open_document(&self.session.db, &obj, &number)
+                                {
+                                    self.session.item = Some(form);
+                                }
+                                self.doc_dirty = false;
+                                self.persist_data_snapshot();
+                                self.toast_lines = Some((
+                                    "Проведение отменено".to_string(),
+                                    number,
+                                    now,
+                                ));
+                            }
+                            Err(e) => self.show_error(
+                                format!("Не удалось отменить проведение: {}", e),
+                                now,
+                            ),
+                        }
+                    }
+                } else if let (Some(row), Some(obj)) = (
+                    self.selected_doc_row(),
+                    self.current_list_object().map(|(n, _)| n),
+                ) {
+                    match self.session.db.unpost_document(&obj, &row.number) {
+                        Ok(()) => {
+                            self.persist_data_snapshot();
+                            self.reload_current_list();
+                            self.toast_lines = Some((
+                                "Проведение отменено".to_string(),
+                                row.number,
+                                now,
+                            ));
+                        }
+                        Err(e) => self.show_error(
+                            format!("Не удалось отменить проведение: {}", e),
+                            now,
+                        ),
+                    }
+                }
+            }
+            MAct::ToggleMark => {
+                let catalog_item = self
+                    .session
+                    .item
+                    .as_ref()
+                    .map(|i| i.model.object_kind == ObjectKind::Catalog)
+                    .unwrap_or(false);
+                let catalog_list = matches!(
+                    self.current_list_object().map(|(_, k)| k),
+                    Some(ObjectKind::Catalog)
+                );
+                if catalog_item || catalog_list {
+                    let (obj, key) = if let Some(i) = self.session.item.as_ref() {
+                        (i.object.clone(), i.number.clone())
+                    } else if let (Some((obj, _)), Some(row)) = (
+                        self.current_list_object(),
+                        self.session
+                            .list
+                            .as_ref()
+                            .and_then(|l| l.rows.get(self.cat_sel)),
+                    ) {
+                        (obj, row.key.clone())
+                    } else {
+                        (String::new(), String::new())
+                    };
+                    if obj.is_empty() || key.is_empty() {
+                        self.notify("Выберите элемент справочника", now);
+                    } else {
+                        let next = self
+                            .session
+                            .db
+                            .catalog_item(&obj, &key)
+                            .map(|i| !i.marked)
+                            .unwrap_or(false);
+                        if let Some(item) = self.session.db.catalog_item_mut(&obj, &key) {
+                            item.marked = next;
+                        }
+                        self.persist_data_snapshot();
+                        if catalog_list {
+                            self.reload_current_list();
+                        }
+                        self.toast_lines = Some((
+                            if next { "Помечен на удаление" } else { "Пометка снята" }.to_string(),
+                            key,
+                            now,
+                        ));
+                    }
+                    return;
+                }
+                if let Some(item) = self.session.item.as_ref() {
+                    let obj = item.object.clone();
+                    let number = item.number.clone();
+                    if number.is_empty() {
+                        self.notify("Сначала запишите документ", now);
+                    } else {
+                        let next = self
+                            .session
+                            .db
+                            .document(&obj, &number)
+                            .map(|d| !d.marked)
+                            .unwrap_or(false);
+                        if let Some(doc) = self.session.db.document_mut(&obj, &number) {
+                            doc.marked = next;
+                        }
+                        self.persist_data_snapshot();
+                        self.toast_lines = Some((
+                            if next { "Помечен на удаление" } else { "Пометка снята" }.to_string(),
+                            number,
+                            now,
+                        ));
+                    }
+                } else if let (Some(row), Some(obj)) = (
+                    self.selected_doc_row(),
+                    self.current_list_object().map(|(n, _)| n),
+                ) {
+                    let next = self
+                        .session
+                        .db
+                        .document(&obj, &row.number)
+                        .map(|d| !d.marked)
+                        .unwrap_or(false);
+                    if let Some(doc) = self.session.db.document_mut(&obj, &row.number) {
+                        doc.marked = next;
+                    }
+                    self.persist_data_snapshot();
+                    self.reload_current_list();
+                    self.toast_lines = Some((
+                        if next { "Помечен на удаление" } else { "Пометка снята" }.to_string(),
+                        row.number,
+                        now,
+                    ));
+                }
+            }
+            MAct::DeleteDoc => {
+                let catalog_item = self
+                    .session
+                    .item
+                    .as_ref()
+                    .map(|i| i.model.object_kind == ObjectKind::Catalog)
+                    .unwrap_or(false);
+                let catalog_list = matches!(
+                    self.current_list_object().map(|(_, k)| k),
+                    Some(ObjectKind::Catalog)
+                );
+                if catalog_item || catalog_list {
+                    let res: Result<(String, String), String> =
+                        if let Some(item) = self.session.item.as_ref() {
+                            let obj = item.object.clone();
+                            let key = item.number.clone();
+                            if key.is_empty() {
+                                Ok((String::new(), obj))
+                            } else {
+                                match self.session.db.delete_catalog_item(&obj, &key) {
+                                    Ok(()) => {
+                                        self.persist_data_snapshot();
+                                        Ok((key, String::new()))
+                                    }
+                                    Err(e) => Err(e.to_string()),
+                                }
+                            }
+                        } else if let (Some((obj, _)), Some(row)) = (
+                            self.current_list_object(),
+                            self.session
+                                .list
+                                .as_ref()
+                                .and_then(|l| l.rows.get(self.cat_sel)),
+                        ) {
+                            let key = row.key.clone();
+                            match self.session.db.delete_catalog_item(&obj, &key) {
+                                Ok(()) => {
+                                    self.persist_data_snapshot();
+                                    Ok((key, String::new()))
+                                }
+                                Err(e) => Err(e.to_string()),
+                            }
+                        } else {
+                            Err("Выберите элемент справочника".to_string())
+                        };
+                    match res {
+                        Ok((key, obj)) => {
+                            self.session.item = None;
+                            self.doc_dirty = false;
+                            self.close_confirm = false;
+                            self.editing = false;
+                            self.picker_open = false;
+                            self.reload_current_list();
+                            self.toast_lines = Some((
+                                "Удалён элемент справочника".to_string(),
+                                if key.is_empty() { obj } else { key },
+                                now,
+                            ));
+                        }
+                        Err(e) => self.show_error(format!("Не удалось удалить: {}", e), now),
+                    }
+                    return;
+                }
+                if let Some(item) = self.session.item.as_ref() {
+                    let obj = item.object.clone();
+                    let number = item.number.clone();
+                    if !number.is_empty() {
+                        if let Some(doc) = self.session.db.document_mut(&obj, &number) {
+                            doc.marked = true;
+                        }
+                        self.persist_data_snapshot();
+                    }
+                    self.session.item = None;
+                    self.doc_dirty = false;
+                    self.close_confirm = false;
+                    self.editing = false;
+                    self.picker_open = false;
+                    self.reload_current_list();
+                    self.toast_lines = Some((
+                        "Помечен на удаление".to_string(),
+                        if number.is_empty() { obj } else { number },
+                        now,
+                    ));
+                } else if let (Some(row), Some(obj)) = (
+                    self.selected_doc_row(),
+                    self.current_list_object().map(|(n, _)| n),
+                ) {
+                    if let Some(doc) = self.session.db.document_mut(&obj, &row.number) {
+                        doc.marked = true;
+                    }
+                    self.persist_data_snapshot();
+                    self.reload_current_list();
+                    self.toast_lines = Some((
+                        "Помечен на удаление".to_string(),
+                        row.number,
+                        now,
+                    ));
+                }
+            }
+            MAct::RefreshList => {
+                self.reload_current_list();
+                self.notify("Список обновлён", now);
+            }
+            MAct::EditDoc => {
+                if matches!(
+                    self.current_list_object().map(|(_, k)| k),
+                    Some(ObjectKind::Catalog)
+                ) {
+                    let row = self
+                        .session
+                        .list
+                        .as_ref()
+                        .and_then(|l| l.rows.get(self.cat_sel))
+                        .map(|r| (r.description.clone(), r.key.clone()));
+                    match row {
+                        Some((name, code)) => {
+                            self.begin_catalog_gui(Some(&code));
+                            self.field_buf = name;
+                        }
+                        None => self.notify("Выберите элемент справочника", now),
+                    }
+                } else if let Some(row) = self.selected_doc_row() {
+                    if !self.open_doc_gui(&row.number) {
+                        self.show_error("Не удалось открыть документ", now);
+                    }
+                } else {
+                    self.notify("Выберите документ в списке", now);
+                }
+            }
+            MAct::CopyDoc => {
+                type RowMap = std::collections::BTreeMap<String, Value>;
+                let is_catalog = self
+                    .session
+                    .item
+                    .as_ref()
+                    .map(|i| i.model.object_kind == ObjectKind::Catalog)
+                    .unwrap_or_else(|| {
+                        matches!(
+                            self.current_list_object().map(|(_, k)| k),
+                            Some(ObjectKind::Catalog)
+                        )
+                    });
+                let template: Option<(String, Vec<(String, Value)>, Vec<(String, Vec<RowMap>)>)> =
+                    if let Some(item) = self.session.item.as_ref() {
+                        Some((
+                            item.object.clone(),
+                            item.fields
+                                .iter()
+                                .map(|(k, v)| (k.clone(), v.clone()))
+                                .collect(),
+                            item.tables
+                                .iter()
+                                .map(|(s, rows)| (s.clone(), rows.clone()))
+                                .collect(),
+                        ))
+                    } else if is_catalog {
+                        let obj = self
+                            .current_list_object()
+                            .map(|(n, _)| n)
+                            .unwrap_or_default();
+                        let code = self
+                            .session
+                            .list
+                            .as_ref()
+                            .and_then(|l| l.rows.get(self.cat_sel))
+                            .map(|r| r.key.clone());
+                        code.and_then(|code| ItemForm::open_catalog(&self.session.db, &obj, &code).ok())
+                            .map(|src| {
+                                (
+                                    obj,
+                                    src.fields
+                                        .iter()
+                                        .map(|(k, v)| (k.clone(), v.clone()))
+                                        .collect(),
+                                    src.tables
+                                        .iter()
+                                        .map(|(s, rows)| (s.clone(), rows.clone()))
+                                        .collect(),
+                                )
+                            })
+                    } else if let Some(row) = self.selected_doc_row() {
+                        let obj = self
+                            .current_list_object()
+                            .map(|(n, _)| n)
+                            .unwrap_or_default();
+                        ItemForm::open_document(&self.session.db, &obj, &row.number)
+                            .ok()
+                            .map(|src| {
+                                (
+                                    obj,
+                                    src.fields
+                                        .iter()
+                                        .map(|(k, v)| (k.clone(), v.clone()))
+                                        .collect(),
+                                    src.tables
+                                        .iter()
+                                        .map(|(s, rows)| (s.clone(), rows.clone()))
+                                        .collect(),
+                                )
+                            })
+                    } else {
+                        None
+                    };
+                match template {
+                    Some((obj, fields, tables)) => {
+                        let new_form = if is_catalog {
+                            ItemForm::new_catalog(&self.session.db, &obj)
+                        } else {
+                            ItemForm::new_document(&self.session.db, &obj)
+                        };
+                        match new_form {
+                            Ok(mut form) => {
+                                for (k, v) in fields {
+                                    if k == "Номер" || k == "Дата" || k == "Проведен" || k == "Код"
+                                    {
+                                        continue;
+                                    }
+                                    let v = if is_catalog && k == "Наименование" {
+                                        match v {
+                                            Value::String(s) => {
+                                                Value::String(format!("{} (копия)", s))
+                                            }
+                                            other => other,
+                                        }
+                                    } else {
+                                        v
+                                    };
+                                    let _ = form.set_field(&k, v);
+                                }
+                                for (section, rows) in tables {
+                                    for _ in &rows {
+                                        let _ = form.add_table_row(&section);
+                                    }
+                                    for (ri, row) in rows.iter().enumerate() {
+                                        for (col, val) in row {
+                                            let _ = form.set_cell(&section, ri, col, val.clone());
+                                        }
+                                    }
+                                }
+                                self.session.item = Some(form);
+                                self.doc_dirty = false;
+                                self.close_confirm = false;
+                                self.editing = false;
+                                self.picker_open = false;
+                                self.field_focus = 0;
+                                self.field_buf.clear();
+                                self.line_sel = 0;
+                                self.toast_lines = Some((
+                                    if is_catalog {
+                                        "Создана копия элемента".to_string()
+                                    } else {
+                                        "Создана копия документа".to_string()
+                                    },
+                                    "Объект ещё не записан".to_string(),
+                                    now,
+                                ));
+                            }
+                            Err(e) => {
+                                self.show_error(format!("Не удалось создать копию: {}", e), now)
+                            }
+                        }
+                    }
+                    None => self.notify("Выберите объект для копирования", now),
+                }
+            }
+            MAct::RefreshItem => {
+                let info = self.session.item.as_ref().map(|i| {
+                    (
+                        i.object.clone(),
+                        i.number.clone(),
+                        i.is_new,
+                        i.model.object_kind.clone(),
+                    )
+                });
+                match info {
+                    Some((obj, number, false, kind)) if !number.is_empty() => {
+                        let reopened = if kind == ObjectKind::Catalog {
+                            ItemForm::open_catalog(&self.session.db, &obj, &number)
+                        } else {
+                            ItemForm::open_document(&self.session.db, &obj, &number)
+                        };
+                        match reopened {
+                            Ok(form) => {
+                                self.session.item = Some(form);
+                                self.doc_dirty = false;
+                                self.field_focus = 0;
+                                self.field_buf.clear();
+                                self.toast_lines = Some((
+                                    "Объект перечитан".to_string(),
+                                    number,
+                                    now,
+                                ));
+                            }
+                            Err(e) => {
+                                self.show_error(format!("Не удалось перечитать: {}", e), now)
+                            }
+                        }
+                    }
+                    _ => self.notify("Новый объект ещё не записан", now),
+                }
+            }
+            MAct::ShowInList => {
+                self.session.close_item_without_save();
+                self.doc_dirty = false;
+                self.close_confirm = false;
+                self.editing = false;
+                self.picker_open = false;
+                self.field_focus = 0;
+                self.field_buf.clear();
+            }
+            MAct::CopyLink => {
+                let is_catalog_list = matches!(
+                    self.current_list_object().map(|(_, k)| k),
+                    Some(ObjectKind::Catalog)
+                );
+                let link = if let Some(item) = self.session.item.as_ref() {
+                    let kind = if item.model.object_kind == ObjectKind::Catalog {
+                        "Catalog"
+                    } else {
+                        "Document"
+                    };
+                    format!("e1c://local/{}.{}/{}", kind, item.object, item.number)
+                } else if is_catalog_list {
+                    let obj = self
+                        .current_list_object()
+                        .map(|(n, _)| n)
+                        .unwrap_or_default();
+                    let key = self
+                        .session
+                        .list
+                        .as_ref()
+                        .and_then(|l| l.rows.get(self.cat_sel))
+                        .map(|r| r.key.clone())
+                        .unwrap_or_default();
+                    format!("e1c://local/Catalog.{}/{}", obj, key)
+                } else if let Some(row) = self.selected_doc_row() {
+                    let obj = self
+                        .current_list_object()
+                        .map(|(n, _)| n)
+                        .unwrap_or_default();
+                    format!("e1c://local/Document.{}/{}", obj, row.number)
+                } else {
+                    String::new()
+                };
+                if link.is_empty() || link.ends_with('/') {
+                    self.notify("Нет выбранного документа", now);
+                } else {
+                    self.designer_clipboard = link.clone();
+                    self.toast_lines =
+                        Some(("Ссылка скопирована:".to_string(), link, now));
+                }
+            }
+            MAct::Find => {
+                self.doc_search_focus = true;
+                self.editing = false;
+                self.picker_open = false;
+                self.field_focus = 0;
+                self.field_buf.clear();
+            }
+            MAct::Help => {
+                self.module_messages = vec![
+                    "Справка по работе с документами:".to_string(),
+                    "Ins — создать документ; F2 — изменить; F9 — скопировать.".to_string(),
+                    "Del — пометить на удаление; Shift+Del — удалить.".to_string(),
+                    "F5 — обновить список; Ctrl+F — перейти к поиску.".to_string(),
+                    "В табличной части: Ins — добавить строку, F9 — скопировать строку,".to_string(),
+                    "Del — удалить строку, Ctrl+Shift+Up/Down — переместить строку.".to_string(),
+                    "«Провести и закрыть» записывает и проводит документ.".to_string(),
+                ];
+                self.messages_window_open = true;
+            }
+            MAct::CopyRow => {
+                let row = self.session.item.as_ref().and_then(|item| {
+                    item.tables
+                        .get("Товары")
+                        .and_then(|rows| rows.get(self.line_sel.max(0) as usize))
+                        .cloned()
+                });
+                match row {
+                    Some(row) => match self.session.item_add_row("Товары") {
+                        Ok(new_idx) => {
+                            for (col, val) in row {
+                                let _ = self.session.item_set_cell("Товары", new_idx, &col, val);
+                            }
+                            self.line_sel = new_idx as i32;
+                            self.sync_dirty();
+                        }
+                        Err(e) => {
+                            self.show_error(format!("Не удалось скопировать строку: {}", e), now)
+                        }
+                    },
+                    None => self.notify("Нет строки для копирования", now),
+                }
+            }
+            MAct::DeleteRow => {
+                let idx = self.line_sel.max(0) as usize;
+                let res = match self.session.item.as_mut() {
+                    Some(item) => item
+                        .remove_table_row("Товары", idx)
+                        .map_err(|e| e.to_string()),
+                    None => Err("нет открытого документа".to_string()),
+                };
+                match res {
+                    Ok(()) => {
+                        let n = self.item_line_count();
+                        self.line_sel = if n == 0 { 0 } else { idx.min(n - 1) as i32 };
+                        self.sync_dirty();
+                    }
+                    Err(e) => self.show_error(format!("Не удалось удалить строку: {}", e), now),
+                }
+            }
+            MAct::MoveRowUp | MAct::MoveRowDown => {
+                let up = matches!(action, MAct::MoveRowUp);
+                let idx = self.line_sel.max(0) as usize;
+                let mut moved = false;
+                if let Some(item) = self.session.item.as_mut() {
+                    if let Some(rows) = item.tables.get_mut("Товары") {
+                        if up && idx > 0 && idx < rows.len() {
+                            rows.swap(idx, idx - 1);
+                            moved = true;
+                            self.line_sel = (idx - 1) as i32;
+                        } else if !up && idx + 1 < rows.len() {
+                            rows.swap(idx, idx + 1);
+                            moved = true;
+                            self.line_sel = (idx + 1) as i32;
+                        }
+                    }
+                    if moved {
+                        item.dirty = true;
+                    }
+                }
+                if moved {
+                    self.sync_dirty();
+                } else {
+                    self.notify("Перемещение строки невозможно", now);
+                }
+            }
             MAct::SaveCopy => {
                 let target = save_copy_target();
                 self.save_notice = Some(save_copy_notice(&self.session, &target));
             }
-            MAct::None => {}
         }
     }
 }
@@ -10597,7 +11680,7 @@ impl eframe::App for App {
         let overlay_open = menu_open || self.doc_filter_menu;
         // The designer owns its keys (project menu / path prompt).
         if !self.mode_designer {
-            self.handle_keys(&ctx);
+            self.handle_keys(&ctx, ui.ctx().input(|i| i.time));
         }
         let pointer = ctx.input(|i| i.pointer.latest_pos());
         let clicked_raw = ctx.input(|i| i.pointer.primary_clicked());
@@ -11346,6 +12429,214 @@ mod tests {
             list_columns(&form.model),
             vec!["Дата", "Номер", "Проведен", "Комментарий"]
         );
+    }
+
+    #[test]
+    fn enterprise_write_persists_snapshot_and_initialize_restores_it() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let dir = std::env::temp_dir().join(format!(
+            "remove1c-snap-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_base = dir.join("FakeBase.dt");
+        // Simulate the enterprise write handler: seeded demo + new document written.
+        let mut app = App::blank();
+        app.session = Session::new();
+        app.session.seed_gui_demo();
+        app.session.apply_op("enterprise.openSection", "", "Заказы");
+        app.create_doc_gui();
+        assert!(app.session.item.is_some(), "document item form opens");
+        app.session.item_add_row("Товары").unwrap();
+        app.session
+            .item_set_cell("Товары", 0, "Номенклатура", Value::String("Демо-товар".into()))
+            .unwrap();
+        app.session
+            .item_set_cell("Товары", 0, "Цена", Value::Number(5.0))
+            .unwrap();
+        app.session.write_item().unwrap();
+        let before = app
+            .session
+            .db
+            .documents
+            .get("Заказы")
+            .map(|d| d.len())
+            .unwrap_or(0);
+        assert!(before >= 3, "two seeded docs + the written one, got {}", before);
+
+        // Persist through the same helper the GUI write handlers call.
+        let work = clone1c_rust::startup::work_dir_for(&fake_base);
+        std::fs::create_dir_all(&work).unwrap();
+        let snap = work.join("data.snapshot");
+        let _ = std::fs::remove_file(&snap);
+        app.data_snapshot_path = Some(snap.clone());
+        app.persist_data_snapshot();
+        assert!(snap.exists(), "data.snapshot must appear after write_item");
+        let text = std::fs::read_to_string(&snap).unwrap();
+        assert!(text.starts_with("remove1c-data-snapshot 1"));
+
+        // A fresh App initialized for the same base path restores the snapshot
+        // (the work dir is derived from source_path inside initialize).
+        let mut restored = App::blank();
+        restored.source_path = Some(fake_base.to_string_lossy().into_owned());
+        restored.initialize(Session::new(), false, None);
+        assert_eq!(
+            restored.data_snapshot_path.as_deref(),
+            Some(snap.as_path()),
+            "enterprise initialize must attach the work-dir snapshot"
+        );
+        let after = restored
+            .session
+            .db
+            .documents
+            .get("Заказы")
+            .map(|d| d.len())
+            .unwrap_or(0);
+        assert_eq!(after, before, "snapshot overlay restores written documents");
+        assert!(
+            restored
+                .session
+                .db
+                .document("Заказы", "00000003")
+                .is_some(),
+            "the newly written document number survives the round-trip"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    fn demo_app_with_list(object: &str) -> App {
+        let mut app = App::blank();
+        app.session = Session::new();
+        app.session.seed_gui_demo();
+        let (ok, detail) = app.session.apply_op("enterprise.openSection", "", object);
+        assert!(ok, "openSection {} failed: {}", object, detail);
+        app.doc_sel = 0;
+        app.cat_sel = 0;
+        app
+    }
+
+    #[test]
+    fn doclist_menu_actions_mark_unpost_refresh_copy_and_open() {
+        let mut app = demo_app_with_list("Заказы");
+        // mark / unmark the selected document
+        app.activate_menu_item(MAct::ToggleMark, 1.0);
+        assert!(app.session.db.document("Заказы", "00000001").unwrap().marked);
+        app.activate_menu_item(MAct::ToggleMark, 2.0);
+        assert!(!app.session.db.document("Заказы", "00000001").unwrap().marked);
+        // post + unpost the selected document
+        app.activate_menu_item(MAct::Post, 3.0);
+        assert!(app.session.db.document("Заказы", "00000001").unwrap().posted);
+        app.activate_menu_item(MAct::Unpost, 4.0);
+        assert!(!app.session.db.document("Заказы", "00000001").unwrap().posted);
+        // edit opens the item form
+        app.activate_menu_item(MAct::EditDoc, 5.0);
+        assert!(app.session.item.is_some());
+        assert_eq!(app.session.item.as_ref().unwrap().number, "00000001");
+        // show in list closes the item and refreshes the list
+        app.activate_menu_item(MAct::ShowInList, 6.0);
+        assert!(app.session.item.is_none());
+        assert_eq!(app.doc_rows().len(), 2);
+        // copy creates a new unnumbered document with the same lines
+        app.doc_sel = 0;
+        app.activate_menu_item(MAct::CopyDoc, 7.0);
+        let copy = app.session.item.as_ref().expect("copy item form");
+        assert!(copy.is_new);
+        assert_eq!(copy.table_rows("Товары").len(), 1);
+        app.activate_menu_item(MAct::ShowInList, 8.0);
+        // refresh keeps the list usable
+        app.activate_menu_item(MAct::RefreshList, 9.0);
+        assert_eq!(app.doc_rows().len(), 2);
+        // find focuses the search field
+        app.activate_menu_item(MAct::Find, 10.0);
+        assert!(app.doc_search_focus);
+    }
+
+    #[test]
+    fn tabular_menu_actions_add_copy_delete_and_move_rows() {
+        let mut app = demo_app_with_list("Заказы");
+        app.activate_menu_item(MAct::EditDoc, 1.0);
+        let form = app.session.item.as_ref().unwrap();
+        assert_eq!(form.table_rows("Товары").len(), 1);
+        app.line_sel = 0;
+        app.activate_menu_item(MAct::CopyRow, 2.0);
+        assert_eq!(
+            app.session.item.as_ref().unwrap().table_rows("Товары").len(),
+            2
+        );
+        assert_eq!(app.line_sel, 1);
+        let second_nom = app.session.item.as_ref().unwrap().table_rows("Товары")[1]
+            .get("Номенклатура")
+            .cloned();
+        assert!(matches!(second_nom, Some(Value::String(_))));
+        // move the copied row up
+        app.activate_menu_item(MAct::MoveRowUp, 3.0);
+        assert_eq!(app.line_sel, 0);
+        // delete it
+        app.activate_menu_item(MAct::DeleteRow, 4.0);
+        assert_eq!(
+            app.session.item.as_ref().unwrap().table_rows("Товары").len(),
+            1
+        );
+        app.activate_menu_item(MAct::Add, 5.0);
+        assert_eq!(
+            app.session.item.as_ref().unwrap().table_rows("Товары").len(),
+            2
+        );
+    }
+
+    #[test]
+    fn catalog_menu_actions_mark_copy_edit_and_delete() {
+        let mut app = demo_app_with_list("Номенклатура");
+        let initial = app.session.list.as_ref().unwrap().rows.len();
+        assert!(initial >= 2);
+        app.cat_sel = 0;
+        let code = app.session.list.as_ref().unwrap().rows[0].key.clone();
+        // mark toggles the item flag
+        app.activate_menu_item(MAct::ToggleMark, 1.0);
+        assert!(app.session.db.catalog_item("Номенклатура", &code).unwrap().marked);
+        let marked = app.session.list.as_ref().unwrap().rows[0].marked;
+        assert!(marked, "reloaded list shows the marked flag");
+        app.activate_menu_item(MAct::ToggleMark, 2.0);
+        assert!(!app.session.db.catalog_item("Номенклатура", &code).unwrap().marked);
+        // edit opens the catalog item
+        app.cat_sel = 0;
+        app.activate_menu_item(MAct::EditDoc, 3.0);
+        assert!(app.session.item.is_some());
+        assert_eq!(app.session.item.as_ref().unwrap().number, code);
+        // copy opens a new catalog item with "(копия)" in the name
+        app.activate_menu_item(MAct::CopyDoc, 4.0);
+        let copy = app.session.item.as_ref().unwrap();
+        assert!(copy.is_new);
+        let copied_name = copy
+            .fields
+            .get("Наименование")
+            .map(|v| v.to_1c_string())
+            .unwrap_or_default();
+        assert!(copied_name.ends_with("(копия)"), "got {}", copied_name);
+        app.activate_menu_item(MAct::ShowInList, 5.0);
+        // delete removes the selected item from the database
+        app.cat_sel = 0;
+        let code2 = app.session.list.as_ref().unwrap().rows[0].key.clone();
+        app.activate_menu_item(MAct::DeleteDoc, 6.0);
+        assert!(app.session.db.catalog_item("Номенклатура", &code2).is_none());
+        assert_eq!(app.session.list.as_ref().unwrap().rows.len(), initial - 1);
+        // search filters the catalog list through reload_current_list
+        app.doc_search = "ДТест".to_string();
+        app.reload_current_list();
+        let filtered = app.session.list.as_ref().unwrap().filtered_rows();
+        assert_eq!(filtered.len(), 1);
+        assert!(app.session
+            .list
+            .as_ref()
+            .unwrap()
+            .rows[filtered[0]]
+            .description
+            .contains("ДТест"));
     }
 }
 
