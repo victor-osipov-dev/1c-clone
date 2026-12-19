@@ -1742,6 +1742,8 @@ struct App {
     debug_result: String,
     /// Messages panel (F4) showing the event log.
     messages_window_open: bool,
+    /// `Сообщить(...)` output of the last finished debug module run.
+    module_messages: Vec<String>,
 }
 
 impl Default for App {
@@ -1895,6 +1897,7 @@ impl Default for App {
             debug_locals: String::new(),
             debug_result: String::new(),
             messages_window_open: false,
+            module_messages: Vec::new(),
         };
         // Optional startup project: CLONE1C_PROJECT=<path> opens a saved
         // configurator project (designer mode only).
@@ -7192,6 +7195,7 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
                     match result {
                         Ok(run) => {
                             self.debug_status = "Завершено".to_string();
+                            self.module_messages = run.output.clone();
                             self.debug_result = format!("{:?}", run);
                         }
                         Err(e) => {
@@ -7317,7 +7321,23 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
             .open(&mut open)
             .default_width(560.0)
             .show(ctx, |ui| {
-                ui.label(format!("Записей журнала: {}", rows.len()));
+                ui.label(format!(
+                    "Записей журнала: {}, сообщений модуля: {}",
+                    rows.len(),
+                    self.module_messages.len()
+                ));
+                if !self.module_messages.is_empty() {
+                    ui.label("Вывод модуля (Сообщить):");
+                    egui::ScrollArea::vertical()
+                        .id_salt("module_messages")
+                        .max_height(120.0)
+                        .show(ui, |ui| {
+                            for message in &self.module_messages {
+                                ui.label(message);
+                            }
+                        });
+                    ui.separator();
+                }
                 egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                     if rows.is_empty() {
                         ui.label("Журнал событий пуст");
@@ -7328,6 +7348,7 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
                 });
                 if ui.button("Очистить").clicked() {
                     self.session.db.event_log.clear();
+                    self.module_messages.clear();
                 }
             });
         self.messages_window_open = open;
