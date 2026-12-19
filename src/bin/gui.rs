@@ -303,6 +303,22 @@ enum NodeTarget {
         object: String,
         attribute: String,
     },
+    /// Tabular section of a verbatim-preserved object.
+    PreservedTabular {
+        object: String,
+        section: String,
+    },
+    /// Attribute of a preserved object's tabular section.
+    PreservedTabularAttribute {
+        object: String,
+        section: String,
+        attribute: String,
+    },
+    /// Form of a verbatim-preserved object.
+    PreservedForm {
+        object: String,
+        form: String,
+    },
 }
 
 /// Hit rectangles collected while drawing the properties panel; the click
@@ -2943,6 +2959,24 @@ impl App {
                     attribute: parts[3].to_string(),
                 });
             }
+            if parts.get(2) == Some(&"tab") && parts.len() >= 4 {
+                let object = parts[1].to_string();
+                let section = parts[3].to_string();
+                if parts.get(4) == Some(&"attr") && parts.len() >= 6 {
+                    return Some(NodeTarget::PreservedTabularAttribute {
+                        object,
+                        section,
+                        attribute: parts[5].to_string(),
+                    });
+                }
+                return Some(NodeTarget::PreservedTabular { object, section });
+            }
+            if parts.get(2) == Some(&"form") && parts.len() >= 4 {
+                return Some(NodeTarget::PreservedForm {
+                    object: parts[1].to_string(),
+                    form: parts[3].to_string(),
+                });
+            }
             return None;
         }
         let object = self.project_object_ref(parts[1])?;
@@ -3247,13 +3281,26 @@ impl App {
                             value: type_name(&attribute.ty),
                         });
                     }
+                    out.push(PLine::Section("Табличные части".into()));
+                    out.push(PLine::Buttons(vec![(
+                        PropAction::AddTabular,
+                        "Добавить".into(),
+                    )]));
+                    for section in &meta.tabular_sections {
+                        out.push(PLine::Item {
+                            key: format!("{}:tab:{}", key, section.name),
+                            label: section.name.clone(),
+                            value: format!("{} реквизит(ов)", section.attributes.len()),
+                        });
+                    }
                     if !meta.forms.is_empty() {
                         out.push(PLine::Section("Формы".into()));
                         for form in &meta.forms {
-                            out.push(PLine::Pair(
-                                form.name.clone(),
-                                form_kind_label(form.kind).into(),
-                            ));
+                            out.push(PLine::Item {
+                                key: format!("{}:form:{}", key, form.name),
+                                label: form.name.clone(),
+                                value: form_kind_label(form.kind).into(),
+                            });
                         }
                     }
                     out.push(PLine::Section("Модуль объекта".into()));
@@ -3323,6 +3370,158 @@ impl App {
                         },
                     ),
                 ]));
+                out.push(PLine::Pair("Объект".into(), object.clone()));
+                if let Some((node, message)) = &self.designer_warning {
+                    if node == key {
+                        out.push(PLine::Warning(message.clone()));
+                    }
+                }
+            }
+            NodeTarget::PreservedTabular { object, section } => {
+                let Some(ts) = model
+                    .preserved_objects
+                    .iter()
+                    .find(|o| &o.name == object)
+                    .and_then(|o| o.to_metadata())
+                    .and_then(|m| m.tabular_sections.into_iter().find(|s| &s.name == section))
+                else {
+                    return Vec::new();
+                };
+                out.push(PLine::Section("Табличная часть".into()));
+                out.push(PLine::Edit {
+                    field: PropField::TabName,
+                    label: "Имя".into(),
+                    value: ts.name.clone(),
+                });
+                out.push(PLine::Edit {
+                    field: PropField::TabSynonym,
+                    label: "Синоним".into(),
+                    value: ts.synonym.clone(),
+                });
+                out.push(PLine::Section("Реквизиты".into()));
+                out.push(PLine::Buttons(vec![(
+                    PropAction::AddTabularAttribute,
+                    "Добавить".into(),
+                )]));
+                for attribute in &ts.attributes {
+                    out.push(PLine::Item {
+                        key: format!("{}:attr:{}", key, attribute.name),
+                        label: attribute.name.clone(),
+                        value: type_name(&attribute.ty),
+                    });
+                }
+                out.push(PLine::Buttons(vec![
+                    (PropAction::RemoveTabular, "Удалить табличную часть".into()),
+                    (PropAction::RenameTabular, "Переименовать".into()),
+                ]));
+                if let Some((node, message)) = &self.designer_warning {
+                    if node == key {
+                        out.push(PLine::Warning(message.clone()));
+                    }
+                }
+            }
+            NodeTarget::PreservedTabularAttribute {
+                object,
+                section,
+                attribute,
+            } => {
+                let Some(attr) = model
+                    .preserved_objects
+                    .iter()
+                    .find(|o| &o.name == object)
+                    .and_then(|o| o.to_metadata())
+                    .and_then(|m| {
+                        m.tabular_sections
+                            .into_iter()
+                            .find(|s| &s.name == section)
+                    })
+                    .and_then(|ts| ts.attributes.into_iter().find(|a| &a.name == attribute))
+                else {
+                    return Vec::new();
+                };
+                out.push(PLine::Section("Реквизит табличной части".into()));
+                out.push(PLine::Edit {
+                    field: PropField::AttrName,
+                    label: "Имя".into(),
+                    value: attr.name.clone(),
+                });
+                out.push(PLine::Edit {
+                    field: PropField::AttrSynonym,
+                    label: "Синоним".into(),
+                    value: attr.synonym.clone(),
+                });
+                out.push(PLine::Type {
+                    label: "Тип".into(),
+                    value: type_name(&attr.ty),
+                });
+                out.push(PLine::Pair(
+                    "Обязательный".into(),
+                    if attr.required { "Да" } else { "Нет" }.into(),
+                ));
+                out.push(PLine::Buttons(vec![
+                    (PropAction::RemoveAttribute, "Удалить".into()),
+                    (PropAction::RenameAttribute, "Переименовать".into()),
+                    (
+                        PropAction::ToggleRequired,
+                        if attr.required {
+                            "Снять обязательный".into()
+                        } else {
+                            "Сделать обязательным".into()
+                        },
+                    ),
+                ]));
+                out.push(PLine::Pair("Табличная часть".into(), section.clone()));
+                if let Some((node, message)) = &self.designer_warning {
+                    if node == key {
+                        out.push(PLine::Warning(message.clone()));
+                    }
+                }
+            }
+            NodeTarget::PreservedForm { object, form } => {
+                let Some(meta) = model
+                    .preserved_objects
+                    .iter()
+                    .find(|o| &o.name == object)
+                    .and_then(|o| o.to_metadata())
+                else {
+                    return Vec::new();
+                };
+                let Some(f) = meta.forms.iter().find(|f| &f.name == form) else {
+                    return Vec::new();
+                };
+                out.push(PLine::Section("Форма".into()));
+                out.push(PLine::Edit {
+                    field: PropField::FormName,
+                    label: "Имя".into(),
+                    value: f.name.clone(),
+                });
+                out.push(PLine::Pair(
+                    "Вид".into(),
+                    form_kind_label(f.kind).into(),
+                ));
+                if let Some(layout) = &f.layout {
+                    out.push(PLine::Pair(
+                        "Макет".into(),
+                        format!(
+                            "{} элем., {} событий",
+                            layout.elements.len(),
+                            layout.events.len()
+                        ),
+                    ));
+                }
+                out.push(PLine::Section("Модуль формы".into()));
+                out.push(PLine::Module {
+                    field: PropField::FormModule,
+                    label: String::new(),
+                    text: f.module.clone(),
+                });
+                out.push(PLine::Note(
+                    "Enter - перенос строки, Ctrl+Enter - применить".into(),
+                ));
+                out.push(PLine::Buttons(vec![(
+                    PropAction::ApplyModule,
+                    "Применить".into(),
+                )]));
                 out.push(PLine::Pair("Объект".into(), object.clone()));
                 if let Some((node, message)) = &self.designer_warning {
                     if node == key {
@@ -3528,6 +3727,25 @@ impl App {
                 self.designer_expanded.insert(format!("obj:{}:attrs", object));
                 return;
             }
+            NodeTarget::PreservedTabular { object, section } => {
+                self.designer_expanded.insert(format!("obj:{}", object));
+                self.designer_expanded.insert(format!("obj:{}:tabs", object));
+                self.designer_expanded.insert(format!("obj:{}:tab:{}", object, section));
+                return;
+            }
+            NodeTarget::PreservedTabularAttribute {
+                object, section, ..
+            } => {
+                self.designer_expanded.insert(format!("obj:{}", object));
+                self.designer_expanded.insert(format!("obj:{}:tabs", object));
+                self.designer_expanded.insert(format!("obj:{}:tab:{}", object, section));
+                return;
+            }
+            NodeTarget::PreservedForm { object, .. } => {
+                self.designer_expanded.insert(format!("obj:{}", object));
+                self.designer_expanded.insert(format!("obj:{}:forms", object));
+                return;
+            }
             _ => {}
         }
         let (object, extra) = match target {
@@ -3544,7 +3762,11 @@ impl App {
             NodeTarget::FormElement { object, form, .. } => {
                 (object, Some(format!("form:{}", form)))
             }
-            NodeTarget::PreservedObject { .. } | NodeTarget::PreservedAttribute { .. } => return,
+            NodeTarget::PreservedObject { .. }
+            | NodeTarget::PreservedAttribute { .. }
+            | NodeTarget::PreservedTabular { .. }
+            | NodeTarget::PreservedTabularAttribute { .. }
+            | NodeTarget::PreservedForm { .. } => return,
         };
         let base = format!("obj:{}", object_ref_name(object));
         self.designer_expanded.insert(base.clone());
@@ -3620,6 +3842,38 @@ impl App {
                 ) => editor::set_preserved_attribute_synonym(project, object, attribute, &text),
                 (PropField::ObjectModule, NodeTarget::PreservedObject { name }) => {
                     editor::set_preserved_object_module(project, name, &text)
+                }
+                (PropField::TabName, NodeTarget::PreservedTabular { object, section }) => {
+                    editor::rename_preserved_tabular_section(project, object, section, &text)
+                }
+                (PropField::TabSynonym, NodeTarget::PreservedTabular { object, section }) => {
+                    editor::set_preserved_tabular_section_synonym(project, object, section, &text)
+                }
+                (
+                    PropField::AttrName,
+                    NodeTarget::PreservedTabularAttribute {
+                        object,
+                        section,
+                        attribute,
+                    },
+                ) => editor::rename_preserved_tabular_attribute(
+                    project, object, section, attribute, &text,
+                ),
+                (
+                    PropField::AttrSynonym,
+                    NodeTarget::PreservedTabularAttribute {
+                        object,
+                        section,
+                        attribute,
+                    },
+                ) => editor::set_preserved_tabular_attribute_synonym(
+                    project, object, section, attribute, &text,
+                ),
+                (PropField::FormName, NodeTarget::PreservedForm { object, form }) => {
+                    editor::rename_preserved_form(project, object, form, &text)
+                }
+                (PropField::FormModule, NodeTarget::PreservedForm { object, form }) => {
+                    editor::set_preserved_form_module(project, object, form, &text)
                 }
                 (
                     PropField::AttrSynonym,
@@ -3831,6 +4085,16 @@ impl App {
                 }
                 None => return,
             },
+            NodeTarget::PreservedTabularAttribute {
+                object,
+                section,
+                attribute,
+            } => match self.project.as_mut() {
+                Some(project) => editor::set_preserved_tabular_attribute_type(
+                    project, object, section, attribute, ty,
+                ),
+                None => return,
+            },
             _ => Ok(()),
         };
         match result {
@@ -4024,6 +4288,131 @@ impl App {
                 if let Some(project) = self.project.as_mut() {
                     result = editor::set_preserved_attribute_required(
                         project, object, attribute, !required,
+                    );
+                }
+                if result.is_ok() {
+                    select = Some(node.clone());
+                }
+            }
+            (PropAction::AddTabular, NodeTarget::PreservedObject { name }) => {
+                let existing: Vec<String> = self
+                    .project
+                    .as_ref()
+                    .and_then(|p| p.model.preserved_object(name))
+                    .and_then(|o| o.to_metadata())
+                    .map(|m| {
+                        m.tabular_sections
+                            .into_iter()
+                            .map(|s| s.name)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let section_name = unique_name("ТабличнаяЧасть", &existing);
+                if let Some(project) = self.project.as_mut() {
+                    result = editor::add_preserved_tabular_section(
+                        project,
+                        name,
+                        TabularDef::new(&section_name, &section_name),
+                    );
+                }
+                if result.is_ok() {
+                    select = Some(format!("{}:tab:{}", node, section_name));
+                }
+            }
+            (
+                PropAction::RemoveTabular,
+                NodeTarget::PreservedTabular { object, section },
+            ) => {
+                if let Some(project) = self.project.as_mut() {
+                    result = editor::remove_preserved_tabular_section(project, object, section);
+                }
+                if result.is_ok() {
+                    select = Some(format!("obj:{}", object));
+                }
+            }
+            (PropAction::RenameTabular, NodeTarget::PreservedTabular { section, .. }) => {
+                self.designer_focus = Some((node.clone(), PropField::TabName));
+                self.designer_edit = section.clone();
+                return;
+            }
+            (
+                PropAction::AddTabularAttribute,
+                NodeTarget::PreservedTabular { object, section },
+            ) => {
+                let existing: Vec<String> = self
+                    .project
+                    .as_ref()
+                    .and_then(|p| p.model.preserved_object(object))
+                    .and_then(|o| o.to_metadata())
+                    .and_then(|m| {
+                        m.tabular_sections
+                            .into_iter()
+                            .find(|s| &s.name == section)
+                    })
+                    .map(|s| s.attributes.into_iter().map(|a| a.name).collect())
+                    .unwrap_or_default();
+                let attr_name = unique_name("Реквизит", &existing);
+                if let Some(project) = self.project.as_mut() {
+                    result = editor::add_preserved_tabular_attribute(
+                        project,
+                        object,
+                        section,
+                        AttrDef::new(&attr_name, &attr_name, DType::String),
+                    );
+                }
+                if result.is_ok() {
+                    select = Some(format!("{}:attr:{}", node, attr_name));
+                }
+            }
+            (
+                PropAction::RemoveAttribute,
+                NodeTarget::PreservedTabularAttribute {
+                    object,
+                    section,
+                    attribute,
+                },
+            ) => {
+                if let Some(project) = self.project.as_mut() {
+                    result = editor::remove_preserved_tabular_attribute(
+                        project, object, section, attribute,
+                    );
+                }
+                if result.is_ok() {
+                    select = Some(format!("obj:{}:tab:{}", object, section));
+                }
+            }
+            (
+                PropAction::RenameAttribute,
+                NodeTarget::PreservedTabularAttribute { attribute, .. },
+            ) => {
+                self.designer_focus = Some((node.clone(), PropField::AttrName));
+                self.designer_edit = attribute.clone();
+                return;
+            }
+            (
+                PropAction::ToggleRequired,
+                NodeTarget::PreservedTabularAttribute {
+                    object,
+                    section,
+                    attribute,
+                },
+            ) => {
+                let required = self
+                    .project
+                    .as_ref()
+                    .and_then(|p| p.model.preserved_object(object))
+                    .and_then(|o| o.to_metadata())
+                    .and_then(|m| {
+                        m.tabular_sections
+                            .into_iter()
+                            .find(|s| &s.name == section)
+                    })
+                    .and_then(|ts| ts.attributes.into_iter().find(|a| &a.name == attribute))
+                    .map(|a| a.required)
+                    .unwrap_or(false);
+                if let Some(project) = self.project.as_mut() {
+                    result = editor::set_preserved_tabular_attribute_required(
+                        project, object, section, attribute, !required,
                     );
                 }
                 if result.is_ok() {

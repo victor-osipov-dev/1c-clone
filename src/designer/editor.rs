@@ -307,6 +307,164 @@ pub fn set_preserved_object_module(
     Ok(())
 }
 
+pub fn add_preserved_tabular_section(
+    project: &mut Project,
+    object: &str,
+    section: TabularDef,
+) -> Result<(), ModelError> {
+    project
+        .model
+        .add_preserved_tabular_section(object, section)?;
+    project.mark_dirty();
+    Ok(())
+}
+
+pub fn remove_preserved_tabular_section(
+    project: &mut Project,
+    object: &str,
+    section: &str,
+) -> Result<(), ModelError> {
+    project
+        .model
+        .remove_preserved_tabular_section(object, section)?;
+    project.mark_dirty();
+    Ok(())
+}
+
+pub fn rename_preserved_tabular_section(
+    project: &mut Project,
+    object: &str,
+    old: &str,
+    new: &str,
+) -> Result<(), ModelError> {
+    project
+        .model
+        .rename_preserved_tabular_section(object, old, new)?;
+    project.mark_dirty();
+    Ok(())
+}
+
+pub fn set_preserved_tabular_section_synonym(
+    project: &mut Project,
+    object: &str,
+    section: &str,
+    synonym: &str,
+) -> Result<(), ModelError> {
+    project
+        .model
+        .set_preserved_tabular_section_synonym(object, section, synonym)?;
+    project.mark_dirty();
+    Ok(())
+}
+
+pub fn add_preserved_tabular_attribute(
+    project: &mut Project,
+    object: &str,
+    section: &str,
+    attribute: AttrDef,
+) -> Result<(), ModelError> {
+    project
+        .model
+        .add_preserved_tabular_attribute(object, section, attribute)?;
+    project.mark_dirty();
+    Ok(())
+}
+
+pub fn remove_preserved_tabular_attribute(
+    project: &mut Project,
+    object: &str,
+    section: &str,
+    attribute: &str,
+) -> Result<(), ModelError> {
+    project
+        .model
+        .remove_preserved_tabular_attribute(object, section, attribute)?;
+    project.mark_dirty();
+    Ok(())
+}
+
+pub fn rename_preserved_tabular_attribute(
+    project: &mut Project,
+    object: &str,
+    section: &str,
+    old: &str,
+    new: &str,
+) -> Result<(), ModelError> {
+    project
+        .model
+        .rename_preserved_tabular_attribute(object, section, old, new)?;
+    project.mark_dirty();
+    Ok(())
+}
+
+pub fn set_preserved_tabular_attribute_synonym(
+    project: &mut Project,
+    object: &str,
+    section: &str,
+    attribute: &str,
+    synonym: &str,
+) -> Result<(), ModelError> {
+    project.model.set_preserved_tabular_attribute_synonym(
+        object, section, attribute, synonym,
+    )?;
+    project.mark_dirty();
+    Ok(())
+}
+
+pub fn set_preserved_tabular_attribute_type(
+    project: &mut Project,
+    object: &str,
+    section: &str,
+    attribute: &str,
+    ty: TypeDef,
+) -> Result<(), ModelError> {
+    project
+        .model
+        .set_preserved_tabular_attribute_type(object, section, attribute, ty)?;
+    project.mark_dirty();
+    Ok(())
+}
+
+pub fn set_preserved_tabular_attribute_required(
+    project: &mut Project,
+    object: &str,
+    section: &str,
+    attribute: &str,
+    required: bool,
+) -> Result<(), ModelError> {
+    project.model.set_preserved_tabular_attribute_required(
+        object, section, attribute, required,
+    )?;
+    project.mark_dirty();
+    Ok(())
+}
+
+pub fn rename_preserved_form(
+    project: &mut Project,
+    object: &str,
+    old: &str,
+    new: &str,
+) -> Result<(), ModelError> {
+    project
+        .model
+        .rename_preserved_form(object, old, new)?;
+    project.mark_dirty();
+    Ok(())
+}
+
+pub fn set_preserved_form_module(
+    project: &mut Project,
+    object: &str,
+    form: &str,
+    module: &str,
+) -> Result<(), ModelError> {
+    project
+        .model
+        .set_preserved_form_module(object, form, module)?;
+    project.mark_dirty();
+    Ok(())
+}
+
 pub fn set_preserved_attribute_required(
     project: &mut Project,
     object: &str,

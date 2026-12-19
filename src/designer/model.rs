@@ -1734,6 +1734,294 @@ impl ConfigModel {
         })
     }
 
+    pub fn add_preserved_tabular_section(
+        &mut self,
+        object: &str,
+        section: TabularDef,
+    ) -> Result<(), ModelError> {
+        check_name(&section.name)?;
+        self.update_preserved_object(object, |meta| {
+            ensure_unique(
+                meta.tabular_sections.iter().map(|s| s.name.as_str()),
+                &section.name,
+                "tabular section",
+            )?;
+            meta.tabular_sections.push(tabular_to_meta(&section));
+            Ok(())
+        })
+    }
+
+    pub fn remove_preserved_tabular_section(
+        &mut self,
+        object: &str,
+        section: &str,
+    ) -> Result<(), ModelError> {
+        self.update_preserved_object(object, |meta| {
+            let pos = meta
+                .tabular_sections
+                .iter()
+                .position(|s| s.name == section)
+                .ok_or_else(|| ModelError::NotFound {
+                    kind: "tabular section".into(),
+                    name: section.to_string(),
+                })?;
+            meta.tabular_sections.remove(pos);
+            Ok(())
+        })
+    }
+
+    pub fn rename_preserved_tabular_section(
+        &mut self,
+        object: &str,
+        old: &str,
+        new: &str,
+    ) -> Result<(), ModelError> {
+        check_name(new)?;
+        self.update_preserved_object(object, |meta| {
+            if old != new {
+                ensure_unique(
+                    meta.tabular_sections.iter().map(|s| s.name.as_str()),
+                    new,
+                    "tabular section",
+                )?;
+            }
+            let section = meta
+                .tabular_sections
+                .iter_mut()
+                .find(|s| s.name == old)
+                .ok_or_else(|| ModelError::NotFound {
+                    kind: "tabular section".into(),
+                    name: old.to_string(),
+                })?;
+            section.name = new.to_string();
+            Ok(())
+        })
+    }
+
+    pub fn set_preserved_tabular_section_synonym(
+        &mut self,
+        object: &str,
+        section: &str,
+        synonym: &str,
+    ) -> Result<(), ModelError> {
+        self.update_preserved_object(object, |meta| {
+            let target = meta
+                .tabular_sections
+                .iter_mut()
+                .find(|s| s.name == section)
+                .ok_or_else(|| ModelError::NotFound {
+                    kind: "tabular section".into(),
+                    name: section.to_string(),
+                })?;
+            target.synonym = synonym.to_string();
+            Ok(())
+        })
+    }
+
+    fn update_preserved_section<F>(
+        &mut self,
+        object: &str,
+        section: &str,
+        edit: F,
+    ) -> Result<(), ModelError>
+    where
+        F: FnOnce(&mut meta::TabularSection) -> Result<(), ModelError>,
+    {
+        let section = section.to_string();
+        self.update_preserved_object(object, |meta| {
+            let target = meta
+                .tabular_sections
+                .iter_mut()
+                .find(|s| s.name == section)
+                .ok_or_else(|| ModelError::NotFound {
+                    kind: "tabular section".into(),
+                    name: section.clone(),
+                })?;
+            edit(target)
+        })
+    }
+
+    pub fn add_preserved_tabular_attribute(
+        &mut self,
+        object: &str,
+        section: &str,
+        attribute: AttrDef,
+    ) -> Result<(), ModelError> {
+        check_name(&attribute.name)?;
+        self.update_preserved_section(object, section, |ts| {
+            ensure_unique(
+                ts.attributes.iter().map(|a| a.name.as_str()),
+                &attribute.name,
+                "attribute",
+            )?;
+            ts.attributes.push(attr_to_meta(&attribute));
+            Ok(())
+        })
+    }
+
+    pub fn remove_preserved_tabular_attribute(
+        &mut self,
+        object: &str,
+        section: &str,
+        attribute: &str,
+    ) -> Result<(), ModelError> {
+        self.update_preserved_section(object, section, |ts| {
+            let pos = ts
+                .attributes
+                .iter()
+                .position(|a| a.name == attribute)
+                .ok_or_else(|| ModelError::NotFound {
+                    kind: "attribute".into(),
+                    name: attribute.to_string(),
+                })?;
+            ts.attributes.remove(pos);
+            Ok(())
+        })
+    }
+
+    pub fn rename_preserved_tabular_attribute(
+        &mut self,
+        object: &str,
+        section: &str,
+        old: &str,
+        new: &str,
+    ) -> Result<(), ModelError> {
+        check_name(new)?;
+        self.update_preserved_section(object, section, |ts| {
+            if old != new {
+                ensure_unique(
+                    ts.attributes.iter().map(|a| a.name.as_str()),
+                    new,
+                    "attribute",
+                )?;
+            }
+            let attribute = ts
+                .attributes
+                .iter_mut()
+                .find(|a| a.name == old)
+                .ok_or_else(|| ModelError::NotFound {
+                    kind: "attribute".into(),
+                    name: old.to_string(),
+                })?;
+            attribute.name = new.to_string();
+            Ok(())
+        })
+    }
+
+    pub fn set_preserved_tabular_attribute_synonym(
+        &mut self,
+        object: &str,
+        section: &str,
+        attribute: &str,
+        synonym: &str,
+    ) -> Result<(), ModelError> {
+        self.update_preserved_section(object, section, |ts| {
+            let target = ts
+                .attributes
+                .iter_mut()
+                .find(|a| a.name == attribute)
+                .ok_or_else(|| ModelError::NotFound {
+                    kind: "attribute".into(),
+                    name: attribute.to_string(),
+                })?;
+            target.synonym = synonym.to_string();
+            Ok(())
+        })
+    }
+
+    pub fn set_preserved_tabular_attribute_type(
+        &mut self,
+        object: &str,
+        section: &str,
+        attribute: &str,
+        ty: TypeDef,
+    ) -> Result<(), ModelError> {
+        self.update_preserved_section(object, section, |ts| {
+            let target = ts
+                .attributes
+                .iter_mut()
+                .find(|a| a.name == attribute)
+                .ok_or_else(|| ModelError::NotFound {
+                    kind: "attribute".into(),
+                    name: attribute.to_string(),
+                })?;
+            target.ty = type_to_meta(&ty);
+            Ok(())
+        })
+    }
+
+    pub fn set_preserved_tabular_attribute_required(
+        &mut self,
+        object: &str,
+        section: &str,
+        attribute: &str,
+        required: bool,
+    ) -> Result<(), ModelError> {
+        self.update_preserved_section(object, section, |ts| {
+            let target = ts
+                .attributes
+                .iter_mut()
+                .find(|a| a.name == attribute)
+                .ok_or_else(|| ModelError::NotFound {
+                    kind: "attribute".into(),
+                    name: attribute.to_string(),
+                })?;
+            target.required = required;
+            Ok(())
+        })
+    }
+
+    pub fn rename_preserved_form(
+        &mut self,
+        object: &str,
+        old: &str,
+        new: &str,
+    ) -> Result<(), ModelError> {
+        check_name(new)?;
+        self.update_preserved_object(object, |meta| {
+            if old != new {
+                ensure_unique(
+                    meta.forms.iter().map(|f| f.name.as_str()),
+                    new,
+                    "form",
+                )?;
+            }
+            let form = meta
+                .forms
+                .iter_mut()
+                .find(|f| f.name == old)
+                .ok_or_else(|| ModelError::NotFound {
+                    kind: "form".into(),
+                    name: old.to_string(),
+                })?;
+            form.name = new.to_string();
+            Ok(())
+        })
+    }
+
+    pub fn set_preserved_form_module(
+        &mut self,
+        object: &str,
+        form_name: &str,
+        module: &str,
+    ) -> Result<(), ModelError> {
+        self.update_preserved_object(object, |meta| {
+            let form = meta
+                .forms
+                .iter_mut()
+                .find(|f| f.name == form_name)
+                .ok_or_else(|| ModelError::NotFound {
+                    kind: "form".into(),
+                    name: form_name.to_string(),
+                })?;
+            form.module = module.to_string();
+            if let Some(layout) = &mut form.layout {
+                layout.module = module.to_string();
+            }
+            Ok(())
+        })
+    }
+
     pub fn set_preserved_attribute_required(
         &mut self,
         object: &str,
@@ -3546,6 +3834,81 @@ mod tests {
         assert!(editable
             .add_preserved_attribute("НетТакого", AttrDef::new("X", "X", TypeDef::String))
             .is_err());
+
+        editable
+            .add_preserved_tabular_section("СтавкиНДС", TabularDef::new("Строки", "Строки"))
+            .unwrap();
+        editable
+            .add_preserved_tabular_attribute(
+                "СтавкиНДС",
+                "Строки",
+                AttrDef::new("Сумма", "Сумма", TypeDef::String),
+            )
+            .unwrap();
+        editable
+            .rename_preserved_tabular_attribute("СтавкиНДС", "Строки", "Сумма", "Итого")
+            .unwrap();
+        editable
+            .set_preserved_tabular_attribute_synonym("СтавкиНДС", "Строки", "Итого", "Итог")
+            .unwrap();
+        editable
+            .set_preserved_tabular_attribute_type(
+                "СтавкиНДС",
+                "Строки",
+                "Итого",
+                TypeDef::Number { precision: 12, scale: 2 },
+            )
+            .unwrap();
+        editable
+            .set_preserved_tabular_attribute_required("СтавкиНДС", "Строки", "Итого", true)
+            .unwrap();
+        editable
+            .set_preserved_tabular_section_synonym("СтавкиНДС", "Строки", "Строки НДС")
+            .unwrap();
+        editable
+            .set_preserved_form_module(
+                "СтавкиНДС",
+                "ФормаЭлемента",
+                "Процедура Новая()\nКонецПроцедуры",
+            )
+            .unwrap();
+        editable
+            .rename_preserved_form("СтавкиНДС", "ФормаЭлемента", "ФормаНовая")
+            .unwrap();
+        let exported = editable.to_configuration();
+        let object = exported.object("СтавкиНДС").unwrap();
+        let section = object.tabular_section("Строки").unwrap();
+        assert_eq!(section.synonym, "Строки НДС");
+        let attr = &section.attributes[0];
+        assert_eq!(attr.name, "Итого");
+        assert_eq!(attr.synonym, "Итог");
+        assert!(attr.required);
+        assert_eq!(
+            attr.ty,
+            crate::meta::TypeDef::Number { length: 12, precision: 2 }
+        );
+        let form = &object.forms[0];
+        assert_eq!(form.name, "ФормаНовая");
+        assert_eq!(form.module, "Процедура Новая()\nКонецПроцедуры");
+        assert_eq!(
+            form.layout.as_ref().unwrap().module,
+            "Процедура Новая()\nКонецПроцедуры"
+        );
+        assert_eq!(form.layout.as_ref().unwrap().elements.len(), 1);
+        editable
+            .remove_preserved_tabular_attribute("СтавкиНДС", "Строки", "Итого")
+            .unwrap();
+        assert!(editable
+            .to_configuration()
+            .object("СтавкиНДС")
+            .unwrap()
+            .tabular_section("Строки")
+            .unwrap()
+            .attributes
+            .is_empty());
+        editable
+            .remove_preserved_tabular_section("СтавкиНДС", "Строки")
+            .unwrap();
     }
 
     fn sample_model() -> ConfigModel {
