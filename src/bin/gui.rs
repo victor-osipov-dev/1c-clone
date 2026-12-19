@@ -7159,6 +7159,35 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
         let b_back = egui::Rect::from_min_size(egui::pos2(x + w - 80.0, by), egui::vec2(61.0, 27.0));
         btn(p, b_back, "Назад", egui::Color32::WHITE, BTN_BORDER, false);
 
+        let layout_buttons: Vec<(egui::Rect, String, String)> =
+            if item.model.layout_geometry.is_empty() {
+                Vec::new()
+            } else {
+                let scale = ((w - 24.0) / 800.0).clamp(0.45, 1.0);
+                item.model
+                    .render_layout(800.0, 600.0)
+                    .into_iter()
+                    .filter(|e| matches!(e.kind, ElementKind::Button))
+                    .take(8)
+                    .map(|e| {
+                        let rect = egui::Rect::from_min_size(
+                            egui::pos2(
+                                x + 12.0 + (e.x as f32) * scale,
+                                top + 82.0 + (e.y as f32) * scale,
+                            ),
+                            egui::vec2(
+                                ((e.width as f32) * scale).max(60.0),
+                                ((e.height as f32) * scale).max(20.0),
+                            ),
+                        );
+                        (rect, e.name, e.title)
+                    })
+                    .collect()
+            };
+        for (rect, _name, title) in &layout_buttons {
+            btn(p, *rect, title, egui::Color32::WHITE, BTN_BORDER, false);
+        }
+
         let mut field_rects: Vec<(egui::Rect, String, String, u8)> = Vec::new();
         let mut fy = top + 82.0;
         if is_doc {
@@ -7242,6 +7271,15 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
                     let _ = self.session.write_item();
                     self.sync_dirty();
                     return;
+                }
+                for (rect, name, _title) in &layout_buttons {
+                    if rect.contains(pos) {
+                        let action = name.clone();
+                        if let Some(item_form) = self.session.item.as_mut() {
+                            let _ = item_form.apply_command(&action, &mut self.session.db);
+                        }
+                        return;
+                    }
                 }
                 for (r, name, value, focus) in &field_rects {
                     if r.contains(pos) {
