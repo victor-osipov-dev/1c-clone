@@ -99,7 +99,7 @@
 - [~] COM-соединение, внешние источники данных (схема `meta::external`: источник/тип подключения/таблицы/поля; строки `query::external` и запросы через СКД; живая загрузка CSV-файла и CSV по HTTP (`ExternalTableData::load_csv`/`load_http_csv`) с типами по метаданным; ODBC-провайдер через `odbc32.dll` на Windows (`ExternalTableData::load_odbc`: SQLAllocHandle/SQLDriverConnectW/SQLExecDirectW/SQLFetch/SQLGetData, типизация по метаданным; на других ОС — заглушка); реальное подключение требует DSN/драйвера)
 - [~] Расширения конфигурации (модель `meta::extension`: добавление объектов и правка/переопределение модулей, реквизитов, ТЧ, форм; формат файла и применение к базе — дальше)
 - [~] Отчёты и печатные формы (отчёт = СКД + печатный шаблон: области, параметры, повтор строк — `report`; редактор/сохранение шаблонов — дальше)
-- [~] Упаковка под другие ОС (кроссплатформенные `scripts/package.ps1` и `scripts/package.sh` собирают `dist/clone1c-<version>-<platform>.tar.gz` с релизными бинарями; CI-матрица `.github/workflows/package.yml` для ubuntu/macos/windows; проверено создание архива в Windows и синтаксис shell-скрипта; реальная сборка и запуск на Linux/macOS требуют CI)
+- [~] Упаковка под другие ОС (кроссплатформенные `scripts/package.ps1` и `scripts/package.sh` собирают `dist/clone1c-<version>-<platform>.tar.gz` с релизными бинарями; CI `ci-package` в `.github/workflows/package.yml` запускается на push в `main` и проверяет `cargo test --lib`, `cargo test --bin gui` и упаковку на ubuntu/macos/windows; локально проверены создание архива в Windows и синтаксис shell-скрипта; результат GitHub CI нужно подтвердить после push)
 
 ## Проверка
 

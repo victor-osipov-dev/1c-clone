@@ -1,12 +1,13 @@
-name: package
+name: ci-package
 
 on:
   workflow_dispatch:
   push:
+    branches: [main]
     tags: ["v*"]
 
 jobs:
-  package:
+  test-and-package:
     strategy:
       fail-fast: false
       matrix:
@@ -20,6 +21,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libx11-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+      - name: Run library tests
+        run: cargo test --lib
+      - name: Run GUI unit tests
+        run: cargo test --bin gui
       - name: Package (Linux/macOS)
         if: runner.os != 'Windows'
         run: bash scripts/package.sh
