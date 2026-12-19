@@ -1703,6 +1703,37 @@ impl ConfigModel {
         self.set_preserved_attribute_synonym(object, attribute, synonym)
     }
 
+    pub fn set_preserved_attribute_type(
+        &mut self,
+        object: &str,
+        attribute: &str,
+        ty: TypeDef,
+    ) -> Result<(), ModelError> {
+        self.update_preserved_object(object, |meta| {
+            let target = meta
+                .attributes
+                .iter_mut()
+                .find(|a| a.name == attribute)
+                .ok_or_else(|| ModelError::NotFound {
+                    kind: "attribute".into(),
+                    name: attribute.to_string(),
+                })?;
+            target.ty = type_to_meta(&ty);
+            Ok(())
+        })
+    }
+
+    pub fn set_preserved_object_module(
+        &mut self,
+        object: &str,
+        module: &str,
+    ) -> Result<(), ModelError> {
+        self.update_preserved_object(object, |meta| {
+            meta.module = module.to_string();
+            Ok(())
+        })
+    }
+
     pub fn set_preserved_attribute_required(
         &mut self,
         object: &str,
@@ -3485,12 +3516,26 @@ mod tests {
         editable
             .set_preserved_attribute_required("СтавкиНДС", "Процент", true)
             .unwrap();
+        editable
+            .set_preserved_attribute_type(
+                "СтавкиНДС",
+                "Процент",
+                TypeDef::Number { precision: 10, scale: 3 },
+            )
+            .unwrap();
+        editable
+            .set_preserved_object_module("СтавкиНДС", "Процедура Модуль()\nКонецПроцедуры")
+            .unwrap();
         let exported = editable.to_configuration();
         let attr = &exported.object("СтавкиНДС").unwrap().attributes[0];
         assert_eq!(attr.name, "Процент");
         assert_eq!(attr.synonym, "Процент НДС");
         assert!(attr.required);
-        assert_eq!(attr.ty, crate::meta::TypeDef::Number { length: 5, precision: 2 });
+        assert_eq!(attr.ty, crate::meta::TypeDef::Number { length: 10, precision: 3 });
+        assert_eq!(
+            exported.object("СтавкиНДС").unwrap().module,
+            "Процедура Модуль()\nКонецПроцедуры"
+        );
         editable.remove_preserved_attribute("СтавкиНДС", "Процент").unwrap();
         assert!(editable
             .to_configuration()

@@ -284,6 +284,29 @@ pub fn set_preserved_attribute_synonym(
     Ok(())
 }
 
+pub fn set_preserved_attribute_type(
+    project: &mut Project,
+    object: &str,
+    attribute: &str,
+    ty: TypeDef,
+) -> Result<(), ModelError> {
+    project
+        .model
+        .set_preserved_attribute_type(object, attribute, ty)?;
+    project.mark_dirty();
+    Ok(())
+}
+
+pub fn set_preserved_object_module(
+    project: &mut Project,
+    object: &str,
+    module: &str,
+) -> Result<(), ModelError> {
+    project.model.set_preserved_object_module(object, module)?;
+    project.mark_dirty();
+    Ok(())
+}
+
 pub fn set_preserved_attribute_required(
     project: &mut Project,
     object: &str,

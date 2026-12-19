@@ -3256,6 +3256,19 @@ impl App {
                             ));
                         }
                     }
+                    out.push(PLine::Section("Модуль объекта".into()));
+                    out.push(PLine::Module {
+                        field: PropField::ObjectModule,
+                        label: String::new(),
+                        text: meta.module.clone(),
+                    });
+                    out.push(PLine::Note(
+                        "Enter - перенос строки, Ctrl+Enter - применить".into(),
+                    ));
+                    out.push(PLine::Buttons(vec![(
+                        PropAction::ApplyModule,
+                        "Применить".into(),
+                    )]));
                 }
                 if let Some((node, message)) = &self.designer_warning {
                     if node == key {
@@ -3290,7 +3303,10 @@ impl App {
                     label: "Синоним".into(),
                     value: attr.synonym.clone(),
                 });
-                out.push(PLine::Pair("Тип".into(), type_name(&attr.ty)));
+                out.push(PLine::Type {
+                    label: "Тип".into(),
+                    value: type_name(&attr.ty),
+                });
                 out.push(PLine::Pair(
                     "Обязательный".into(),
                     if attr.required { "Да" } else { "Нет" }.into(),
@@ -3602,6 +3618,9 @@ impl App {
                     PropField::AttrSynonym,
                     NodeTarget::PreservedAttribute { object, attribute },
                 ) => editor::set_preserved_attribute_synonym(project, object, attribute, &text),
+                (PropField::ObjectModule, NodeTarget::PreservedObject { name }) => {
+                    editor::set_preserved_object_module(project, name, &text)
+                }
                 (
                     PropField::AttrSynonym,
                     NodeTarget::Attribute {
@@ -3804,6 +3823,12 @@ impl App {
                     None => editor::set_attribute_type(project, object, attribute, ty),
                     Some(s) => editor::set_tabular_attribute_type(project, object, s, attribute, ty),
                 },
+                None => return,
+            },
+            NodeTarget::PreservedAttribute { object, attribute } => match self.project.as_mut() {
+                Some(project) => {
+                    editor::set_preserved_attribute_type(project, object, attribute, ty)
+                }
                 None => return,
             },
             _ => Ok(()),
