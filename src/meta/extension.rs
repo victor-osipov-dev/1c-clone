@@ -146,6 +146,8 @@ pub enum ExtensionError {
         kind: &'static str,
         name: String,
     },
+    /// Malformed extension file payload.
+    InvalidFormat(String),
 }
 
 impl fmt::Display for ExtensionError {
@@ -173,6 +175,9 @@ impl fmt::Display for ExtensionError {
                 "extension '{}': {} '{}' already exists in '{}'",
                 extension, kind, name, object
             ),
+            ExtensionError::InvalidFormat(message) => {
+                write!(f, "invalid extension format: {}", message)
+            }
         }
     }
 }
@@ -341,6 +346,439 @@ fn apply_change(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Extension file format (V8 text serialization)
+// ---------------------------------------------------------------------------
+
+use super::v8text::{self, V8Value};
+
+fn v8_str(value: &str) -> V8Value {
+    V8Value::String(value.to_string())
+}
+
+fn v8_atom(value: impl ToString) -> V8Value {
+    V8Value::Atom(value.to_string())
+}
+
+fn kind_name(kind: &crate::meta::ObjectKind) -> &'static str {
+    use crate::meta::ObjectKind;
+    match kind {
+        ObjectKind::Catalog => "Catalog",
+        ObjectKind::Document => "Document",
+        ObjectKind::Enumeration => "Enumeration",
+        ObjectKind::AccumulationRegister => "AccumulationRegister",
+        ObjectKind::InformationRegister => "InformationRegister",
+        ObjectKind::Report => "Report",
+        ObjectKind::DataProcessor => "DataProcessor",
+        ObjectKind::Constant => "Constant",
+    }
+}
+
+fn parse_kind(text: &str) -> Result<crate::meta::ObjectKind, ExtensionError> {
+    use crate::meta::ObjectKind;
+    Ok(match text {
+        "Catalog" => ObjectKind::Catalog,
+        "Document" => ObjectKind::Document,
+        "Enumeration" => ObjectKind::Enumeration,
+        "AccumulationRegister" => ObjectKind::AccumulationRegister,
+        "InformationRegister" => ObjectKind::InformationRegister,
+        "Report" => ObjectKind::Report,
+        "DataProcessor" => ObjectKind::DataProcessor,
+        "Constant" => ObjectKind::Constant,
+        other => {
+            return Err(ExtensionError::InvalidFormat(format!(
+                "unknown object kind {}",
+                other
+            )))
+        }
+    })
+}
+
+fn role_name(role: crate::meta::AttributeRole) -> &'static str {
+    use crate::meta::AttributeRole;
+    match role {
+        AttributeRole::Attribute => "Attribute",
+        AttributeRole::Dimension => "Dimension",
+        AttributeRole::Resource => "Resource",
+    }
+}
+
+fn parse_role(text: &str) -> Result<crate::meta::AttributeRole, ExtensionError> {
+    use crate::meta::AttributeRole;
+    Ok(match text {
+        "Attribute" => AttributeRole::Attribute,
+        "Dimension" => AttributeRole::Dimension,
+        "Resource" => AttributeRole::Resource,
+        other => {
+            return Err(ExtensionError::InvalidFormat(format!(
+                "unknown attribute role {}",
+                other
+            )))
+        }
+    })
+}
+
+fn type_to_v8(ty: &crate::meta::TypeDef) -> V8Value {
+    use crate::meta::TypeDef;
+    let mut out = Vec::new();
+    match ty {
+        TypeDef::String { length } => {
+            out.push(v8_atom("String"));
+            out.push(v8_atom(length));
+        }
+        TypeDef::Number { length, precision } => {
+            out.push(v8_atom("Number"));
+            out.push(v8_atom(length));
+            out.push(v8_atom(precision));
+        }
+        TypeDef::Date => out.push(v8_atom("Date")),
+        TypeDef::Boolean => out.push(v8_atom("Boolean")),
+        TypeDef::Ref { object } => {
+            out.push(v8_atom("Ref"));
+            out.push(v8_str(object));
+        }
+        TypeDef::Any => out.push(v8_atom("Any")),
+    }
+    V8Value::List(out)
+}
+
+fn type_from_v8(value: &V8Value) -> Result<crate::meta::TypeDef, ExtensionError> {
+    use crate::meta::TypeDef;
+    let list = as_list(value)?;
+    let tag = list
+        .first()
+        .map(as_text)
+        .transpose()?
+        .ok_or_else(|| ExtensionError::InvalidFormat("empty type".into()))?;
+    Ok(match tag.as_str() {
+        "String" => TypeDef::String {
+            length: as_usize(list.get(1))? as u32,
+        },
+        "Number" => TypeDef::Number {
+            length: as_usize(list.get(1))? as u32,
+            precision: as_usize(list.get(2))? as u32,
+        },
+        "Date" => TypeDef::Date,
+        "Boolean" => TypeDef::Boolean,
+        "Ref" => TypeDef::Ref {
+            object: as_text(
+                list.get(1)
+                    .ok_or_else(|| ExtensionError::InvalidFormat("missing ref type".into()))?,
+            )?,
+        },
+        "Any" => TypeDef::Any,
+        other => {
+            return Err(ExtensionError::InvalidFormat(format!(
+                "unknown type {}",
+                other
+            )))
+        }
+    })
+}
+
+fn attr_to_v8(attr: &Attribute) -> V8Value {
+    V8Value::List(vec![
+        v8_str(&attr.name),
+        v8_str(&attr.synonym),
+        type_to_v8(&attr.ty),
+        v8_atom(if attr.required { "1" } else { "0" }),
+        v8_atom(role_name(attr.role)),
+    ])
+}
+
+fn attr_from_v8(value: &V8Value) -> Result<Attribute, ExtensionError> {
+    let list = as_list(value)?;
+    if list.len() < 5 {
+        return Err(ExtensionError::InvalidFormat("short attribute".into()));
+    }
+    Ok(Attribute {
+        name: as_text(&list[0])?,
+        synonym: as_text(&list[1])?,
+        ty: type_from_v8(&list[2])?,
+        required: as_text(&list[3])? == "1",
+        role: parse_role(&as_text(&list[4])?)?,
+    })
+}
+
+fn section_to_v8(section: &TabularSection) -> V8Value {
+    V8Value::List(vec![
+        v8_str(&section.name),
+        v8_str(&section.synonym),
+        V8Value::List(section.attributes.iter().map(attr_to_v8).collect()),
+    ])
+}
+
+fn section_from_v8(value: &V8Value) -> Result<TabularSection, ExtensionError> {
+    let list = as_list(value)?;
+    if list.len() < 3 {
+        return Err(ExtensionError::InvalidFormat("short tabular section".into()));
+    }
+    let attrs = as_list(&list[2])?
+        .iter()
+        .map(attr_from_v8)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(TabularSection {
+        name: as_text(&list[0])?,
+        synonym: as_text(&list[1])?,
+        attributes: attrs,
+    })
+}
+
+fn form_to_v8(form: &FormMeta) -> V8Value {
+    let kind = match form.kind {
+        crate::meta::FormKind::List => "List",
+        crate::meta::FormKind::Item => "Item",
+        crate::meta::FormKind::Choice => "Choice",
+    };
+    V8Value::List(vec![
+        v8_str(&form.name),
+        v8_atom(kind),
+        v8_str(&form.module),
+    ])
+}
+
+fn form_from_v8(value: &V8Value) -> Result<FormMeta, ExtensionError> {
+    let list = as_list(value)?;
+    if list.len() < 3 {
+        return Err(ExtensionError::InvalidFormat("short form".into()));
+    }
+    let kind = match as_text(&list[1])?.as_str() {
+        "List" => crate::meta::FormKind::List,
+        "Item" => crate::meta::FormKind::Item,
+        "Choice" => crate::meta::FormKind::Choice,
+        other => {
+            return Err(ExtensionError::InvalidFormat(format!(
+                "unknown form kind {}",
+                other
+            )))
+        }
+    };
+    Ok(FormMeta {
+        name: as_text(&list[0])?,
+        kind,
+        module: as_text(&list[2])?,
+        layout: None,
+    })
+}
+
+fn object_to_v8(object: &MetadataObject) -> V8Value {
+    V8Value::List(vec![
+        v8_atom(kind_name(&object.kind)),
+        v8_str(&object.name),
+        v8_str(&object.synonym),
+        V8Value::List(object.attributes.iter().map(attr_to_v8).collect()),
+        V8Value::List(object.tabular_sections.iter().map(section_to_v8).collect()),
+        V8Value::List(object.forms.iter().map(form_to_v8).collect()),
+        v8_str(&object.module),
+        v8_atom(if object.posting { "1" } else { "0" }),
+        v8_atom(object.number_length),
+        v8_atom(if object.number_auto { "1" } else { "0" }),
+        v8_atom(if object.periodic { "1" } else { "0" }),
+    ])
+}
+
+fn object_from_v8(value: &V8Value) -> Result<MetadataObject, ExtensionError> {
+    let list = as_list(value)?;
+    if list.len() < 11 {
+        return Err(ExtensionError::InvalidFormat("short object".into()));
+    }
+    let attributes = as_list(&list[3])?
+        .iter()
+        .map(attr_from_v8)
+        .collect::<Result<Vec<_>, _>>()?;
+    let tabular_sections = as_list(&list[4])?
+        .iter()
+        .map(section_from_v8)
+        .collect::<Result<Vec<_>, _>>()?;
+    let forms = as_list(&list[5])?
+        .iter()
+        .map(form_from_v8)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(MetadataObject {
+        kind: parse_kind(&as_text(&list[0])?)?,
+        name: as_text(&list[1])?,
+        synonym: as_text(&list[2])?,
+        attributes,
+        tabular_sections,
+        forms,
+        module: as_text(&list[6])?,
+        posting: as_text(&list[7])? == "1",
+        number_length: as_usize(list.get(8))? as u32,
+        number_auto: as_text(&list[9])? == "1",
+        periodic: as_text(&list[10])? == "1",
+    })
+}
+
+fn change_to_v8(change: &ObjectChange) -> V8Value {
+    let opt = |value: &Option<String>| v8_str(value.as_deref().unwrap_or(""));
+    V8Value::List(vec![
+        v8_str(&change.object),
+        opt(&change.synonym),
+        opt(&change.module),
+        V8Value::List(change.added_attributes.iter().map(attr_to_v8).collect()),
+        V8Value::List(change.removed_attributes.iter().map(|s| v8_str(s)).collect()),
+        V8Value::List(change.added_tabular_sections.iter().map(section_to_v8).collect()),
+        V8Value::List(change.removed_tabular_sections.iter().map(|s| v8_str(s)).collect()),
+        V8Value::List(change.added_forms.iter().map(form_to_v8).collect()),
+        V8Value::List(change.removed_forms.iter().map(|s| v8_str(s)).collect()),
+    ])
+}
+
+fn change_from_v8(value: &V8Value) -> Result<ObjectChange, ExtensionError> {
+    let list = as_list(value)?;
+    if list.len() < 9 {
+        return Err(ExtensionError::InvalidFormat("short object change".into()));
+    }
+    let opt = |index: usize| -> Result<Option<String>, ExtensionError> {
+        let text = as_text(list.get(index).ok_or_else(|| {
+            ExtensionError::InvalidFormat("missing change field".into())
+        })?)?;
+        Ok(if text.is_empty() { None } else { Some(text) })
+    };
+    Ok(ObjectChange {
+        object: as_text(&list[0])?,
+        synonym: opt(1)?,
+        module: opt(2)?,
+        added_attributes: as_list(&list[3])?
+            .iter()
+            .map(attr_from_v8)
+            .collect::<Result<Vec<_>, _>>()?,
+        removed_attributes: as_list(&list[4])?
+            .iter()
+            .map(as_text)
+            .collect::<Result<Vec<_>, _>>()?,
+        added_tabular_sections: as_list(&list[5])?
+            .iter()
+            .map(section_from_v8)
+            .collect::<Result<Vec<_>, _>>()?,
+        removed_tabular_sections: as_list(&list[6])?
+            .iter()
+            .map(as_text)
+            .collect::<Result<Vec<_>, _>>()?,
+        added_forms: as_list(&list[7])?
+            .iter()
+            .map(form_from_v8)
+            .collect::<Result<Vec<_>, _>>()?,
+        removed_forms: as_list(&list[8])?
+            .iter()
+            .map(as_text)
+            .collect::<Result<Vec<_>, _>>()?,
+    })
+}
+
+fn as_list(value: &V8Value) -> Result<&[V8Value], ExtensionError> {
+    match value {
+        V8Value::List(items) => Ok(items),
+        _ => Err(ExtensionError::InvalidFormat("expected a list".into())),
+    }
+}
+
+fn as_text(value: &V8Value) -> Result<String, ExtensionError> {
+    match value {
+        V8Value::String(text) | V8Value::Atom(text) => Ok(text.clone()),
+        _ => Err(ExtensionError::InvalidFormat("expected a string".into())),
+    }
+}
+
+fn as_usize(value: Option<&V8Value>) -> Result<usize, ExtensionError> {
+    let value = value.ok_or_else(|| ExtensionError::InvalidFormat("missing number".into()))?;
+    as_text(value)?
+        .parse::<usize>()
+        .map_err(|_| ExtensionError::InvalidFormat("invalid number".into()))
+}
+
+impl ConfigurationExtension {
+    /// Converts the extension to its serializable V8 value tree.
+    pub fn to_v8(&self) -> V8Value {
+        let purpose = match self.purpose {
+            ExtensionPurpose::Customization => "Customization",
+            ExtensionPurpose::Addon => "Addon",
+            ExtensionPurpose::Patch => "Patch",
+        };
+        V8Value::List(vec![
+            v8_atom("1"),
+            v8_str(&self.name),
+            v8_atom(purpose),
+            v8_str(&self.prefix),
+            v8_atom(if self.active { "1" } else { "0" }),
+            V8Value::List(self.subsystems.iter().map(|s| v8_str(s)).collect()),
+            V8Value::List(self.objects.iter().map(object_to_v8).collect()),
+            V8Value::List(self.object_changes.iter().map(change_to_v8).collect()),
+        ])
+    }
+
+    /// Parses an extension from a V8 value tree.
+    pub fn from_v8(value: &V8Value) -> Result<Self, ExtensionError> {
+        let list = as_list(value)?;
+        if list.len() < 8 {
+            return Err(ExtensionError::InvalidFormat("short extension".into()));
+        }
+        if as_text(&list[0])? != "1" {
+            return Err(ExtensionError::InvalidFormat(
+                "unsupported extension format version".into(),
+            ));
+        }
+        let purpose = match as_text(&list[2])?.as_str() {
+            "Customization" => ExtensionPurpose::Customization,
+            "Addon" => ExtensionPurpose::Addon,
+            "Patch" => ExtensionPurpose::Patch,
+            other => {
+                return Err(ExtensionError::InvalidFormat(format!(
+                    "unknown extension purpose {}",
+                    other
+                )))
+            }
+        };
+        let subsystems = as_list(&list[5])?
+            .iter()
+            .map(as_text)
+            .collect::<Result<Vec<_>, _>>()?;
+        let objects = as_list(&list[6])?
+            .iter()
+            .map(object_from_v8)
+            .collect::<Result<Vec<_>, _>>()?;
+        let object_changes = as_list(&list[7])?
+            .iter()
+            .map(change_from_v8)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ConfigurationExtension {
+            name: as_text(&list[1])?,
+            purpose,
+            prefix: as_text(&list[3])?,
+            active: as_text(&list[4])? == "1",
+            subsystems,
+            objects,
+            object_changes,
+        })
+    }
+
+    /// Serializes the extension to the text file format.
+    pub fn to_file_text(&self) -> String {
+        v8text::write(&self.to_v8())
+    }
+
+    /// Parses an extension from the text file format.
+    pub fn from_file_text(text: &str) -> Result<Self, ExtensionError> {
+        let value = v8text::parse(text)
+            .map_err(|e| ExtensionError::InvalidFormat(e.to_string()))?;
+        Self::from_v8(&value)
+    }
+
+    /// Saves the extension to `path`.
+    pub fn save_to_file(&self, path: impl AsRef<std::path::Path>) -> Result<(), String> {
+        std::fs::write(path, self.to_file_text()).map_err(|e| e.to_string())
+    }
+
+    /// Loads an extension from `path`.
+    pub fn load_from_file(
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<Self, ExtensionError> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| ExtensionError::InvalidFormat(e.to_string()))?;
+        Self::from_file_text(&text)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,6 +847,42 @@ mod tests {
         // The base configuration is untouched.
         assert!(base.object("МР_Валюты").is_none());
         assert_eq!(base.object("Номенклатура").unwrap().synonym, "Номенклатура");
+    }
+
+    #[test]
+    fn extension_file_round_trip_preserves_payload() {
+        let mut extension =
+            ConfigurationExtension::new("ФайлРасширение", ExtensionPurpose::Patch).with_prefix("ФР_");
+        extension.active = false;
+        let mut obj = new_catalog("ФР_Справочник");
+        obj.attributes.push(attribute("Поле"));
+        obj.module = "Процедура ПриЗаписи(Отказ)\nКонецПроцедуры".into();
+        extension.add_object(obj);
+        extension.add_subsystem("Сервис");
+        extension.change_object(
+            ObjectChange::new("Номенклатура")
+                .with_synonym("Номенклатура (изм.)")
+                .with_module("Процедура Тест()\nКонецПроцедуры")
+                .add_attribute(attribute("Артикул2"))
+                .remove_attribute("Цена")
+                .add_form(FormMeta {
+                    name: "ФормаСписка".into(),
+                    kind: FormKind::List,
+                    module: "Процедура ПриОткрытии(Отказ)\nКонецПроцедуры".into(),
+                    layout: None,
+                }),
+        );
+        let text = extension.to_file_text();
+        let parsed = ConfigurationExtension::from_file_text(&text).expect("parse extension");
+        assert_eq!(parsed, extension);
+        let path = std::env::temp_dir().join(format!(
+            "clone1c_extension_{}.ext",
+            std::process::id()
+        ));
+        extension.save_to_file(&path).unwrap();
+        let from_file = ConfigurationExtension::load_from_file(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(from_file, extension);
     }
 
     #[test]
