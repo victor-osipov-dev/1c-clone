@@ -148,12 +148,12 @@ pub struct Db {
     /// Object module source (1C built-in language) per document type.
     /// Attached programmatically via [`Db::set_document_module`]; the real
     /// `CONFIG` module extraction is a later slice.
-    document_modules: BTreeMap<String, String>,
+    pub(crate) document_modules: BTreeMap<String, String>,
     /// Re-entrancy guard: greater than zero while an object module handler
     /// runs, so a `Записать()` inside a handler does not run modules again.
     module_depth: usize,
-    next_catalog_code: BTreeMap<String, u64>,
-    next_document_number: BTreeMap<String, u64>,
+    pub(crate) next_catalog_code: BTreeMap<String, u64>,
+    pub(crate) next_document_number: BTreeMap<String, u64>,
     /// Generic rows of modeled but not yet specially handled objects
     /// (document journals, business processes, tasks), keyed by object name.
     pub object_rows: BTreeMap<String, Vec<BTreeMap<String, Value>>>,

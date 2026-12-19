@@ -9,6 +9,7 @@ pub mod eventlog;
 pub mod sequences;
 pub mod sessions;
 pub mod dt_load;
+pub mod snapshot;
 
 pub use db::{CatalogItem, Db, DbError, DocumentObject, InformationRecord, Movement, PostingRule, TabularRow};
 pub use persist::load_demo;

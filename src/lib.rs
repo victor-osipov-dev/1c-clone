@@ -24,6 +24,7 @@ pub mod apply_config;
 pub mod ui;
 pub mod app;
 pub mod api;
+pub mod startup;
 
 // Backwards-compatible re-exports for `main.rs` (headless) and `bin/gui.rs`.
 pub use app::{

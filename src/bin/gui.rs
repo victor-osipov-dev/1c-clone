@@ -30,6 +30,17 @@ use eframe::egui;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+mod launcher;
+
+/// A session being loaded on a background thread: the UI stays responsive and
+/// paints a loading screen until the loader thread sends the session back.
+struct AppLoad {
+    rx: std::sync::mpsc::Receiver<Result<Session, String>>,
+    started: std::time::Instant,
+    label: String,
+    path: String,
+}
+
 /// Parses `#RRGGBB` / `RRGGBB` conditional-appearance colors.
 fn parse_ui_color(text: Option<&str>) -> Option<egui::Color32> {
     let text = text?.trim().trim_start_matches('#');
@@ -119,9 +130,14 @@ fn enterprise_commands(config: &Configuration) -> Vec<EnterpriseCommand> {
     ] {
         for obj in &config.objects {
             if object_command_kind(&obj.kind) == Some(group) {
+                let title = if obj.synonym.trim().is_empty() {
+                    obj.name.clone()
+                } else {
+                    obj.synonym.clone()
+                };
                 out.push(EnterpriseCommand {
                     name: obj.name.clone(),
-                    title: obj.synonym.clone(),
+                    title,
                     kind: group,
                 });
             }
@@ -561,6 +577,16 @@ fn ellipsize(text: &str, max_chars: usize) -> String {
 }
 
 // Geometry of the inline path prompt, shared by drawing and hit-testing.
+/// Geometry of the configurator Help/About dialog (centered 560x340).
+fn designer_info_rect(x: f32, y: f32, w: f32, bottom: f32) -> egui::Rect {
+    let dw = 560.0f32.min((w - 8.0).max(200.0));
+    let dh = 340.0f32.min((bottom - y - 8.0).max(200.0));
+    egui::Rect::from_min_size(
+        egui::pos2(x + (w - dw) / 2.0, y + ((bottom - y) - dh) / 2.0),
+        egui::vec2(dw, dh),
+    )
+}
+
 fn path_dialog_rect(x: f32, y: f32, w: f32, bottom: f32) -> egui::Rect {
     let dw = 560.0_f32.min((w - 40.0).max(320.0));
     let dh = 142.0;
@@ -975,6 +1001,215 @@ fn selected_object(model: &ConfigModel, key: &str) -> Option<(ObjectKind, String
     } else {
         None
     }
+}
+
+/// Commands of the configurator menu bar and toolbar. Every command has a
+/// real implementation in [`App::run_bar_action`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BarAction {
+    New,
+    Open,
+    Save,
+    Cut,
+    Copy,
+    Paste,
+    Print,
+    PrintPreview,
+    Undo,
+    Redo,
+    Find,
+    FindNext,
+    FindPrev,
+    Windows,
+    Person,
+    Help,
+    DocList,
+    Info,
+    ExportConfig,
+    ApplyConfig,
+    LaunchEnterprise,
+    CheckConfig,
+    QueryCtor,
+    Messages,
+    Debugger,
+    LoadExtensions,
+}
+
+/// Toolbar icon hit rectangles in content coordinates and their commands.
+const TOOLBAR_HITS: &[(f32, f32, f32, f32, BarAction)] = &[
+    (7.0, 46.0, 25.0, 25.0, BarAction::New),
+    (29.0, 46.0, 25.0, 25.0, BarAction::Open),
+    (51.0, 46.0, 25.0, 25.0, BarAction::Save),
+    (81.0, 46.0, 25.0, 25.0, BarAction::Cut),
+    (102.0, 46.0, 25.0, 25.0, BarAction::Copy),
+    (125.0, 46.0, 25.0, 24.0, BarAction::Paste),
+    (154.0, 46.0, 25.0, 25.0, BarAction::Print),
+    (176.0, 46.0, 25.0, 25.0, BarAction::PrintPreview),
+    (208.0, 48.0, 22.0, 22.0, BarAction::Undo),
+    (229.0, 48.0, 22.0, 22.0, BarAction::Redo),
+    (255.0, 46.0, 25.0, 25.0, BarAction::Find),
+    (279.0, 46.0, 25.0, 25.0, BarAction::FindNext),
+    (452.0, 46.0, 25.0, 25.0, BarAction::FindPrev),
+    (475.0, 46.0, 25.0, 25.0, BarAction::FindNext),
+    (504.0, 46.0, 25.0, 25.0, BarAction::Windows),
+    (531.0, 46.0, 25.0, 25.0, BarAction::Person),
+    (554.0, 46.0, 25.0, 25.0, BarAction::Help),
+    (577.0, 46.0, 25.0, 25.0, BarAction::DocList),
+    (600.0, 46.0, 25.0, 25.0, BarAction::Info),
+    (7.0, 72.0, 25.0, 25.0, BarAction::Print),
+    (30.0, 72.0, 25.0, 25.0, BarAction::ExportConfig),
+    (56.0, 72.0, 25.0, 25.0, BarAction::ApplyConfig),
+    (80.0, 72.0, 25.0, 25.0, BarAction::CheckConfig),
+    (107.0, 72.0, 25.0, 25.0, BarAction::LaunchEnterprise),
+];
+
+fn bar_action_hint(action: BarAction) -> &'static str {
+    match action {
+        BarAction::New => "Ctrl+N",
+        BarAction::Open => "Ctrl+O",
+        BarAction::Save => "Ctrl+S",
+        BarAction::Cut => "Ctrl+X",
+        BarAction::Copy => "Ctrl+C",
+        BarAction::Paste => "Ctrl+V",
+        BarAction::Undo => "Ctrl+Z",
+        BarAction::Redo => "Ctrl+Y",
+        BarAction::Find => "Ctrl+F",
+        BarAction::FindNext => "",
+        BarAction::FindPrev => "",
+        BarAction::LaunchEnterprise => "F5",
+        BarAction::QueryCtor => "F2",
+        BarAction::Debugger => "F3",
+        BarAction::Messages => "F4",
+        BarAction::Help => "F1",
+        _ => "",
+    }
+}
+
+/// Dropdown rows of a menu-bar title (index into `designer_skin::MENU_ITEMS`,
+/// 1..=7; index 0 «Файл» has its own menu). `None` action = separator.
+fn bar_menu_rows(idx: usize) -> Vec<(&'static str, Option<BarAction>)> {
+    match idx {
+        1 => vec![
+            ("Отменить", Some(BarAction::Undo)),
+            ("Повторить", Some(BarAction::Redo)),
+            ("", None),
+            ("Вырезать", Some(BarAction::Cut)),
+            ("Копировать", Some(BarAction::Copy)),
+            ("Вставить", Some(BarAction::Paste)),
+            ("", None),
+            ("Найти", Some(BarAction::Find)),
+            ("Найти следующий", Some(BarAction::FindNext)),
+        ],
+        2 => vec![
+            ("Применить конфигурацию...", Some(BarAction::ApplyConfig)),
+            ("Проверить конфигурацию", Some(BarAction::CheckConfig)),
+            ("Загрузить расширения форм", Some(BarAction::LoadExtensions)),
+            ("", None),
+            ("1С:Предприятие", Some(BarAction::LaunchEnterprise)),
+        ],
+        3 => vec![
+            ("Запустить 1С:Предприятие", Some(BarAction::LaunchEnterprise)),
+            ("Отладчик", Some(BarAction::Debugger)),
+            ("Сообщения", Some(BarAction::Messages)),
+            ("Конструктор запросов", Some(BarAction::QueryCtor)),
+        ],
+        4 => vec![
+            ("Применить конфигурацию к базе...", Some(BarAction::ApplyConfig)),
+            ("Проверить конфигурацию", Some(BarAction::CheckConfig)),
+            ("Загрузить расширения форм", Some(BarAction::LoadExtensions)),
+        ],
+        5 => vec![
+            ("Конструктор запросов", Some(BarAction::QueryCtor)),
+            ("Проверить конфигурацию", Some(BarAction::CheckConfig)),
+            ("Печать дерева конфигурации", Some(BarAction::Print)),
+            ("Выгрузить конфигурацию в файл", Some(BarAction::ExportConfig)),
+            ("", None),
+            ("Справка", Some(BarAction::Help)),
+        ],
+        6 => vec![
+            ("Отладчик", Some(BarAction::Debugger)),
+            ("Сообщения", Some(BarAction::Messages)),
+            ("Конструктор запросов", Some(BarAction::QueryCtor)),
+        ],
+        7 => vec![
+            ("Справка по конфигуратору", Some(BarAction::Help)),
+            ("О программе", Some(BarAction::Info)),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+fn bar_menu_width(idx: usize) -> f32 {
+    let x = designer_skin::MENU_ITEMS[idx].1;
+    if idx + 1 < designer_skin::MENU_ITEMS.len() {
+        (designer_skin::MENU_ITEMS[idx + 1].1 - x + 10.0).max(90.0).min(280.0)
+    } else {
+        220.0
+    }
+}
+
+fn bar_menu_rect(idx: usize, x: f32, y: f32) -> egui::Rect {
+    let rows = bar_menu_rows(idx);
+    let h: f32 = rows
+        .iter()
+        .map(|(_, a)| if a.is_some() { MENU_ROW_H } else { MENU_SEP_H })
+        .sum();
+    let w = match idx {
+        1 | 2 | 4 | 5 => 250.0,
+        _ => 230.0,
+    };
+    let _ = bar_menu_width(idx);
+    egui::Rect::from_min_size(
+        egui::pos2(x + designer_skin::MENU_ITEMS[idx].1 - 8.0, y + 45.0),
+        egui::vec2(w, h + 4.0),
+    )
+}
+
+fn bar_menu_action_at(idx: usize, pos: egui::Pos2, rect: egui::Rect) -> Option<BarAction> {
+    if !rect.contains(pos) {
+        return None;
+    }
+    let mut top = rect.top() + 2.0;
+    for (_, action) in bar_menu_rows(idx) {
+        let h = if action.is_some() { MENU_ROW_H } else { MENU_SEP_H };
+        let row = egui::Rect::from_min_size(egui::pos2(rect.left(), top), egui::vec2(rect.width(), h));
+        if row.contains(pos) {
+            return action;
+        }
+        top += h;
+    }
+    None
+}
+
+fn toolbar_action_at(pos: egui::Pos2, x: f32, y: f32) -> Option<BarAction> {
+    // toolbar search/lookup combo
+    let combo = egui::Rect::from_min_size(egui::pos2(x + 305.0, y + 49.0), egui::vec2(150.0, 19.0));
+    if combo.contains(pos) {
+        return Some(BarAction::Find);
+    }
+    for &(dx, dy, dw, dh, action) in TOOLBAR_HITS {
+        let r = egui::Rect::from_min_size(egui::pos2(x + dx, y + dy), egui::vec2(dw, dh));
+        if r.contains(pos) {
+            return Some(action);
+        }
+    }
+    None
+}
+
+fn menu_title_at(pos: egui::Pos2, x: f32, y: f32) -> Option<usize> {
+    for i in 0..designer_skin::MENU_ITEMS.len() {
+        let start = designer_skin::MENU_ITEMS[i].1 - 7.0;
+        let end = if i + 1 < designer_skin::MENU_ITEMS.len() {
+            designer_skin::MENU_ITEMS[i + 1].1 - 7.0
+        } else {
+            start + 58.0
+        };
+        let r = egui::Rect::from_min_size(egui::pos2(x + start, y + 23.0), egui::vec2(end - start, 22.0));
+        if r.contains(pos) {
+            return Some(i);
+        }
+    }
+    None
 }
 
 /// Command of the «Действия» menu.
@@ -1687,6 +1922,49 @@ fn menu_icon(p: &egui::Painter, r: egui::Rect, icon: Icon, col: egui::Color32) {
     }
 }
 
+/// One group of links on the «Главное» page. Returns the y below the group.
+fn draw_home_group(
+    p: &egui::Painter,
+    x0: f32,
+    y0: f32,
+    w: f32,
+    title: &str,
+    items: &[&EnterpriseCommand],
+    links: &mut Vec<(egui::Rect, EnterpriseCommand)>,
+    max_rows: usize,
+) -> f32 {
+    if items.is_empty() {
+        return y0;
+    }
+    let mut y = y0;
+    text(p, x0, y, title, 16.0, egui::Color32::from_rgb(0x1A, 0x1A, 0x1A));
+    y += 24.0;
+    p.line_segment(
+        [egui::pos2(x0, y - 4.0), egui::pos2(x0 + w, y - 4.0)],
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(0xD8, 0xD8, 0xD8)),
+    );
+    let link_color = egui::Color32::from_rgb(0x1A, 0x64, 0xC8);
+    for cmd in items.iter().take(max_rows) {
+        let r = egui::Rect::from_min_size(egui::pos2(x0, y), egui::vec2(w, 24.0));
+        text(p, x0 + 4.0, y + 3.0, "›", 14.0, link_color);
+        text(p, x0 + 20.0, y + 3.0, &cmd.title, 14.0, link_color);
+        links.push((r, (*cmd).clone()));
+        y += 26.0;
+    }
+    if items.len() > max_rows {
+        text(
+            p,
+            x0 + 20.0,
+            y,
+            &format!("... и ещё {}", items.len() - max_rows),
+            12.0,
+            egui::Color32::from_gray(0x80),
+        );
+        y += 22.0;
+    }
+    y + 12.0
+}
+
 struct App {
     session: Session,
     doc_sel: usize,
@@ -1804,102 +2082,55 @@ struct App {
     messages_window_open: bool,
     /// `Сообщить(...)` output of the last finished debug module run.
     module_messages: Vec<String>,
+    /// Background session load in progress (loading screen shown).
+    loading: Option<AppLoad>,
+    /// Error of the last background load (error screen shown).
+    load_error: Option<String>,
+    /// Raw base path the session is loaded from (CLONE1C_BASE / launcher).
+    source_path: Option<String>,
+    /// File where enterprise-mode data changes are persisted.
+    data_snapshot_path: Option<PathBuf>,
+    /// Open dropdown of the configurator menu bar (index 1..=7).
+    designer_menu: Option<usize>,
+    /// Search query of the configurator toolbar/tree search fields.
+    designer_search: String,
+    designer_search_focus: bool,
+    /// Internal clipboard for Cut/Copy/Paste in property fields.
+    designer_clipboard: String,
+    /// Help and About windows of the configurator.
+    designer_help: bool,
+    designer_about: bool,
+    /// Undo/redo history of the project model.
+    undo_stack: Vec<ConfigModel>,
+    redo_stack: Vec<ConfigModel>,
 }
 
 impl Default for App {
     fn default() -> Self {
-        let (today_y, today_m, _) = today_ymd();
-        // Data source: optional CLONE1C_BASE=1CD/.dt path loads a real base and
-        // does not seed; otherwise demo Session, seeded only when CLONE1C_SEED is set.
+        // Data source: optional CLONE1C_BASE=1CD/.dt/dir path loads a real base
+        // on a background thread and does not seed; otherwise demo Session,
+        // seeded only when CLONE1C_SEED is set.
         let designer_mode =
             std::env::var("CLONE1C_MODE").ok().as_deref() == Some("designer");
         let base_path = std::env::var("CLONE1C_BASE")
             .ok()
             .or_else(|| std::env::var("CLONE1C_DT").ok())
             .filter(|p| !p.trim().is_empty());
-        let mut loaded_base = false;
-        let mut session = if let Some(p) = base_path {
-            let path = Path::new(p.trim());
-            let is_dt = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.eq_ignore_ascii_case("dt"))
-                .unwrap_or(false);
-            let result = if is_dt {
-                if designer_mode {
-                    Session::open_dt_config(path)
-                } else {
-                    Session::open_dt(path)
-                }
-            } else {
-                Session::open_base(path)
-            };
-            match result {
-                Ok(s) => {
-                    loaded_base = true;
-                    s
-                }
-                Err(e) => {
-                    eprintln!("warning: failed to load CLONE1C_BASE={}: {}; using demo", p, e);
-                    Session::new()
-                }
-            }
-        } else {
-            Session::new()
-        };
-        // CLONE1C_PROJECT in enterprise mode: apply the saved project's
-        // configuration to the session (designer mode opens it later).
-        let mut applied_project = false;
-        if !designer_mode {
-            if let Some(p) = std::env::var("CLONE1C_PROJECT")
-                .ok()
-                .filter(|p| !p.trim().is_empty())
-            {
-                match ConfigModel::load_from_file(Path::new(p.trim())) {
-                    Ok(model) => match clone1c_rust::apply_config::apply_to_db(
-                        &model,
-                        &mut session.db,
-                    ) {
-                        Ok(_) => applied_project = true,
-                        Err(e) => eprintln!(
-                            "warning: failed to apply CLONE1C_PROJECT={}: {}; keeping current base",
-                            p, e
-                        ),
-                    },
-                    Err(e) => eprintln!(
-                        "warning: failed to load CLONE1C_PROJECT={}: {}; keeping current base",
-                        p, e
-                    ),
-                }
-            }
+        let mut app = App::blank();
+        app.mode_designer = designer_mode;
+        match base_path {
+            Some(p) => app.start_loading(p, designer_mode),
+            None => app.initialize(Session::new(), designer_mode),
         }
-        if !loaded_base && !applied_project && std::env::var("CLONE1C_SEED").is_ok() {
-            session.seed_gui_demo();
-        }
-        // Optional managed form extensions: CLONE1C_FORM_EXTENSIONS=<file.fext|dir>
-        // loads V8 form-extension files applied when matching forms are built.
-        if let Some(p) = std::env::var("CLONE1C_FORM_EXTENSIONS")
-            .ok()
-            .filter(|p| !p.trim().is_empty())
-        {
-            match session.db.load_form_extensions(Path::new(p.trim())) {
-                Ok(n) => eprintln!("loaded {} form extension(s) from {}", n, p.trim()),
-                Err(e) => eprintln!(
-                    "warning: failed to load CLONE1C_FORM_EXTENSIONS={}: {}",
-                    p.trim(),
-                    e
-                ),
-            }
-        }
-        // Optional write-back on startup: CLONE1C_SAVE_TO=<copy path> saves the
-        // loaded base into a copy (never the source) and shows a toast.
-        let save_requested = std::env::var("CLONE1C_SAVE_TO")
-            .map(|p| !p.trim().is_empty())
-            .unwrap_or(false);
-        let save_notice = save_requested.then(|| save_copy_notice(&session, &save_copy_target()));
-        let enterprise_commands = enterprise_commands(&session.db.config);
-        let mut app = App {
-            session,
+        app
+    }
+}
+
+impl App {
+    fn blank() -> App {
+        let (today_y, today_m, _) = today_ymd();
+        App {
+            session: Session::new(),
             doc_sel: 1,
             line_sel: 0,
             last_click: 0.0,
@@ -1920,7 +2151,7 @@ impl Default for App {
             doc_dirty: false,
             close_confirm: false,
             toast_lines: None,
-            mode_designer: designer_mode,
+            mode_designer: false,
             designer_sel: "root".into(),
             designer_expanded: HashSet::from(["root".to_string()]),
             designer_scroll: 0.0,
@@ -1962,8 +2193,8 @@ impl Default for App {
             doc_filter_menu: false,
             tab_search: String::new(),
             tab_search_focus: false,
-            save_notice,
-            enterprise_commands,
+            save_notice: None,
+            enterprise_commands: Vec::new(),
             register_list: None,
             generic_field: None,
             query_window_open: false,
@@ -1989,24 +2220,308 @@ impl Default for App {
             debug_result: String::new(),
             messages_window_open: false,
             module_messages: Vec::new(),
-        };
-        // Optional startup project: CLONE1C_PROJECT=<path> opens a saved
-        // configurator project (designer mode only).
-        if app.mode_designer {
-            if let Some(p) = std::env::var("CLONE1C_PROJECT")
-                .ok()
-                .filter(|p| !p.trim().is_empty())
-            {
-                app.open_project_path(Path::new(p.trim()), 0.0);
+            loading: None,
+            load_error: None,
+            source_path: None,
+            data_snapshot_path: None,
+            designer_menu: None,
+            designer_search: String::new(),
+            designer_search_focus: false,
+            designer_clipboard: String::new(),
+            designer_help: false,
+            designer_about: false,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        }
+    }
+
+    /// Begin loading a real base on a background thread. The window opens
+    /// immediately and shows a loading screen; the UI stays responsive.
+    fn start_loading(&mut self, raw_path: String, designer_mode: bool) {
+        let trimmed = raw_path.trim().to_string();
+        self.source_path = Some(trimmed.clone());
+        self.mode_designer = designer_mode;
+        self.load_error = None;
+        self.project = None;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path_for_thread = trimmed.clone();
+        std::thread::spawn(move || {
+            let raw = PathBuf::from(&path_for_thread);
+            let resolved = clone1c_rust::startup::resolve_base_source(&raw).unwrap_or(raw);
+            let is_dt = clone1c_rust::startup::is_dt_file(&resolved);
+            let result = if is_dt {
+                if designer_mode {
+                    Session::open_dt_config(&resolved)
+                } else {
+                    Session::open_dt(&resolved)
+                }
+            } else {
+                Session::open_base(&resolved)
+            };
+            let _ = tx.send(result);
+        });
+        self.loading = Some(AppLoad {
+            rx,
+            started: std::time::Instant::now(),
+            label: if designer_mode {
+                "Открытие конфигурации информационной базы...".to_string()
+            } else {
+                "Открытие информационной базы...".to_string()
+            },
+            path: trimmed,
+        });
+    }
+
+    /// Loading screen (spinner + elapsed time) or a load error with a close
+    /// button. Polls the background loader and switches to the main UI as soon
+    /// as the session arrives.
+    fn draw_loading(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let rect = ui.max_rect();
+        let p = ui.painter().clone();
+        if let Some(load) = &self.loading {
+            match load.rx.try_recv() {
+                Ok(Ok(session)) => {
+                    let designer = self.mode_designer;
+                    self.initialize(session, designer);
+                    ctx.request_repaint();
+                    return;
+                }
+                Ok(Err(e)) => {
+                    self.load_error = Some(format!(
+                        "Не удалось открыть информационную базу:\n{}\n\n{}",
+                        load.path, e
+                    ));
+                    self.loading = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(40));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.load_error = Some(format!(
+                        "Не удалось открыть информационную базу:\n{}\n\nЗагрузчик неожиданно завершился.",
+                        load.path
+                    ));
+                    self.loading = None;
+                }
             }
         }
-        // Startup navigation for screenshots/automation: CLONE1C_GUI_OPEN
-        // names an object of the running configuration (the same command as a
-        // band link) and CLONE1C_GUI_ITEM opens its item form.
-        if !app.mode_designer {
-            app.apply_startup_navigation();
+        p.rect_filled(rect, 0.0, egui::Color32::from_rgb(0xFB, 0xED, 0x9E));
+        let cx = rect.center().x;
+        let cy = rect.center().y;
+        if let Some(err) = self.load_error.clone() {
+            p.text(
+                egui::pos2(cx, cy - 70.0),
+                egui::Align2::CENTER_CENTER,
+                "Ошибка открытия информационной базы",
+                egui::FontId::proportional(20.0),
+                egui::Color32::from_rgb(0x8B, 0x1A, 0x1A),
+            );
+            for (i, line) in err.lines().enumerate() {
+                p.text(
+                    egui::pos2(cx, cy - 34.0 + i as f32 * 20.0),
+                    egui::Align2::CENTER_CENTER,
+                    line,
+                    egui::FontId::proportional(14.0),
+                    egui::Color32::from_rgb(0x30, 0x30, 0x30),
+                );
+            }
+            let btn = egui::Rect::from_center_size(egui::pos2(cx, cy + 96.0), egui::vec2(130.0, 30.0));
+            let hovered = ctx
+                .input(|i| i.pointer.latest_pos())
+                .map(|pt| btn.contains(pt))
+                .unwrap_or(false);
+            p.rect_filled(
+                btn,
+                0.0,
+                if hovered {
+                    egui::Color32::from_rgb(0xF6, 0xE6, 0x8F)
+                } else {
+                    egui::Color32::from_rgb(0xFA, 0xF0, 0xB4)
+                },
+            );
+            p.rect_stroke(
+                btn,
+                0.0,
+                egui::Stroke::new(1.0, egui::Color32::from_rgb(0x8A, 0x7E, 0x3A)),
+                egui::StrokeKind::Inside,
+            );
+            p.text(
+                btn.center(),
+                egui::Align2::CENTER_CENTER,
+                "Закрыть",
+                egui::FontId::proportional(14.0),
+                egui::Color32::BLACK,
+            );
+            if hovered && ctx.input(|i| i.pointer.primary_clicked()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            let _ = p.rect_filled(rect, 0.0, egui::Color32::TRANSPARENT);
+            // repaint only on pointer movement over the button
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            return;
         }
-        app
+        let Some(load) = &self.loading else {
+            return;
+        };
+        let elapsed = load.started.elapsed().as_secs_f32();
+        p.text(
+            egui::pos2(cx, cy - 46.0),
+            egui::Align2::CENTER_CENTER,
+            "1С:Предприятие",
+            egui::FontId::proportional(26.0),
+            egui::Color32::from_rgb(0x8A, 0x1C, 0x1C),
+        );
+        p.text(
+            egui::pos2(cx, cy - 6.0),
+            egui::Align2::CENTER_CENTER,
+            &load.label,
+            egui::FontId::proportional(16.0),
+            egui::Color32::from_rgb(0x22, 0x22, 0x22),
+        );
+        p.text(
+            egui::pos2(cx, cy + 16.0),
+            egui::Align2::CENTER_CENTER,
+            &load.path,
+            egui::FontId::proportional(13.0),
+            egui::Color32::from_rgb(0x50, 0x50, 0x50),
+        );
+        // rotating spinner: 8 dots around a circle
+        let center = egui::pos2(cx, cy + 58.0);
+        let phase = (elapsed * 2.2) as i64;
+        for i in 0..8 {
+            let a = (i as f32 + phase as f32 * 0.9) * std::f32::consts::TAU / 8.0;
+            let dot = egui::pos2(center.x + a.cos() * 14.0, center.y + a.sin() * 14.0);
+            let alpha = 40 + ((i as i64 - phase).rem_euclid(8) * 25) as u8;
+            p.circle_filled(dot, 3.0, egui::Color32::from_rgba_unmultiplied(0x55, 0x3A, 0x00, alpha.min(235)));
+        }
+        p.text(
+            egui::pos2(cx, cy + 88.0),
+            egui::Align2::CENTER_CENTER,
+            format!("Загрузка... {:.1} с", elapsed),
+            egui::FontId::proportional(13.0),
+            egui::Color32::from_rgb(0x50, 0x50, 0x50),
+        );
+        ctx.request_repaint_after(std::time::Duration::from_millis(40));
+    }
+
+    /// Initialize the application once a session is available: apply the
+    /// startup project / work-dir project, overlay the saved data snapshot,
+    /// load form extensions and reset startup navigation.
+    fn initialize(&mut self, mut session: Session, designer_mode: bool) {
+        self.mode_designer = designer_mode;
+        self.loading = None;
+        self.load_error = None;
+        let base_loaded = self.source_path.is_some();
+        // Work dir for this base (project + enterprise data snapshot), if any.
+        let work_dir = self.source_path.as_deref().and_then(|raw| {
+            let raw_path = Path::new(raw);
+            let resolved = clone1c_rust::startup::resolve_base_source(raw_path)
+                .unwrap_or_else(|_| raw_path.to_path_buf());
+            Some(clone1c_rust::startup::work_dir_for(&resolved))
+        });
+        let env_project = std::env::var("CLONE1C_PROJECT")
+            .ok()
+            .filter(|p| !p.trim().is_empty());
+        let work_project = work_dir
+            .as_ref()
+            .map(|d| d.join("project.txt"))
+            .filter(|p| p.exists());
+        // Enterprise mode: apply the saved project's configuration to the
+        // loaded base (explicit CLONE1C_PROJECT wins over the work-dir project).
+        let mut applied_project = false;
+        if !designer_mode {
+            let project_to_apply = env_project
+                .clone()
+                .or_else(|| work_project.as_ref().map(|p| p.to_string_lossy().into_owned()));
+            if let Some(p) = project_to_apply {
+                match ConfigModel::load_from_file(Path::new(p.trim())) {
+                    Ok(model) => match clone1c_rust::apply_config::apply_to_db(
+                        &model,
+                        &mut session.db,
+                    ) {
+                        Ok(_) => applied_project = true,
+                        Err(e) => eprintln!(
+                            "warning: failed to apply CLONE1C_PROJECT={}: {}; keeping current base",
+                            p, e
+                        ),
+                    },
+                    Err(e) => eprintln!(
+                        "warning: failed to load CLONE1C_PROJECT={}: {}; keeping current base",
+                        p, e
+                    ),
+                }
+            }
+            // Overlay the enterprise data snapshot saved by earlier sessions.
+            if let Some(dir) = &work_dir {
+                let snap = dir.join("data.snapshot");
+                match session.load_data_snapshot_file(&snap) {
+                    Ok(true) => eprintln!("loaded data snapshot {}", snap.display()),
+                    Ok(false) => {}
+                    Err(e) => eprintln!("warning: failed to load data snapshot: {}", e),
+                }
+                self.data_snapshot_path = Some(snap);
+            }
+        }
+        if !base_loaded && !applied_project && std::env::var("CLONE1C_SEED").is_ok() {
+            session.seed_gui_demo();
+        }
+        // Optional managed form extensions: CLONE1C_FORM_EXTENSIONS=<file.fext|dir>
+        // loads V8 form-extension files applied when matching forms are built.
+        if let Some(p) = std::env::var("CLONE1C_FORM_EXTENSIONS")
+            .ok()
+            .filter(|p| !p.trim().is_empty())
+        {
+            match session.db.load_form_extensions(Path::new(p.trim())) {
+                Ok(n) => eprintln!("loaded {} form extension(s) from {}", n, p.trim()),
+                Err(e) => eprintln!(
+                    "warning: failed to load CLONE1C_FORM_EXTENSIONS={}: {}",
+                    p.trim(),
+                    e
+                ),
+            }
+        }
+        // Optional write-back on startup: CLONE1C_SAVE_TO=<copy path> saves the
+        // loaded base into a copy (never the source) and shows a toast.
+        let save_requested = std::env::var("CLONE1C_SAVE_TO")
+            .map(|p| !p.trim().is_empty())
+            .unwrap_or(false);
+        let save_notice = save_requested.then(|| save_copy_notice(&session, &save_copy_target()));
+        self.enterprise_commands = enterprise_commands(&session.db.config);
+        self.session = session;
+        self.save_notice = save_notice;
+        // Optional startup project: CLONE1C_PROJECT=<path> opens a saved
+        // configurator project (designer mode only); otherwise the work-dir
+        // project of this base is reopened so edits survive restarts.
+        if self.mode_designer {
+            if let Some(p) = env_project.or_else(|| {
+                work_project
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+            }) {
+                self.open_project_path(Path::new(p.trim()), 0.0);
+            }
+        } else {
+            // Startup navigation for screenshots/automation: CLONE1C_GUI_OPEN
+            // names an object of the running configuration (the same command as
+            // a band link) and CLONE1C_GUI_ITEM opens its item form.
+            self.apply_startup_navigation();
+        }
+        // If startup navigation / project loading changed data, persist it.
+        self.persist_data_snapshot();
+    }
+
+    /// Save the enterprise data snapshot (catalogs, documents, registers...)
+    /// when a snapshot path is associated with the opened base.
+    fn persist_data_snapshot(&self) {
+        let Some(path) = &self.data_snapshot_path else {
+            return;
+        };
+        if self.mode_designer {
+            return;
+        }
+        if let Err(e) = self.session.save_data_snapshot(path) {
+            eprintln!("warning: failed to save data snapshot {}: {}", path.display(), e);
+        }
     }
 }
 
@@ -2759,23 +3274,36 @@ impl App {
             ObjectKind::DataProcessor,
             ObjectKind::Constant,
         ];
+        // Tree search: when the search box has text, show only matching
+        // objects (by name or synonym) with their configuration branches open.
+        let query = self.designer_search.trim().to_lowercase();
+        let searching = !query.is_empty();
         for kind in &kinds {
-            let objs: Vec<&MetadataObject> =
-                cfg.objects.iter().filter(|o| &o.kind == kind).collect();
+            let objs: Vec<&MetadataObject> = cfg
+                .objects
+                .iter()
+                .filter(|o| &o.kind == kind)
+                .filter(|o| {
+                    !searching
+                        || o.name.to_lowercase().contains(&query)
+                        || o.synonym.to_lowercase().contains(&query)
+                })
+                .collect();
             if objs.is_empty() {
                 continue;
             }
             let branch = object_kind_branch(kind);
             let fkey = format!("folder:{}", branch);
+            let folder_expanded = if searching { true } else { ex.contains(&fkey) };
             rows.push(DRow {
                 key: fkey.clone(),
                 label: branch.into(),
                 level: 1,
                 icon: TreeIcon::for_branch(kind),
                 expandable: true,
-                expanded: ex.contains(&fkey),
+                expanded: folder_expanded,
             });
-            if !ex.contains(&fkey) {
+            if !folder_expanded {
                 continue;
             }
             for obj in objs {
@@ -3901,7 +4429,19 @@ impl App {
 
     /// Commit the focused text field. Returns false when the edit failed (the
     /// field keeps the focus and the buffer so it can be corrected).
+    /// Commit the inline property editor (if any) and record an undo snapshot
+    /// only when a field was actually being edited.
     fn try_commit_focus(&mut self, now: f64) -> bool {
+        if self.designer_focus.is_none() {
+            return true;
+        }
+        let before = self.project.as_ref().map(|p| p.model.clone());
+        let ok = self.try_commit_focus_inner(now);
+        self.record_undo_snapshot(before);
+        ok
+    }
+
+    fn try_commit_focus_inner(&mut self, now: f64) -> bool {
         let Some((node, field)) = self.designer_focus.clone() else {
             return true;
         };
@@ -4182,6 +4722,7 @@ impl App {
         let Some(target) = self.parse_node_target(&node) else {
             return;
         };
+        let before = self.project.as_ref().map(|p| p.model.clone());
         let result = match &target {
             NodeTarget::Attribute {
                 object,
@@ -4216,6 +4757,7 @@ impl App {
             Ok(()) => self.refresh_project_view(),
             Err(e) => self.notify(format!("Не удалось изменить тип: {}", e), now),
         }
+        self.record_undo_snapshot(before);
     }
 
     /// Change the kind of the selected form (selector of the properties panel).
@@ -4226,6 +4768,7 @@ impl App {
         let Some(NodeTarget::Form { object, form }) = self.parse_node_target(&node) else {
             return;
         };
+        let before = self.project.as_ref().map(|p| p.model.clone());
         let result = match self.project.as_mut() {
             Some(project) => editor::set_form_kind(project, &object, &form, kind),
             None => return,
@@ -4234,6 +4777,7 @@ impl App {
             Ok(()) => self.refresh_project_view(),
             Err(e) => self.notify(format!("Не удалось изменить вид формы: {}", e), now),
         }
+        self.record_undo_snapshot(before);
     }
 
     fn handle_prop_action(&mut self, action: PropAction, now: f64) {
@@ -4713,7 +5257,9 @@ impl App {
             .map(|(r, a)| (*r, a.clone()))
         {
             if self.try_commit_focus(now) {
+                let before = self.project.as_ref().map(|p| p.model.clone());
                 self.handle_prop_action(action, now);
+                self.record_undo_snapshot(before);
             }
             return;
         }
@@ -5147,6 +5693,12 @@ impl App {
         self.project_notice = Some((message.into(), now));
     }
 
+    /// Show an operation error as a toast in enterprise mode (the same slot as
+    /// the «Данные записаны»-style notices), so failures are never silent.
+    fn show_error(&mut self, message: impl Into<String>, now: f64) {
+        self.toast_lines = Some(("Ошибка".to_string(), message.into(), now));
+    }
+
     fn save_recent_list(&self) {
         if let Some(path) = default_recent_path() {
             // A recent list that cannot be written is not fatal.
@@ -5539,13 +6091,334 @@ impl App {
     }
 
     /// Start the enterprise client on the project configuration, in process.
-    fn launch_enterprise(&mut self, now: f64) {
-        let Some(project) = self.project.as_ref() else {
-            self.notify("Нет открытого проекта", now);
+    /// Record the model state before a GUI edit so Undo can restore it.
+    /// Pushes only when the edit actually changed the model.
+    fn record_undo_snapshot(&mut self, before: Option<ConfigModel>) {
+        let Some(before) = before else {
             return;
         };
-        let model = project.model.clone();
-        let name = project.name();
+        let Some(project) = self.project.as_ref() else {
+            return;
+        };
+        if project.model != before {
+            self.undo_stack.push(before);
+            if self.undo_stack.len() > 12 {
+                self.undo_stack.remove(0);
+            }
+            self.redo_stack.clear();
+        }
+    }
+
+    fn undo_model(&mut self, now: f64) {
+        let Some(prev) = self.undo_stack.pop() else {
+            self.notify("Нечего отменять", now);
+            return;
+        };
+        let current = match self.project.as_mut() {
+            Some(project) => {
+                let current = std::mem::replace(&mut project.model, prev);
+                project.mark_dirty();
+                current
+            }
+            None => return,
+        };
+        self.redo_stack.push(current);
+        self.designer_focus = None;
+        self.designer_edit.clear();
+        self.designer_warning = None;
+        self.designer_type_menu = None;
+        self.designer_kind_menu = None;
+        self.refresh_project_view();
+        self.notify("Действие отменено", now);
+    }
+
+    fn redo_model(&mut self, now: f64) {
+        let Some(next) = self.redo_stack.pop() else {
+            self.notify("Нечего повторять", now);
+            return;
+        };
+        let current = match self.project.as_mut() {
+            Some(project) => {
+                let current = std::mem::replace(&mut project.model, next);
+                project.mark_dirty();
+                current
+            }
+            None => return,
+        };
+        self.undo_stack.push(current);
+        self.designer_focus = None;
+        self.designer_edit.clear();
+        self.designer_warning = None;
+        self.refresh_project_view();
+        self.notify("Действие повторено", now);
+    }
+
+    fn tree_search_matches(&self) -> Vec<String> {
+        let q = self.designer_search.trim().to_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        self.session
+            .db
+            .config
+            .objects
+            .iter()
+            .filter(|o| {
+                o.name.to_lowercase().contains(&q) || o.synonym.to_lowercase().contains(&q)
+            })
+            .map(|o| format!("obj:{}", o.name))
+            .collect()
+    }
+
+    fn find_next_in_tree(&mut self, forward: bool, now: f64) {
+        let matches = self.tree_search_matches();
+        if matches.is_empty() {
+            self.notify(
+                if self.designer_search.trim().is_empty() {
+                    "Введите строку поиска в поле поиска (Ctrl+F)".to_string()
+                } else {
+                    format!("По запросу «{}» ничего не найдено", self.designer_search.trim())
+                },
+                now,
+            );
+            return;
+        }
+        let pos = matches.iter().position(|k| k == &self.designer_sel);
+        let idx = match (pos, forward) {
+            (Some(i), true) => (i + 1) % matches.len(),
+            (Some(i), false) => (i + matches.len() - 1) % matches.len(),
+            (None, true) => 0,
+            (None, false) => matches.len() - 1,
+        };
+        let key = matches[idx].clone();
+        let name = key.trim_start_matches("obj:").to_string();
+        self.designer_expanded.insert("root".into());
+        if let Some(obj) = self.session.db.config.object(&name) {
+            self.designer_expanded
+                .insert(format!("folder:{}", object_kind_branch(&obj.kind)));
+        }
+        self.designer_sel = key;
+        self.designer_props = None;
+    }
+
+    fn export_target(&self, name: &str) -> PathBuf {
+        let dir = self
+            .source_path
+            .as_deref()
+            .map(|raw| {
+                let raw_path = Path::new(raw);
+                let resolved = clone1c_rust::startup::resolve_base_source(raw_path)
+                    .unwrap_or_else(|_| raw_path.to_path_buf());
+                clone1c_rust::startup::work_dir_for(&resolved)
+            })
+            .unwrap_or_else(|| std::env::temp_dir().join("remove-1c-export"));
+        dir.join(name)
+    }
+
+    fn write_export(&mut self, name: &str, content: &str, now: f64) -> Option<PathBuf> {
+        let path = self.export_target(name);
+        if let Some(parent) = path.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                self.notify(format!("Не удалось создать каталог {}: {}", parent.display(), e), now);
+                return None;
+            }
+        }
+        match std::fs::write(&path, content) {
+            Ok(()) => Some(path),
+            Err(e) => {
+                self.notify(format!("Не удалось записать {}: {}", path.display(), e), now);
+                None
+            }
+        }
+    }
+
+    /// Printable text listing of the configuration tree.
+    fn config_tree_text(&self) -> String {
+        let cfg = &self.session.db.config;
+        let mut out = String::new();
+        out.push_str(&format!("Конфигурация: {} ({})\n", cfg.name, cfg.synonym));
+        out.push_str(&format!("Версия: {}\n", cfg.version));
+        out.push_str(&format!("Объектов: {}\n\n", cfg.objects.len()));
+        for obj in &cfg.objects {
+            out.push_str(&format!("{} {}\n", object_kind_label(&obj.kind), obj.name));
+            if !obj.synonym.is_empty() && obj.synonym != obj.name {
+                out.push_str(&format!("    Синоним: {}\n", obj.synonym));
+            }
+            for a in &obj.attributes {
+                out.push_str(&format!("    Реквизит {} : {}\n", a.name, type_name(&a.ty)));
+            }
+            for ts in &obj.tabular_sections {
+                out.push_str(&format!("    Табличная часть {}\n", ts.name));
+                for a in &ts.attributes {
+                    out.push_str(&format!("        Реквизит {} : {}\n", a.name, type_name(&a.ty)));
+                }
+            }
+            for f in &obj.forms {
+                out.push_str(&format!("    Форма {} ({})\n", f.name, form_kind_label(f.kind)));
+            }
+        }
+        out
+    }
+
+    /// Execute a configurator menu-bar / toolbar command.
+    fn run_bar_action(&mut self, action: BarAction, now: f64) {
+        match action {
+            BarAction::New => self.do_file_action(FileAction::New, now),
+            BarAction::Open => self.do_file_action(FileAction::Open, now),
+            BarAction::Save => self.do_file_action(FileAction::Save, now),
+            BarAction::Cut => {
+                if self.designer_focus.is_some() {
+                    self.designer_clipboard = self.designer_edit.clone();
+                    self.designer_edit.clear();
+                    self.notify("Вырезано в буфер обмена", now);
+                } else {
+                    self.notify("Вырежьте текст в поле ввода (двойной клик по свойству)", now);
+                }
+            }
+            BarAction::Copy => {
+                if self.designer_focus.is_some() {
+                    self.designer_clipboard = self.designer_edit.clone();
+                    self.notify("Скопировано в буфер обмена", now);
+                } else if let Some(row) = self
+                    .designer_rows()
+                    .into_iter()
+                    .find(|r| r.key == self.designer_sel)
+                {
+                    self.designer_clipboard = row.label;
+                    self.notify("Имя элемента скопировано в буфер обмена", now);
+                } else {
+                    self.notify("Нечего копировать", now);
+                }
+            }
+            BarAction::Paste => {
+                if self.designer_focus.is_some() {
+                    let text = self.designer_clipboard.clone();
+                    let module = self
+                        .designer_focus
+                        .as_ref()
+                        .map(|(_, f)| f.is_module())
+                        .unwrap_or(false);
+                    if module {
+                        self.designer_edit.push_str(&text);
+                    } else {
+                        self.designer_edit
+                            .extend(text.chars().filter(|c| !c.is_control()));
+                    }
+                    self.notify("Вставлено; Enter — применить", now);
+                } else {
+                    self.notify("Нет активного поля ввода для вставки", now);
+                }
+            }
+            BarAction::Print | BarAction::PrintPreview | BarAction::DocList => {
+                let tree = self.config_tree_text();
+                if let Some(path) = self.write_export("config-print.txt", &tree, now) {
+                    self.module_messages = tree.lines().map(str::to_string).collect();
+                    if matches!(action, BarAction::PrintPreview | BarAction::DocList) {
+                        self.messages_window_open = true;
+                    }
+                    self.notify(
+                        format!("Дерево конфигурации выведено: {}", path.display()),
+                        now,
+                    );
+                }
+            }
+            BarAction::ExportConfig => {
+                let Some(project) = self.project.as_ref() else {
+                    self.notify("Нет открытого проекта", now);
+                    return;
+                };
+                let text = project.model.save_to_str();
+                if let Some(path) = self.write_export("config-export.txt", &text, now) {
+                    self.notify(
+                        format!("Конфигурация выгружена: {}", path.display()),
+                        now,
+                    );
+                }
+            }
+            BarAction::Undo => self.undo_model(now),
+            BarAction::Redo => self.redo_model(now),
+            BarAction::Find => {
+                self.designer_search_focus = true;
+                self.designer_focus = None;
+                self.designer_edit.clear();
+            }
+            BarAction::FindNext => self.find_next_in_tree(true, now),
+            BarAction::FindPrev => self.find_next_in_tree(false, now),
+            BarAction::Windows | BarAction::Messages => {
+                self.messages_window_open = !self.messages_window_open;
+            }
+            BarAction::Person => {
+                self.notify("Пользователь: Администратор (учебная версия)", now);
+            }
+            BarAction::Help => self.designer_help = true,
+            BarAction::Info => self.designer_about = true,
+            BarAction::ApplyConfig => self.do_file_action(FileAction::ApplyConfig, now),
+            BarAction::LaunchEnterprise => self.launch_enterprise(now),
+            BarAction::CheckConfig => {
+                let Some(project) = self.project.as_ref() else {
+                    self.notify("Нет открытого проекта", now);
+                    return;
+                };
+                let report =
+                    clone1c_rust::designer::check::check_model_to_string(&project.model);
+                let has_issues = clone1c_rust::designer::check::has_errors(
+                    &clone1c_rust::designer::check::check_model(&project.model),
+                );
+                self.module_messages = report.lines().map(str::to_string).collect();
+                self.messages_window_open = true;
+                self.notify(
+                    if has_issues {
+                        "Проверка конфигурации: найдены ошибки (см. окно «Сообщения»)"
+                    } else {
+                        "Проверка конфигурации: ошибок не найдено"
+                    },
+                    now,
+                );
+            }
+            BarAction::QueryCtor => self.query_window_open = !self.query_window_open,
+            BarAction::Debugger => self.debug_window_open = !self.debug_window_open,
+            BarAction::LoadExtensions => self.reload_project_form_extensions(now),
+        }
+    }
+
+    fn launch_enterprise(&mut self, now: f64) {
+        if self.project.is_none() {
+            self.notify("Нет открытого проекта", now);
+            return;
+        }
+        // Base-backed configuration: save the project into the per-base work
+        // directory (where the enterprise client picks it up as project.txt)
+        // and open the enterprise client in a separate window, like real 1C.
+        if let Some(raw) = self.source_path.clone() {
+            let raw_path = Path::new(&raw);
+            let resolved = clone1c_rust::startup::resolve_base_source(raw_path)
+                .unwrap_or_else(|_| raw_path.to_path_buf());
+            let dir = clone1c_rust::startup::work_dir_for(&resolved);
+            let text = match self.project.as_ref() {
+                Some(project) => project.model.save_to_str(),
+                None => return,
+            };
+            if let Err(e) = std::fs::create_dir_all(&dir)
+                .and_then(|_| std::fs::write(dir.join("project.txt"), text))
+            {
+                self.notify(format!("Не удалось сохранить проект для запуска: {}", e), now);
+                return;
+            }
+            self.persist_data_snapshot();
+            match launcher::spawn_child(launcher::LaunchMode::Enterprise, raw_path, &[]) {
+                Ok(()) => self.notify(
+                    "1С:Предприятие запущено: конфигурация применена, окно предприятия открыто",
+                    now,
+                ),
+                Err(e) => self.notify(format!("Не удалось запустить 1С:Предприятие: {}", e), now),
+            }
+            return;
+        }
+        // Demo session without a base file: run in this window on a new DB.
+        let (model, name) = match self.project.as_ref() {
+            Some(project) => (project.model.clone(), project.name()),
+            None => return,
+        };
         match Session::from_model(&model) {
             Ok(session) => {
                 self.session = session;
@@ -5732,6 +6605,127 @@ impl App {
                 }
             }
         }
+    }
+
+    fn draw_bar_menu(
+        &self,
+        p: &egui::Painter,
+        idx: usize,
+        x: f32,
+        y: f32,
+        pointer: Option<egui::Pos2>,
+    ) {
+        let rect = bar_menu_rect(idx, x, y);
+        p.rect_filled(rect, 0.0, egui::Color32::WHITE);
+        p.rect_stroke(
+            rect,
+            0.0,
+            egui::Stroke::new(1.0, MENU_BORDER),
+            egui::StrokeKind::Inside,
+        );
+        let mut top = rect.top() + 2.0;
+        for (label, action) in bar_menu_rows(idx) {
+            match action {
+                None => {
+                    p.line_segment(
+                        [
+                            egui::pos2(rect.left() + 4.0, top + MENU_SEP_H / 2.0),
+                            egui::pos2(rect.right() - 4.0, top + MENU_SEP_H / 2.0),
+                        ],
+                        egui::Stroke::new(1.0, MENU_SEP),
+                    );
+                    top += MENU_SEP_H;
+                }
+                Some(act) => {
+                    let row = egui::Rect::from_min_size(
+                        egui::pos2(rect.left(), top),
+                        egui::vec2(rect.width(), MENU_ROW_H),
+                    );
+                    if pointer.map(|pt| row.contains(pt)).unwrap_or(false) {
+                        p.rect_filled(row, 0.0, SEL_FILL);
+                    }
+                    text(p, rect.left() + 8.0, top + 6.0, label, 13.0, egui::Color32::BLACK);
+                    let hint = bar_action_hint(act);
+                    if !hint.is_empty() {
+                        p.text(
+                            egui::pos2(rect.right() - 8.0, top + 6.0),
+                            egui::Align2::RIGHT_TOP,
+                            hint,
+                            egui::FontId::proportional(12.0),
+                            MENU_HINT,
+                        );
+                    }
+                    top += MENU_ROW_H;
+                }
+            }
+        }
+    }
+
+    fn draw_designer_info_dialog(
+        &self,
+        p: &egui::Painter,
+        x: f32,
+        y: f32,
+        w: f32,
+        bottom: f32,
+    ) {
+        let dlg = designer_info_rect(x, y, w, bottom);
+        let gray = egui::Color32::from_rgb(0xCC, 0xCC, 0xCC);
+        p.rect_filled(dlg, 0.0, egui::Color32::from_rgb(252, 250, 235));
+        p.rect_stroke(
+            dlg,
+            0.0,
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(0x80, 0x80, 0x80)),
+            egui::StrokeKind::Inside,
+        );
+        let header = egui::Rect::from_min_size(dlg.min, egui::vec2(dlg.width(), 24.0));
+        p.rect_filled(header, 0.0, gray);
+        let title = if self.designer_about {
+            "О программе remove-1c"
+        } else {
+            "Справка по конфигуратору"
+        };
+        text(p, dlg.left() + 8.0, dlg.top() + 5.0, title, 13.0, egui::Color32::BLACK);
+        let lines: Vec<&str> = if self.designer_about {
+            vec![
+                "remove-1c — независимый проект на Rust, совместимый с",
+                "конфигурациями 1С:Предприятие 8.3. НЕ является клоном 1С,",
+                "не аффилирован с фирмой «1С». Только для личного использования.",
+                "Поставляется «как есть» (AS IS), без каких-либо гарантий.",
+                "",
+                "Полный цикл: лаунчер → конфигуратор → предприятие.",
+                "Конфигуратор: правка объектов, реквизитов, форм, модулей,",
+                "запуск предприятия (F5) с применением конфигурации.",
+                "Предприятие: справочники, документы, проведение, регистры,",
+                "данные сохраняются в рабочем каталоге базы.",
+            ]
+        } else {
+            vec![
+                "F5 — запустить 1С:Предприятие с текущей конфигурацией",
+                "F2 — конструктор запросов, F3 — отладчик, F4 — сообщения",
+                "Ctrl+N — новый проект, Ctrl+O — открыть, Ctrl+S — сохранить",
+                "Ctrl+Z / Ctrl+Y — отменить / повторить, Ctrl+F — поиск по дереву",
+                "Ctrl+Alt+M — фокус в поле поиска по дереву",
+                "",
+                "Дерево конфигурации: двойной клик открывает свойства объекта.",
+                "Кнопка «Действия» — добавить объект, удалить объект,",
+                "загрузить расширения форм.",
+                "Свойства: Enter — применить, Ctrl+Enter — применить модуль.",
+                "",
+                "Запуск предприятия сохраняет проект в рабочий каталог базы",
+                "(project.txt) и открывает предприятие отдельным окном.",
+            ]
+        };
+        let mut ly = dlg.top() + 36.0;
+        for line in lines {
+            text(p, dlg.left() + 14.0, ly, line, 13.0, egui::Color32::from_rgb(0x20, 0x20, 0x20));
+            ly += 20.0;
+        }
+        let ok = egui::Rect::from_min_size(
+            egui::pos2(dlg.right() - 110.0, dlg.bottom() - 38.0),
+            egui::vec2(92.0, 26.0),
+        );
+        btn(p, ok, "Закрыть", egui::Color32::WHITE, BTN_BORDER, false);
     }
 
     fn draw_path_dialog(
@@ -6068,14 +7062,31 @@ impl App {
             egui::pos2(base.x + w - 300.0, bottom - 92.0),
             egui::vec2(290.0, 76.0),
         );
+        let is_error = line1 == "Ошибка";
+        let border = if is_error {
+            egui::Color32::from_rgb(0xE0, 0x66, 0x66)
+        } else {
+            egui::Color32::from_rgb(0xFF, 0xC7, 0x33)
+        };
         p.rect_filled(tr, 0.0, egui::Color32::WHITE);
         p.rect_stroke(
             tr,
             0.0,
-            egui::Stroke::new(1.0, egui::Color32::from_rgb(0xFF, 0xC7, 0x33)),
+            egui::Stroke::new(1.0, border),
             egui::StrokeKind::Inside,
         );
-        text(p, tr.left() + 12.0, tr.top() + 10.0, "ⓘ", 13.0, egui::Color32::BLACK);
+        text(
+            p,
+            tr.left() + 12.0,
+            tr.top() + 10.0,
+            if is_error { "✕" } else { "ⓘ" },
+            13.0,
+            if is_error {
+                egui::Color32::from_rgb(0xC0, 0x20, 0x20)
+            } else {
+                egui::Color32::BLACK
+            },
+        );
         text(p, tr.left() + 44.0, tr.top() + 12.0, &line1, 13.0, egui::Color32::BLACK);
         text(
             p,
@@ -6112,6 +7123,50 @@ impl App {
             }
             return;
         }
+        // Search box of the configurator (toolbar combo / tree panel field) is
+        // an ordinary editable field: typing filters the tree live.
+        if self.designer_search_focus && self.designer_focus.is_none() && self.path_dialog.is_none() {
+            let mut typed = String::new();
+            let mut backs = 0usize;
+            let mut esc = false;
+            let mut enter = false;
+            let mut save = false;
+            ctx.input(|i| {
+                for ev in &i.events {
+                    match ev {
+                        egui::Event::Text(t) => typed.push_str(t),
+                        egui::Event::Paste(t) => typed.push_str(t),
+                        egui::Event::Key { key: egui::Key::Backspace, pressed: true, .. } => backs += 1,
+                        egui::Event::Key { key: egui::Key::Escape, pressed: true, .. } => esc = true,
+                        egui::Event::Key { key: egui::Key::Enter, pressed: true, .. } => enter = true,
+                        egui::Event::Key { key: egui::Key::S, pressed: true, modifiers, .. } if modifiers.command => save = true,
+                        _ => {}
+                    }
+                }
+            });
+            if esc {
+                if self.designer_search.is_empty() {
+                    self.designer_search_focus = false;
+                } else {
+                    self.designer_search.clear();
+                }
+            } else {
+                for ch in typed.chars().filter(|c| !c.is_control()) {
+                    self.designer_search.push(ch);
+                }
+                for _ in 0..backs {
+                    self.designer_search.pop();
+                }
+                if enter {
+                    self.find_next_in_tree(true, now);
+                }
+                if save {
+                    self.designer_search_focus = false;
+                    self.do_file_action(FileAction::Save, now);
+                }
+            }
+            return;
+        }
         let dialog_open = self.path_dialog.is_some();
         let focused = if dialog_open {
             None
@@ -6134,6 +7189,9 @@ impl App {
         let mut new = false;
         let mut open = false;
         let mut save = false;
+        let mut find_key = false;
+        let mut undo_key = false;
+        let mut redo_key = false;
         ctx.input(|i| {
             for ev in &i.events {
                 match ev {
@@ -6199,6 +7257,9 @@ impl App {
                         egui::Key::S => save = true,
                         egui::Key::N if !editing => new = true,
                         egui::Key::O if !editing => open = true,
+                        egui::Key::F => find_key = true,
+                        egui::Key::Z if !editing => undo_key = true,
+                        egui::Key::Y if !editing => redo_key = true,
                         _ => {}
                     },
                     _ => {}
@@ -6250,6 +7311,16 @@ impl App {
         } else {
             if cancel {
                 self.file_menu_open = false;
+                self.designer_menu = None;
+            }
+            if find_key {
+                self.designer_search_focus = true;
+            }
+            if undo_key {
+                self.undo_model(now);
+            }
+            if redo_key {
+                self.redo_model(now);
             }
             if new {
                 self.do_file_action(FileAction::New, now);
@@ -6301,7 +7372,44 @@ impl App {
             designer_skin::CREAM,
         );
         let file_menu_btn = designer_skin::draw_menu(p, x, y, w, self.file_menu_open);
+        if let Some(idx) = self.designer_menu {
+            if idx < designer_skin::MENU_ITEMS.len() {
+                let start = designer_skin::MENU_ITEMS[idx].1 - 7.0;
+                let end = if idx + 1 < designer_skin::MENU_ITEMS.len() {
+                    designer_skin::MENU_ITEMS[idx + 1].1 - 7.0
+                } else {
+                    start + 58.0
+                };
+                p.rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(x + start, y + 23.0), egui::vec2(end - start, 22.0)),
+                    0.0,
+                    SEL_FILL,
+                );
+                text(
+                    p,
+                    x + designer_skin::MENU_ITEMS[idx].1,
+                    y + 26.5,
+                    designer_skin::MENU_ITEMS[idx].0,
+                    11.0,
+                    egui::Color32::BLACK,
+                );
+            }
+        }
         designer_skin::draw_toolbar(ctx, p, x, y);
+        if !self.designer_search.is_empty() || self.designer_search_focus {
+            let combo = egui::Rect::from_min_size(egui::pos2(x + 306.0, y + 50.0), egui::vec2(117.0, 17.0));
+            p.rect_filled(combo, 0.0, egui::Color32::WHITE);
+            let shown = ellipsize(&self.designer_search, 16);
+            text(p, combo.left() + 3.0, combo.top() + 1.5, &shown, 12.0, egui::Color32::BLACK);
+            if self.designer_search_focus {
+                p.rect_stroke(
+                    combo.expand(1.0),
+                    egui::CornerRadius::same(1),
+                    egui::Stroke::new(1.0, egui::Color32::from_rgb(0x2A, 0x7F, 0xD4)),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
 
         // beige client area with dividers, then the left tree panel chrome
         designer_skin::draw_client(p, x, y, w, client_bottom);
@@ -6309,6 +7417,15 @@ impl App {
             p.rect_filled(designer_actions_btn_rect(x, y), 0.0, SEL_FILL);
         }
         designer_skin::draw_panel_chrome(ctx, p, x, y, client_bottom);
+        if !self.designer_search.is_empty() || self.designer_search_focus {
+            let sr = egui::Rect::from_min_size(
+                egui::pos2(x + 2.0, y + designer_skin::SEARCH_Y + 2.0),
+                egui::vec2(230.0, 15.0),
+            );
+            p.rect_filled(sr, 0.0, egui::Color32::WHITE);
+            let shown = ellipsize(&self.designer_search, 30);
+            text(p, sr.left() + 3.0, sr.top() + 1.0, &shown, 11.0, egui::Color32::BLACK);
+        }
 
         // tree rows (clipped to the white list area inside the panel frame)
         let tree_top = y + designer_skin::TREE_ROWS_Y;
@@ -6490,6 +7607,9 @@ impl App {
         if self.file_menu_open {
             self.draw_designer_file_menu(p, x, y, pointer);
         }
+        if let Some(idx) = self.designer_menu {
+            self.draw_bar_menu(p, idx, x, y, pointer);
+        }
         self.draw_path_dialog(p, x, y, w, bottom);
         if self.apply_confirm {
             self.draw_apply_confirm(p, x, y, w, bottom);
@@ -6499,6 +7619,9 @@ impl App {
         }
         if let Some((kind, name)) = &self.designer_delete {
             self.draw_designer_delete_confirm(p, x, y, w, bottom, kind, name);
+        }
+        if self.designer_help || self.designer_about {
+            self.draw_designer_info_dialog(p, x, y, w, bottom);
         }
 
         // Notice line in the status bar (saved/opened/error), 4 s.
@@ -6517,11 +7640,23 @@ impl App {
         // and the properties panel.
         if clicked {
             if let Some(pos) = pointer {
-                if let Some((kind, name)) = self.designer_delete.clone() {
+                if self.designer_help || self.designer_about {
+                    let dlg = designer_info_rect(x, y, w, bottom);
+                    let ok = egui::Rect::from_min_size(
+                        egui::pos2(dlg.right() - 110.0, dlg.bottom() - 38.0),
+                        egui::vec2(92.0, 26.0),
+                    );
+                    if ok.contains(pos) || !dlg.contains(pos) {
+                        self.designer_help = false;
+                        self.designer_about = false;
+                    }
+                } else if let Some((kind, name)) = self.designer_delete.clone() {
                     let r = apply_confirm_rects(egui::pos2(x, y), w, bottom - y);
                     if r.yes.contains(pos) {
                         self.designer_delete = None;
+                        let before = self.project.as_ref().map(|p| p.model.clone());
                         self.delete_designer_object(kind, name, now);
+                        self.record_undo_snapshot(before);
                     } else if r.no.contains(pos) || r.cancel.contains(pos) {
                         self.designer_delete = None;
                     }
@@ -6529,7 +7664,9 @@ impl App {
                     let menu_rect = designer_actions_menu_rect(x, y);
                     if let Some(action) = self.designer_action_at(pos, menu_rect) {
                         self.designer_actions_menu = false;
+                        let before = self.project.as_ref().map(|p| p.model.clone());
                         self.run_designer_action(action, now);
+                        self.record_undo_snapshot(before);
                     } else if !menu_rect.contains(pos) {
                         self.designer_actions_menu = false;
                     }
@@ -6582,16 +7719,45 @@ impl App {
                         // outside the rows (including the «Файл» label) closes
                         self.file_menu_open = false;
                     }
+                } else if let Some(idx) = self.designer_menu {
+                    let mrect = bar_menu_rect(idx, x, y);
+                    if let Some(action) = bar_menu_action_at(idx, pos, mrect) {
+                        self.designer_menu = None;
+                        self.run_bar_action(action, now);
+                    } else {
+                        self.designer_menu = None;
+                        if let Some(t) = menu_title_at(pos, x, y) {
+                            if t == 0 {
+                                self.file_menu_open = true;
+                            } else {
+                                self.designer_menu = Some(t);
+                            }
+                        }
+                    }
+                } else if let Some(mi) = menu_title_at(pos, x, y) {
+                    self.file_menu_open = false;
+                    self.designer_actions_menu = false;
+                    if mi == 0 {
+                        self.file_menu_open = true;
+                    } else {
+                        self.designer_menu = Some(mi);
+                    }
+                } else if let Some(action) = toolbar_action_at(pos, x, y) {
+                    if self.try_commit_focus(now) {
+                        self.run_bar_action(action, now);
+                    }
                 } else if designer_actions_btn_rect(x, y).contains(pos)
                     || designer_actions_add_rect(x, y).contains(pos)
                 {
                     if self.try_commit_focus(now) {
                         self.designer_actions_menu = true;
                         self.file_menu_open = false;
+                        self.designer_menu = None;
                     }
                 } else if file_menu_btn.contains(pos) {
                     self.file_menu_open = true;
                     self.designer_actions_menu = false;
+                    self.designer_menu = None;
                 } else if self.editor_open {
                     // modal-ish: only editor interactions (close / page select)
                     if ed_close.contains(pos) || ed_btn_close.contains(pos) {
@@ -6613,7 +7779,16 @@ impl App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 } else if pos.y >= y && pos.y < y + 23.0 && pos.x < x + w - 84.0 {
                     ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                } else if pos.x >= x && pos.x < x + 250.0 && pos.y >= y + designer_skin::SEARCH_Y
+                    && pos.y < y + designer_skin::SEARCH_Y + 19.0
+                {
+                    if self.try_commit_focus(now) {
+                        self.designer_search_focus = true;
+                        self.designer_focus = None;
+                        self.designer_edit.clear();
+                    }
                 } else if pos.x >= x && pos.x < x + 250.0 && pos.y >= tree_top && pos.y < client_bottom {
+                    self.designer_search_focus = false;
                     if !self.try_commit_focus(now) {
                         return;
                     }
@@ -6651,10 +7826,92 @@ impl App {
                         }
                     }
                 } else if self.designer_props.is_some() && props_hit.rect.contains(pos) {
+                    self.designer_search_focus = false;
                     self.handle_props_click(&props_hit, pos, now);
                 }
             }
         }
+    }
+
+    /// «Главное» start page: infobase title, object counts and clickable
+    /// section links for documents, catalogs and registers of the running
+    /// configuration. Returns the link hit rectangles.
+    fn draw_home_page(
+        &self,
+        p: &egui::Painter,
+        x: f32,
+        y: f32,
+        w: f32,
+        bottom: f32,
+    ) -> Vec<(egui::Rect, EnterpriseCommand)> {
+        let mut links: Vec<(egui::Rect, EnterpriseCommand)> = Vec::new();
+        let top = y + CONTENT_Y;
+        let bg = egui::Rect::from_min_max(egui::pos2(x, top), egui::pos2(x + w, bottom));
+        p.rect_filled(bg, 0.0, egui::Color32::from_rgb(0xF7, 0xF7, 0xF7));
+        let cfg = &self.session.db.config;
+        let cfg_title = if cfg.synonym.trim().is_empty() {
+            &cfg.name
+        } else {
+            &cfg.synonym
+        };
+        text(p, x + 24.0, top + 18.0, "Главное", 22.0, egui::Color32::from_rgb(0x1A, 0x1A, 0x1A));
+        text(
+            p,
+            x + 24.0,
+            top + 52.0,
+            &format!("Конфигурация: {}  ({})", cfg_title, cfg.name),
+            14.0,
+            egui::Color32::from_rgb(0x40, 0x40, 0x40),
+        );
+        let docs: Vec<&EnterpriseCommand> = self
+            .enterprise_commands
+            .iter()
+            .filter(|c| c.kind == EnterpriseObjectKind::Document)
+            .collect();
+        let cats: Vec<&EnterpriseCommand> = self
+            .enterprise_commands
+            .iter()
+            .filter(|c| c.kind == EnterpriseObjectKind::Catalog)
+            .collect();
+        let regs: Vec<&EnterpriseCommand> = self
+            .enterprise_commands
+            .iter()
+            .filter(|c| c.kind == EnterpriseObjectKind::Register)
+            .collect();
+        text(
+            p,
+            x + 24.0,
+            top + 74.0,
+            &format!(
+                "Документов: {}   Справочников: {}   Регистров: {}",
+                docs.len(),
+                cats.len(),
+                regs.len()
+            ),
+            13.0,
+            egui::Color32::from_rgb(0x66, 0x66, 0x66),
+        );
+        let panel_top = top + 102.0;
+        let col_w = ((w - 72.0) / 2.0).max(240.0);
+        let col1_x = x + 24.0;
+        let col2_x = col1_x + col_w + 24.0;
+        let max_rows = (((bottom - panel_top - 30.0) / 26.0).floor() as usize).max(4);
+        if docs.is_empty() && cats.is_empty() && regs.is_empty() {
+            text(
+                p,
+                col1_x,
+                panel_top,
+                "В конфигурации нет документов, справочников и регистров для ввода данных.",
+                14.0,
+                egui::Color32::from_rgb(0x70, 0x70, 0x70),
+            );
+            return links;
+        }
+        let mut y1 = panel_top;
+        y1 = draw_home_group(p, col1_x, y1, col_w, "Документы", &docs, &mut links, max_rows);
+        let _ = draw_home_group(p, col1_x, y1, col_w, "Справочники", &cats, &mut links, max_rows);
+        draw_home_group(p, col2_x, panel_top, col_w, "Регистры", &regs, &mut links, max_rows);
+        links
     }
 
     fn draw_doc_list(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, pointer: Option<egui::Pos2>, clicked: bool, dbl_clicked: bool, now: f64) {
@@ -6759,16 +8016,16 @@ impl App {
 
         if clicked {
             if let Some(pos) = pointer {
-                if search_rect.contains(pos) {
-                    self.doc_search_focus = true;
-                    return;
-                }
                 if let Some(cr) = search_clear {
                     if cr.contains(pos) {
                         self.doc_search.clear();
                         self.doc_search_focus = true;
                         return;
                     }
+                }
+                if search_rect.contains(pos) {
+                    self.doc_search_focus = true;
+                    return;
                 }
                 self.doc_search_focus = false;
                 if filter_btn.contains(pos) {
@@ -6787,7 +8044,12 @@ impl App {
                     return;
                 }
                 if post.contains(pos) {
-                    let _ = self.session.apply_op("enterprise.docPostList", "", "");
+                    let (ok, detail) = self.session.apply_op("enterprise.docPostList", "", "");
+                    if ok {
+                        self.persist_data_snapshot();
+                    } else {
+                        self.show_error(format!("Не удалось провести документ: {}", detail), now);
+                    }
                     let n = self.doc_rows().len();
                     if n > 0 && self.doc_sel >= n {
                         self.doc_sel = n - 1;
@@ -6819,7 +8081,7 @@ impl App {
         }
     }
 
-    fn draw_doc_item(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, pointer: Option<egui::Pos2>, clicked: bool, dbl_clicked: bool) {
+    fn draw_doc_item(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, pointer: Option<egui::Pos2>, clicked: bool, dbl_clicked: bool, now: f64) {
         self.clamp_line_sel();
         let x = base.x;
         let top = base.y + CONTENT_Y;
@@ -7436,23 +8698,48 @@ impl App {
                     return;
                 }
                 if b_postclose.contains(pos) {
-                    if self.session.item.is_some() {
-                        let _ = self.session.post_item_and_close();
+                    let res = if self.session.item.is_some() {
+                        self.session.post_item_and_close().map(|_| ())
                     } else {
-                        let _ = self.session.apply_op("enterprise.docPostClose", "", "");
+                        let (ok, detail) = self
+                            .session
+                            .apply_op("enterprise.docPostClose", "", "");
+                        if ok {
+                            Ok(())
+                        } else {
+                            Err(detail)
+                        }
+                    };
+                    match res {
+                        Ok(()) => {
+                            self.persist_data_snapshot();
+                            self.doc_dirty = false;
+                            self.close_confirm = false;
+                            self.editing = false;
+                            self.picker_open = false;
+                        }
+                        Err(e) => self.show_error(format!("Не удалось провести документ: {}", e), now),
                     }
-                    self.doc_dirty = false;
-                    self.close_confirm = false;
                     return;
                 }
                 if b_write.contains(pos) {
-                    let _ = self.session.write_item();
-                    self.sync_dirty();
+                    match self.session.write_item() {
+                        Ok(()) => {
+                            self.persist_data_snapshot();
+                            self.sync_dirty();
+                        }
+                        Err(e) => self.show_error(format!("Не удалось записать документ: {}", e), now),
+                    }
                     return;
                 }
                 if b_post.contains(pos) {
-                    let _ = self.session.post_item();
-                    self.sync_dirty();
+                    match self.session.post_item() {
+                        Ok(()) => {
+                            self.persist_data_snapshot();
+                            self.sync_dirty();
+                        }
+                        Err(e) => self.show_error(format!("Не удалось провести документ: {}", e), now),
+                    }
                     return;
                 }
                 if b_add.contains(pos) || b_add2.contains(pos) {
@@ -7558,7 +8845,7 @@ impl App {
     }
 
 
-fn draw_close_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h: f32, pointer: Option<egui::Pos2>, clicked: bool) {
+fn draw_close_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h: f32, pointer: Option<egui::Pos2>, clicked: bool, now: f64) {
         // live agent-b: ~340x150, "Данные были изменены. Сохранить изменения?",
         // Да yellow w69 h27 (solid #FCE41E, border #AA9600, halo #FACC1F) / Нет, Отмена white w69
         let dw = 340.0f32;
@@ -7581,7 +8868,13 @@ fn draw_close_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h:
             if let Some(pos) = pointer {
                 if b_yes.contains(pos) {
                     if self.session.item.is_some() {
-                        let _ = self.session.write_item_and_close();
+                        match self.session.write_item_and_close() {
+                            Ok(_) => self.persist_data_snapshot(),
+                            Err(e) => {
+                                self.show_error(format!("Не удалось записать: {}", e), now);
+                                return;
+                            }
+                        }
                     }
                     self.doc_dirty = false;
                     self.close_confirm = false;
@@ -7609,7 +8902,7 @@ fn draw_close_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h:
         }
     }
 
-fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h: f32, pointer: Option<egui::Pos2>, clicked: bool) {
+fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h: f32, pointer: Option<egui::Pos2>, clicked: bool, now: f64) {
         // measured live agent-b: 371x156 border #A5A5A5, blue ? circle #4C8CD3, message, buttons y+116 h27: Да yellow w69 (halo #FACC1F) / Нет white w69
         let dw = 371.0f32;
         let dh = 156.0f32;
@@ -7638,8 +8931,33 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
         btn(p, b_no, "Нет", egui::Color32::WHITE, BTN_BORDER, false);
         if clicked {
             if let Some(pos) = pointer {
-                if b_yes.contains(pos) || b_no.contains(pos) {
-                    // live: Да only marks (row stays listed, no visual change); Нет cancels. Esc ignored.
+                if b_yes.contains(pos) {
+                    // Mark the selected catalog item for deletion (or delete
+                    // it, per ListForm::delete_selected) and refresh the list.
+                    let res = if let Some(list) = self.session.list.as_mut() {
+                        list.select(self.cat_sel);
+                        list.delete_selected(&mut self.session.db)
+                            .map_err(|e| e.to_string())
+                    } else {
+                        Ok(())
+                    };
+                    match res {
+                        Ok(()) => {
+                            self.persist_data_snapshot();
+                            let n = self.catalog_rows().len();
+                            if n == 0 {
+                                self.cat_sel = 0;
+                            } else if self.cat_sel >= n {
+                                self.cat_sel = n - 1;
+                            }
+                        }
+                        Err(e) => self.show_error(
+                            format!("Не удалось удалить элемент: {}", e),
+                            now,
+                        ),
+                    }
+                    self.del_confirm = false;
+                } else if b_no.contains(pos) {
                     self.del_confirm = false;
                 }
             }
@@ -7938,7 +9256,13 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
                             .item_set_field("Наименование", Value::String(new_name.clone()));
                     }
                     if self.session.item.is_some() {
-                        let _ = self.session.write_item_and_close();
+                        match self.session.write_item_and_close() {
+                            Ok(_) => self.persist_data_snapshot(),
+                            Err(e) => {
+                                self.show_error(format!("Не удалось записать: {}", e), now);
+                                return;
+                            }
+                        }
                     }
                     if was_new && focused {
                         self.toast_lines = Some(("Создание:".to_string(), new_name, now));
@@ -8439,7 +9763,7 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
         w: f32,
         pointer: Option<egui::Pos2>,
         clicked: bool,
-        _now: f64,
+        now: f64,
     ) {
         let Some(item) = self.session.item.as_ref() else {
             return;
@@ -8715,22 +10039,59 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
                     return;
                 }
                 if b_save_close.contains(pos) {
-                    let _ = self.session.write_item_and_close();
+                    match self.session.write_item_and_close() {
+                        Ok(_) => self.persist_data_snapshot(),
+                        Err(e) => {
+                            self.show_error(format!("Не удалось записать: {}", e), now);
+                            return;
+                        }
+                    }
                     self.field_focus = 0;
                     self.field_buf.clear();
                     self.generic_field = None;
                     return;
                 }
                 if b_save.contains(pos) {
-                    let _ = self.session.write_item();
-                    self.sync_dirty();
+                    match self.session.write_item() {
+                        Ok(()) => {
+                            self.persist_data_snapshot();
+                            self.sync_dirty();
+                        }
+                        Err(e) => self.show_error(format!("Не удалось записать: {}", e), now),
+                    }
                     return;
                 }
                 for (rect, name, _title) in &layout_buttons {
                     if rect.contains(pos) {
                         let action = name.clone();
-                        if let Some(item_form) = self.session.item.as_mut() {
-                            let _ = item_form.apply_command(&action, &mut self.session.db);
+                        let result = if let Some(item_form) = self.session.item.as_mut() {
+                            item_form
+                                .apply_command(&action, &mut self.session.db)
+                                .map_err(|e| e.to_string())
+                        } else {
+                            Ok(())
+                        };
+                        match result {
+                            Ok(()) => {
+                                self.persist_data_snapshot();
+                                // post_close/write_close close the form in the
+                                // runtime; return to the refreshed list then.
+                                let closed = self
+                                    .session
+                                    .item
+                                    .as_ref()
+                                    .map(|i| i.closed)
+                                    .unwrap_or(false);
+                                if closed {
+                                    self.session.close_item_without_save();
+                                    self.field_focus = 0;
+                                    self.field_buf.clear();
+                                    self.generic_field = None;
+                                }
+                            }
+                            Err(e) => {
+                                self.show_error(format!("Не удалось выполнить команду: {}", e), now)
+                            }
                         }
                         return;
                     }
@@ -8836,7 +10197,7 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
     // ---- "Еще" dropdown menu overlay ----------------------------------------
     // Modal: drawn above all other UI; underlying clicks are suppressed while
     // open (ui() passes clicked=false to the forms). Handles its own clicks.
-    fn draw_menu(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h: f32, pointer: Option<egui::Pos2>, clicked: bool) {
+    fn draw_menu(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h: f32, pointer: Option<egui::Pos2>, clicked: bool, now: f64) {
         let kind = match self.menu {
             Some(k) => k,
             None => return,
@@ -8957,7 +10318,7 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
                             return; // disabled: no action, menu stays open
                         }
                         self.menu = None;
-                        self.activate_menu_item(action);
+                        self.activate_menu_item(action, now);
                         return;
                     }
                 }
@@ -8966,7 +10327,7 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
         }
     }
 
-    fn activate_menu_item(&mut self, action: MAct) {
+    fn activate_menu_item(&mut self, action: MAct, now: f64) {
         match action {
             MAct::Create => {
                 self.create_doc_gui();
@@ -8976,24 +10337,37 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
                 self.sync_dirty();
             }
             MAct::PostClose => {
-                if self.session.item.is_some() {
-                    let _ = self.session.post_item_and_close();
+                let res = if self.session.item.is_some() {
+                    self.session.post_item_and_close().map(|_| ())
                 } else {
-                    let _ = self.session.apply_op("enterprise.docPostClose", "", "");
+                    let (ok, detail) = self.session.apply_op("enterprise.docPostClose", "", "");
+                    if ok { Ok(()) } else { Err(detail) }
+                };
+                match res {
+                    Ok(()) => {
+                        self.persist_data_snapshot();
+                        self.doc_dirty = false;
+                        self.close_confirm = false;
+                        self.editing = false;
+                        self.picker_open = false;
+                    }
+                    Err(e) => self.show_error(format!("Не удалось провести документ: {}", e), now),
                 }
-                self.doc_dirty = false;
-                self.close_confirm = false;
-                self.editing = false;
-                self.picker_open = false;
             }
-            MAct::Write => {
-                let _ = self.session.write_item();
-                self.sync_dirty();
-            }
-            MAct::Post => {
-                let _ = self.session.post_item();
-                self.sync_dirty();
-            }
+            MAct::Write => match self.session.write_item() {
+                Ok(()) => {
+                    self.persist_data_snapshot();
+                    self.sync_dirty();
+                }
+                Err(e) => self.show_error(format!("Не удалось записать документ: {}", e), now),
+            },
+            MAct::Post => match self.session.post_item() {
+                Ok(()) => {
+                    self.persist_data_snapshot();
+                    self.sync_dirty();
+                }
+                Err(e) => self.show_error(format!("Не удалось провести документ: {}", e), now),
+            },
             MAct::SaveCopy => {
                 let target = save_copy_target();
                 self.save_notice = Some(save_copy_notice(&self.session, &target));
@@ -9005,6 +10379,11 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.loading.is_some() || self.load_error.is_some() {
+            let ctx = ui.ctx().clone();
+            self.draw_loading(ui, &ctx);
+            return;
+        }
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0.0, egui::Color32::WHITE);
         let p = ui.painter().clone();
@@ -9188,23 +10567,22 @@ impl eframe::App for App {
         // band (start x=18, 24px gap); same geometry, colours and 14px font.
         let mut command_rects: Vec<(egui::Rect, EnterpriseCommand)> = Vec::new();
         if self.session.sel_tab == 1 {
+            // Only the links that fit the band are laid out and drawn: a large
+            // configuration has thousands of commands and laying out every one
+            // of them on every frame froze the UI.
             let font = egui::FontId::proportional(14.0);
-            let widths: Vec<f32> = self
-                .enterprise_commands
-                .iter()
-                .map(|c| {
-                    p.layout_no_wrap(c.title.clone(), font.clone(), egui::Color32::BLACK)
-                        .size()
-                        .x
-                })
-                .collect();
-            let xs = layout_command_links(&widths);
-            for ((cmd, width), lx) in self
-                .enterprise_commands
-                .iter()
-                .zip(widths)
-                .zip(xs)
-            {
+            let mut lx = 18.0f32;
+            for cmd in &self.enterprise_commands {
+                if lx >= w - 30.0 {
+                    break;
+                }
+                let width = p
+                    .layout_no_wrap(cmd.title.clone(), font.clone(), egui::Color32::BLACK)
+                    .size()
+                    .x;
+                if lx + width > w - 12.0 && !command_rects.is_empty() {
+                    break;
+                }
                 text(&p, x + lx, band_y + 16.0, &cmd.title, 14.0, egui::Color32::BLACK);
                 command_rects.push((
                     egui::Rect::from_min_size(
@@ -9213,7 +10591,18 @@ impl eframe::App for App {
                     ),
                     cmd.clone(),
                 ));
+                lx += width + 24.0;
             }
+        }
+
+        // «Главное» start page: clicked links open the same lists as the band.
+        let show_home = self.session.sel_tab == 0
+            && self.register_list.is_none()
+            && self.session.item.is_none()
+            && self.current_list_object().is_none();
+        let mut home_links: Vec<(egui::Rect, EnterpriseCommand)> = Vec::new();
+        if show_home {
+            home_links = self.draw_home_page(&p, x, y, w, rect.bottom());
         }
 
         // clicks: tabs + band links (before forms, which handle their own clicks)
@@ -9240,6 +10629,12 @@ impl eframe::App for App {
                         self.open_enterprise_object(&cmd);
                         handled = true;
                     }
+                } else if self.session.sel_tab == 0 {
+                    if let Some(cmd) = command_at(&home_links, pos) {
+                        let cmd = cmd.clone();
+                        self.open_enterprise_object(&cmd);
+                        handled = true;
+                    }
                 }
             }
         }
@@ -9252,7 +10647,7 @@ impl eframe::App for App {
             match self.session.kind().to_string().as_str() {
                 "docItem" => {
                     if self.is_demo_item(ObjectKind::Document) {
-                        self.draw_doc_item(&p, egui::pos2(x, y), w, pointer, clicked && !handled && !self.close_confirm, dbl_clicked)
+                        self.draw_doc_item(&p, egui::pos2(x, y), w, pointer, clicked && !handled && !self.close_confirm, dbl_clicked, now)
                     } else {
                         self.draw_generic_item(&p, egui::pos2(x, y), w, pointer, clicked && !handled, now)
                     }
@@ -9278,10 +10673,10 @@ impl eframe::App for App {
             self.draw_pickall(&p, egui::pos2(x, y), w, rect.height(), pointer, clicked && !handled);
         }
         if self.del_confirm {
-            self.draw_delete_confirm(&p, egui::pos2(x, y), w, rect.height(), pointer, clicked && !handled);
+            self.draw_delete_confirm(&p, egui::pos2(x, y), w, rect.height(), pointer, clicked && !handled, now);
         }
         if self.close_confirm {
-            self.draw_close_confirm(&p, egui::pos2(x, y), w, rect.height(), pointer, clicked && !handled);
+            self.draw_close_confirm(&p, egui::pos2(x, y), w, rect.height(), pointer, clicked && !handled, now);
         }
 
         // transient toast (C# clone Enterprise.cs): white 290x76 at right-300/bottom-92,
@@ -9290,7 +10685,7 @@ impl eframe::App for App {
 
         // "Еще" dropdown menu: topmost modal overlay (above forms and dialogs)
         if menu_open {
-            self.draw_menu(&p, egui::pos2(x, y), w, rect.height(), pointer, clicked_raw);
+            self.draw_menu(&p, egui::pos2(x, y), w, rect.height(), pointer, clicked_raw, now);
         }
         // docList filter dropdown: same modal overlay layer
         if self.doc_filter_menu {
@@ -9762,19 +11157,56 @@ mod tests {
     }
 }
 
+/// True when the process was started without an explicit mode/base/project,
+/// i.e. the user launched the application normally: show the 1C-style startup
+/// launcher first. Environment variables keep working for automation/tests.
+fn launcher_requested() -> bool {
+    if std::env::var("CLONE1C_NO_LAUNCHER").is_ok() {
+        return false;
+    }
+    if std::env::var("CLONE1C_MODE").ok().filter(|p| !p.trim().is_empty()).is_some() {
+        return false;
+    }
+    for key in ["CLONE1C_BASE", "CLONE1C_DT", "CLONE1C_PROJECT"] {
+        if std::env::var(key).ok().filter(|p| !p.trim().is_empty()).is_some() {
+            return false;
+        }
+    }
+    true
+}
+
 fn main() -> eframe::Result<()> {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1438.0, 753.0])
-            .with_decorations(false),
-        ..Default::default()
+    let show_launcher = launcher_requested();
+    let options = if show_launcher {
+        eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_inner_size([launcher::WIN_W, launcher::WIN_H])
+                .with_min_inner_size([launcher::WIN_W, launcher::WIN_H])
+                .with_max_inner_size([launcher::WIN_W, launcher::WIN_H])
+                .with_resizable(false)
+                .with_decorations(false)
+                .with_title("Запуск 1С:Предприятия (учебной версии)"),
+            ..Default::default()
+        }
+    } else {
+        eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_inner_size([1438.0, 753.0])
+                .with_decorations(false)
+                .with_title("Конфигурация (1С:Предприятие, учебная версия) — remove-1c"),
+            ..Default::default()
+        }
     };
     eframe::run_native(
-        "Конфигурация (1С:Предприятие, учебная версия) — Rust clone",
+        "remove-1c",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             register_arial(cc);
-            Ok(Box::new(App::default()))
+            if show_launcher {
+                Ok(Box::new(launcher::LauncherApp::new()))
+            } else {
+                Ok(Box::new(App::default()))
+            }
         }),
     )
 }

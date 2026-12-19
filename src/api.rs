@@ -248,6 +248,37 @@ impl Session {
         }
     }
 
+    // ---- Data snapshots ---------------------------------------------------
+
+    /// Serialize the enterprise data of this session's database to snapshot
+    /// text (configuration is not included).
+    pub fn data_snapshot(&self) -> Result<String, String> {
+        crate::core::snapshot::snapshot_data(&self.db)
+    }
+
+    /// Replace the enterprise data of this session's database from snapshot
+    /// text. Atomic: on error the database is unchanged.
+    pub fn load_data_snapshot(&mut self, text: &str) -> Result<(), String> {
+        crate::core::snapshot::apply_snapshot(&mut self.db, text)
+    }
+
+    /// Save the session's enterprise data to a snapshot file atomically.
+    pub fn save_data_snapshot(&self, path: &Path) -> Result<(), String> {
+        crate::core::snapshot::save_snapshot(&self.db, path)
+    }
+
+    /// Load snapshot file into the session if it exists. Returns `Ok(true)` if
+    /// applied, `Ok(false)` if missing.
+    pub fn load_data_snapshot_file(&mut self, path: &Path) -> Result<bool, String> {
+        match crate::core::snapshot::load_snapshot(path)? {
+            Some(text) => {
+                self.load_data_snapshot(&text)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
     /// Load a real infobase with the data-driven persistence loader.
     ///
     /// The source path is remembered (canonicalized) so the modified database
