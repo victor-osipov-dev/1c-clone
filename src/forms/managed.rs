@@ -571,6 +571,31 @@ impl FormExtension {
         self
     }
 
+    /// Whether this extension addresses `model`: an empty `form` matches any
+    /// form, `"Объект.Форма"` matches the object and form/model title, and a
+    /// plain name matches either `model.title` or `model.object`
+    /// (case-insensitive).
+    pub fn targets(&self, model: &FormModel) -> bool {
+        let target = self.form.trim();
+        if target.is_empty() {
+            return true;
+        }
+        if let Some((object, form)) = target.split_once('.') {
+            let form = form.trim();
+            if !names_eq(object.trim(), &model.object) {
+                return false;
+            }
+            if form.is_empty() || names_eq(form, &model.title) {
+                return true;
+            }
+            let default_form = names_eq(&model.title, &model.object);
+            let lower = form.to_lowercase();
+            return default_form
+                && (lower.starts_with("форма") || lower.starts_with("form"));
+        }
+        names_eq(target, &model.title) || names_eq(target, &model.object)
+    }
+
     /// Applies the extension to `model`.
     pub fn apply(&self, model: &mut FormModel) -> Result<ExtensionReport, FormExtensionError> {
         self.validate(model)?;
@@ -946,6 +971,17 @@ mod tests {
 
     fn field(name: &str) -> FormElement {
         FormElement::field(name, name, name)
+    }
+
+    #[test]
+    fn form_extension_targets_object_or_form_name() {
+        let model =
+            FormModel::build_item(&demo_configuration(), "Номенклатура").expect("item");
+        assert!(FormExtension::new("E", "").targets(&model));
+        assert!(FormExtension::new("E", "номенклатура").targets(&model));
+        assert!(FormExtension::new("E", "Номенклатура.ФормаЭлемента").targets(&model));
+        assert!(!FormExtension::new("E", "ДругойОбъект").targets(&model));
+        assert!(!FormExtension::new("E", "Номенклатура.ДругаяФорма").targets(&model));
     }
 
     #[test]

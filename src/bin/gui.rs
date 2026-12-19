@@ -1813,6 +1813,21 @@ impl Default for App {
         if !loaded_base && !applied_project && std::env::var("CLONE1C_SEED").is_ok() {
             session.seed_gui_demo();
         }
+        // Optional managed form extensions: CLONE1C_FORM_EXTENSIONS=<file.fext|dir>
+        // loads V8 form-extension files applied when matching forms are built.
+        if let Some(p) = std::env::var("CLONE1C_FORM_EXTENSIONS")
+            .ok()
+            .filter(|p| !p.trim().is_empty())
+        {
+            match session.db.load_form_extensions(Path::new(p.trim())) {
+                Ok(n) => eprintln!("loaded {} form extension(s) from {}", n, p.trim()),
+                Err(e) => eprintln!(
+                    "warning: failed to load CLONE1C_FORM_EXTENSIONS={}: {}",
+                    p.trim(),
+                    e
+                ),
+            }
+        }
         // Optional write-back on startup: CLONE1C_SAVE_TO=<copy path> saves the
         // loaded base into a copy (never the source) and shows a toast.
         let save_requested = std::env::var("CLONE1C_SAVE_TO")

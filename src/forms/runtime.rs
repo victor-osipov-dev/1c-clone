@@ -135,7 +135,9 @@ fn build_model(db: &Db, name: &str) -> Result<FormModel, FormError> {
     if !matches!(obj.kind, ObjectKind::Catalog | ObjectKind::Document) {
         return Err(FormError::BadField(name.to_string()));
     }
-    Ok(default_forms::item_form(obj))
+    let mut model = default_forms::item_form(obj);
+    let _ = db.apply_form_extensions(&mut model);
+    Ok(model)
 }
 
 /// Default values for the object's own metadata attributes (excluding special
@@ -961,7 +963,8 @@ impl ListForm {
             return Err(FormError::BadField(object_name.to_string()));
         }
         // Configured list form first; a generated default form otherwise.
-        let model = default_forms::list_form(obj);
+        let mut model = default_forms::list_form(obj);
+        let _ = db.apply_form_extensions(&mut model);
         let mut form = ListForm {
             object: model.object.clone(),
             object_kind: model.object_kind.clone(),
@@ -1274,7 +1277,8 @@ impl RegisterListForm {
                 register_name.to_string(),
             )));
         }
-        let model = default_forms::register_list_form(obj);
+        let mut model = default_forms::register_list_form(obj);
+        let _ = db.apply_form_extensions(&mut model);
         let mut form = RegisterListForm {
             list: ListForm {
                 object: model.object.clone(),
@@ -1535,7 +1539,9 @@ impl ChoiceForm {
             .object(object_name)
             .ok_or_else(|| FormError::Db(DbError::ObjectNotFound(object_name.to_string())))?;
         let mut list = ListForm::open(db, object_name)?;
-        list.model = default_forms::choice_form(obj);
+        let mut model = default_forms::choice_form(obj);
+        let _ = db.apply_form_extensions(&mut model);
+        list.model = model;
         Ok(ChoiceForm { list })
     }
 
@@ -1616,6 +1622,34 @@ mod tests {
             resource_map: vec![("Количество".into(), "Количество".into())],
         });
         db
+    }
+
+    #[test]
+    fn form_extensions_loaded_from_file_apply_to_built_item_form() {
+        use crate::forms::managed::FormExtension;
+        let dir =
+            std::env::temp_dir().join(format!("clone1c_fext_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let extension = FormExtension::new("Расш", "Номенклатура")
+            .with_title("Номенклатура (расширено)");
+        extension.save_to_file(dir.join("01_extension.fext")).unwrap();
+        std::fs::write(dir.join("readme.txt"), "ignored").unwrap();
+
+        let mut db = demo_db();
+        assert_eq!(db.load_form_extensions(&dir).unwrap(), 1);
+        assert_eq!(db.form_extensions.len(), 1);
+        let form = ItemForm::new_catalog(&db, "Номенклатура").expect("new catalog form");
+        assert_eq!(form.model.title, "Номенклатура (расширено)");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let bad =
+            std::env::temp_dir().join(format!("clone1c_bad_fext_{}.fext", std::process::id()));
+        std::fs::write(&bad, "{2}").unwrap();
+        assert!(Db::new(demo_configuration())
+            .load_form_extensions(&bad)
+            .is_err());
+        let _ = std::fs::remove_file(&bad);
     }
 
     fn fill_document(form: &mut ItemForm, nom: &crate::core::Ref) {

@@ -154,6 +154,9 @@ pub struct Db {
     module_depth: usize,
     next_catalog_code: BTreeMap<String, u64>,
     next_document_number: BTreeMap<String, u64>,
+    /// Managed form extensions loaded from `.fext` files; applied whenever a
+    /// form model is built for a matching object/form.
+    pub form_extensions: Vec<crate::forms::managed::FormExtension>,
 }
 
 impl Db {
@@ -174,6 +177,7 @@ impl Db {
             module_depth: 0,
             next_catalog_code: BTreeMap::new(),
             next_document_number: BTreeMap::new(),
+            form_extensions: Vec::new(),
         };
         for o in &db.config.objects {
             match o.kind {
@@ -267,6 +271,63 @@ impl Db {
     /// Remove a previously attached document object module.
     pub fn clear_document_module(&mut self, doc_type: &str) {
         self.document_modules.remove(doc_type);
+    }
+
+    // ---- Managed form extensions -----------------------------------------
+
+    /// Registers a parsed form extension (applied when matching forms are built).
+    pub fn add_form_extension(&mut self, extension: crate::forms::managed::FormExtension) {
+        self.form_extensions.push(extension);
+    }
+
+    /// Loads form extensions from a `.fext` file or every `*.fext` file in a
+    /// directory (sorted by path). Returns how many extensions were loaded.
+    pub fn load_form_extensions(&mut self, path: &std::path::Path) -> Result<usize, String> {
+        let mut files = Vec::new();
+        if path.is_dir() {
+            let entries = std::fs::read_dir(path)
+                .map_err(|e| format!("read extension dir {}: {}", path.display(), e))?;
+            for entry in entries {
+                let entry = entry.map_err(|e| e.to_string())?;
+                let file = entry.path();
+                if file.is_file()
+                    && file
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("fext"))
+                        .unwrap_or(false)
+                {
+                    files.push(file);
+                }
+            }
+            files.sort();
+        } else {
+            files.push(path.to_path_buf());
+        }
+        let mut loaded = 0;
+        for file in files {
+            let extension = crate::forms::managed::FormExtension::load_from_file(&file)
+                .map_err(|e| format!("load {}: {}", file.display(), e))?;
+            self.form_extensions.push(extension);
+            loaded += 1;
+        }
+        Ok(loaded)
+    }
+
+    /// Applies all loaded form extensions whose target matches `model`, in
+    /// registration order. Failed extensions leave the model unchanged.
+    pub fn apply_form_extensions(
+        &self,
+        model: &mut crate::forms::FormModel,
+    ) -> Vec<Result<crate::forms::managed::ExtensionReport, crate::forms::managed::FormExtensionError>>
+    {
+        let mut out = Vec::new();
+        for extension in &self.form_extensions {
+            if extension.targets(model) {
+                out.push(extension.apply(model));
+            }
+        }
+        out
     }
 
     /// True when a non-empty module is attached and no handler is already
