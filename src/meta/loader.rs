@@ -224,51 +224,73 @@ impl<'a> V8Parser<'a> {
 
     fn parse_string(&mut self) -> Result<V8Value, String> {
         self.pos += 1; // opening '"'
-        let mut out = String::new();
-        let mut chunk_start = self.pos;
+        let bytes = self.bytes();
+        let content_start = self.pos;
+        let mut out: Option<String> = None;
+        let mut chunk_start = content_start;
         loop {
-            if self.pos >= self.text.len() {
+            let rest = &bytes[self.pos..];
+            let Some(rel) = rest.iter().position(|&b| b == b'"') else {
                 return Err("unterminated V8 string".to_string());
+            };
+            let quote = self.pos + rel;
+            if quote + 1 < bytes.len() && bytes[quote + 1] == b'"' {
+                let buffer = out.get_or_insert_with(|| {
+                    String::with_capacity(quote - chunk_start + 16)
+                });
+                buffer.push_str(&self.text[chunk_start..quote]);
+                buffer.push('"');
+                self.pos = quote + 2;
+                chunk_start = self.pos;
+                continue;
             }
-            if self.bytes()[self.pos] == b'"' {
-                if self.pos + 1 < self.text.len() && self.bytes()[self.pos + 1] == b'"' {
-                    out.push_str(&self.text[chunk_start..self.pos]);
-                    out.push('"');
-                    self.pos += 2;
-                    chunk_start = self.pos;
-                    continue;
+            let value = match out {
+                Some(mut buffer) => {
+                    buffer.push_str(&self.text[chunk_start..quote]);
+                    buffer
                 }
-                out.push_str(&self.text[chunk_start..self.pos]);
-                self.pos += 1;
-                return Ok(V8Value::Str(out));
-            }
-            self.pos += 1;
+                None => self.text[chunk_start..quote].to_string(),
+            };
+            self.pos = quote + 1;
+            return Ok(V8Value::Str(value));
         }
     }
 
     fn parse_base64_atom(&mut self) -> Result<V8Value, String> {
         self.pos += "#base64:".len();
-        let mut payload = String::new();
-        while self.pos < self.text.len() {
-            let b = self.bytes()[self.pos];
+        let bytes = self.bytes();
+        let payload_start = self.pos;
+        let mut has_ws = false;
+        while self.pos < bytes.len() {
+            let b = bytes[self.pos];
             if b == b',' || b == b'}' {
                 break;
             }
             if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                self.pos += 1;
-                continue;
+                has_ws = true;
             }
-            // Base64 payloads are ASCII; copy byte by byte.
-            payload.push(b as char);
             self.pos += 1;
         }
-        Ok(V8Value::Atom(format!("#base64:{}", payload)))
+        let mut out = String::with_capacity(8 + self.pos - payload_start);
+        out.push_str("#base64:");
+        if !has_ws {
+            out.push_str(&self.text[payload_start..self.pos]);
+        } else {
+            // Preserve the original byte-to-char behaviour for odd payloads.
+            for &b in &bytes[payload_start..self.pos] {
+                if !matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                    out.push(b as char);
+                }
+            }
+        }
+        Ok(V8Value::Atom(out))
     }
 
     fn parse_atom(&mut self) -> Result<V8Value, String> {
+        let bytes = self.bytes();
         let start = self.pos;
-        while self.pos < self.text.len() {
-            match self.bytes()[self.pos] {
+        while self.pos < bytes.len() {
+            match bytes[self.pos] {
                 b' ' | b'\t' | b'\r' | b'\n' | b'{' | b'}' | b',' => break,
                 _ => self.pos += 1,
             }
@@ -276,18 +298,38 @@ impl<'a> V8Parser<'a> {
         if self.pos == start {
             return Err(format!(
                 "unexpected character {:?} at byte {}",
-                self.bytes()[self.pos] as char, self.pos
+                bytes.get(self.pos).copied().unwrap_or(0) as char, self.pos
             ));
         }
         let token = &self.text[start..self.pos];
         match token {
             "true" => Ok(V8Value::Bool(true)),
             "false" => Ok(V8Value::Bool(false)),
-            _ if is_number_literal(token) => token
-                .parse::<f64>()
-                .map(V8Value::Num)
-                .map_err(|_| format!("bad V8 number {:?}", token)),
-            _ => Ok(V8Value::Atom(token.to_string())),
+            _ => {
+                let token_bytes = token.as_bytes();
+                let (negative, digits) = match token_bytes.first() {
+                    Some(b'-') => (true, &token_bytes[1..]),
+                    _ => (false, token_bytes),
+                };
+                if !digits.is_empty()
+                    && digits.len() <= 15
+                    && digits.iter().all(|b| b.is_ascii_digit())
+                {
+                    let mut value = 0i64;
+                    for &b in digits {
+                        value = value * 10 + i64::from(b - b'0');
+                    }
+                    let number = if negative { -(value as f64) } else { value as f64 };
+                    return Ok(V8Value::Num(number));
+                }
+                if is_number_literal(token) {
+                    return token
+                        .parse::<f64>()
+                        .map(V8Value::Num)
+                        .map_err(|_| format!("bad V8 number {:?}", token));
+                }
+                Ok(V8Value::Atom(token.to_string()))
+            }
         }
     }
 }
@@ -624,7 +666,24 @@ fn parse_schema_index(value: &V8Value) -> Result<SchemaIndex, String> {
 /// normalized here.
 pub fn db_schema_from_dt(value: &DtValue) -> Result<DbSchema, String> {
     let converted = dt_to_v8(value);
-    DbSchema::from_value(&normalize_schema_value(&converted))
+    DbSchema::from_value(&normalize_schema_value(converted))
+}
+
+fn format_dt_guid(g: &[u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(36);
+    let ordered = [
+        g[3], g[2], g[1], g[0], g[5], g[4], g[7], g[6], g[8], g[9], g[10], g[11], g[12], g[13],
+        g[14], g[15],
+    ];
+    for (index, &byte) in ordered.iter().enumerate() {
+        if matches!(index, 4 | 6 | 8 | 10) {
+            out.push('-');
+        }
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
 }
 
 fn dt_to_v8(value: &DtValue) -> V8Value {
@@ -632,99 +691,104 @@ fn dt_to_v8(value: &DtValue) -> V8Value {
         DtValue::Num(n) => V8Value::Num(*n as f64),
         DtValue::Str(s) => V8Value::Str(s.clone()),
         DtValue::Bin(b) => V8Value::Str(String::from_utf8_lossy(b).into_owned()),
-        DtValue::Guid(g) => V8Value::Atom(format!(
-            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{}",
-            g[3], g[2], g[1], g[0], g[5], g[4], g[7], g[6], g[8], g[9],
-            g[10..].iter().map(|b| format!("{:02x}", b)).collect::<String>()
-        )),
-        DtValue::List(items) => V8Value::List(items.iter().map(dt_to_v8).collect()),
+        DtValue::Guid(g) => V8Value::Atom(format_dt_guid(g)),
+        DtValue::List(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(dt_to_v8(item));
+            }
+            V8Value::List(out)
+        }
     }
 }
 
 /// Turns an ASCII code number into the one-character string used by V8 text.
-fn schema_code(v: &V8Value) -> V8Value {
-    match v {
-        V8Value::Num(n) if (32.0..=126.0).contains(n) => {
-            V8Value::Str((( *n as u8) as char).to_string())
+fn schema_code(value: V8Value) -> V8Value {
+    match value {
+        V8Value::Num(n) if (32.0..=126.0).contains(&n) => {
+            V8Value::Str(((n as u8) as char).to_string())
         }
-        other => other.clone(),
+        other => other,
     }
 }
 
 /// Keeps strings, maps numbers to their text (absent values are `0` -> `""`).
-fn schema_text(v: &V8Value) -> V8Value {
-    match v {
-        V8Value::Str(s) => V8Value::Str(s.clone()),
-        V8Value::Num(n) if *n == 0.0 => V8Value::Str(String::new()),
+fn schema_text(value: V8Value) -> V8Value {
+    match value {
+        V8Value::Str(s) => V8Value::Str(s),
+        V8Value::Num(n) if n == 0.0 => V8Value::Str(String::new()),
         V8Value::Num(n) => V8Value::Str(n.to_string()),
-        other => other.clone(),
+        other => other,
     }
 }
 
-fn map_counted(v: &V8Value, f: impl Fn(&V8Value) -> V8Value) -> V8Value {
-    let Some(items) = v.as_list() else {
-        return v.clone();
+fn map_counted(mut value: V8Value, f: impl Fn(V8Value) -> V8Value) -> V8Value {
+    let V8Value::List(items) = &mut value else {
+        return value;
     };
-    let mut out = Vec::with_capacity(items.len());
-    if let Some(first) = items.first() {
-        out.push(first.clone());
+    for slot in items.iter_mut().skip(1) {
+        let item = std::mem::replace(slot, V8Value::Num(0.0));
+        *slot = f(item);
     }
-    for item in items.iter().skip(1) {
-        out.push(f(item));
-    }
-    V8Value::List(out)
+    value
 }
 
-fn normalize_schema_value(value: &V8Value) -> V8Value {
-    let Some(top) = value.as_list() else {
-        return value.clone();
+fn normalize_schema_value(value: V8Value) -> V8Value {
+    let V8Value::List(items) = value else {
+        return value;
     };
-    if top.len() < 2 {
-        return value.clone();
+    if items.len() < 2 {
+        return V8Value::List(items);
     }
-    V8Value::List(vec![
-        top[0].clone(),
-        map_counted(&top[1], normalize_schema_table),
-    ])
+    let mut iter = items.into_iter();
+    let first = iter.next().unwrap();
+    let second = iter.next().unwrap();
+    V8Value::List(vec![first, map_counted(second, normalize_schema_table)])
 }
 
-fn normalize_schema_table(value: &V8Value) -> V8Value {
-    let Some(items) = value.as_list() else {
-        return value.clone();
+fn normalize_schema_table(value: V8Value) -> V8Value {
+    let V8Value::List(mut items) = value else {
+        return value;
     };
-    let mut out = items.to_vec();
-    if out.len() > 8 {
-        out[1] = schema_code(&items[1]);
-        out[3] = schema_text(&items[3]);
-        out[4] = map_counted(&items[4], normalize_schema_field);
-        out[5] = map_counted(&items[5], normalize_schema_table);
-        out[8] = schema_code(&items[8]);
+    if items.len() > 8 {
+        let old = std::mem::replace(&mut items[1], V8Value::Num(0.0));
+        items[1] = schema_code(old);
+        let old = std::mem::replace(&mut items[3], V8Value::Num(0.0));
+        items[3] = schema_text(old);
+        let old = std::mem::replace(&mut items[4], V8Value::Num(0.0));
+        items[4] = map_counted(old, normalize_schema_field);
+        let old = std::mem::replace(&mut items[5], V8Value::Num(0.0));
+        items[5] = map_counted(old, normalize_schema_table);
+        let old = std::mem::replace(&mut items[8], V8Value::Num(0.0));
+        items[8] = schema_code(old);
     }
-    V8Value::List(out)
+    V8Value::List(items)
 }
 
-fn normalize_schema_field(value: &V8Value) -> V8Value {
-    let Some(items) = value.as_list() else {
-        return value.clone();
+fn normalize_schema_field(value: V8Value) -> V8Value {
+    let V8Value::List(mut items) = value else {
+        return value;
     };
-    let mut out = items.to_vec();
-    if out.len() > 3 {
-        out[2] = map_counted(&items[2], normalize_schema_type);
-        out[3] = schema_text(&items[3]);
+    if items.len() > 3 {
+        let old = std::mem::replace(&mut items[2], V8Value::Num(0.0));
+        items[2] = map_counted(old, normalize_schema_type);
+        let old = std::mem::replace(&mut items[3], V8Value::Num(0.0));
+        items[3] = schema_text(old);
     }
-    V8Value::List(out)
+    V8Value::List(items)
 }
 
-fn normalize_schema_type(value: &V8Value) -> V8Value {
-    let Some(items) = value.as_list() else {
-        return value.clone();
+fn normalize_schema_type(value: V8Value) -> V8Value {
+    let V8Value::List(mut items) = value else {
+        return value;
     };
-    let mut out = items.to_vec();
-    if out.len() > 3 {
-        out[0] = schema_code(&items[0]);
-        out[3] = schema_text(&items[3]);
+    if items.len() > 3 {
+        let old = std::mem::replace(&mut items[0], V8Value::Num(0.0));
+        items[0] = schema_code(old);
+        let old = std::mem::replace(&mut items[3], V8Value::Num(0.0));
+        items[3] = schema_text(old);
     }
-    V8Value::List(out)
+    V8Value::List(items)
 }
 
 /// Read and decode the `DBSCHEMA` row blob into text (UTF-8 BOM stripped).
@@ -1393,6 +1457,134 @@ pub(crate) fn decode_config_file(filename: String, raw: &[u8]) -> Option<ConfigF
     })
 }
 
+const MODULE_KEYWORDS: [&str; 5] = ["Процедура", "Функция", "//", "Перем", "#Область"];
+
+fn is_module_start(trimmed: &str) -> bool {
+    let starts_any = |text: &str| MODULE_KEYWORDS.iter().any(|kw| text.starts_with(kw));
+    starts_any(trimmed)
+}
+
+/// Inflate at most `limit` bytes of a raw DEFLATE stream.
+///
+/// Returns `(prefix, finished)`; `finished` is true when the whole stream was
+/// decoded within `limit` bytes. Used to reject binary `.0` resources without
+/// inflating their full (often multi-MB) contents.
+fn inflate_raw_prefix(data: &[u8], limit: usize) -> Result<(Vec<u8>, bool), String> {
+    let limit = limit.max(1);
+    let mut dec = flate2::Decompress::new(false);
+    let mut buf = vec![0u8; limit];
+    let mut out = Vec::with_capacity(limit);
+    let mut input_pos = 0usize;
+    loop {
+        if out.len() >= limit {
+            return Ok((out, false));
+        }
+        let before_in = dec.total_in();
+        let before_out = dec.total_out();
+        let status = dec
+            .decompress(
+                &data[input_pos..],
+                &mut buf[..limit - out.len()],
+                flate2::FlushDecompress::None,
+            )
+            .map_err(|e| format!("DEFLATE error: {}", e))?;
+        let consumed = (dec.total_in() - before_in) as usize;
+        let produced = (dec.total_out() - before_out) as usize;
+        out.extend_from_slice(&buf[..produced]);
+        input_pos += consumed;
+        match status {
+            flate2::Status::StreamEnd => return Ok((out, true)),
+            flate2::Status::Ok | flate2::Status::BufError => {
+                if consumed == 0 && produced == 0 {
+                    return Err("unexpected end of DEFLATE stream".to_string());
+                }
+            }
+        }
+    }
+}
+
+/// Whether the raw (un-inflated) bytes themselves begin with a BSL module
+/// keyword. Such entries must go through the full decoder so a failed inflate
+/// can still fall back to the raw text, matching `inflate_raw`.
+fn raw_starts_like_module(data: &[u8]) -> bool {
+    let mut rest = data;
+    if rest.starts_with(UTF8_BOM) {
+        rest = &rest[UTF8_BOM.len()..];
+    }
+    while let Some((&b, tail)) = rest.split_first() {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            rest = tail;
+        } else {
+            break;
+        }
+    }
+    MODULE_KEYWORDS
+        .iter()
+        .any(|kw| rest.starts_with(kw.as_bytes()))
+}
+
+fn full_module_from_entry(
+    entry: &crate::storage::dt::DtEntry,
+) -> Option<(String, String)> {
+    let decoded = match inflate_raw(&entry.data) {
+        Ok(inflated) => inflated,
+        Err(_) => entry.data.clone(),
+    };
+    let text = std::str::from_utf8(&decoded).ok()?;
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    if !is_module_start(trimmed) {
+        return None;
+    }
+    let base = entry
+        .name
+        .split('.')
+        .next()
+        .unwrap_or(&entry.name)
+        .to_ascii_lowercase();
+    Some((base, text.trim_start_matches('\u{feff}').to_string()))
+}
+
+/// Detects whether a `.0` resource carries BSL module source. Most `.0`
+/// resources in a real base are large binary templates/layouts whose first
+/// bytes already rule out a module keyword, so only a short prefix is
+/// inflated for them.
+fn module_from_entry(entry: &crate::storage::dt::DtEntry) -> Option<(String, String)> {
+    if raw_starts_like_module(&entry.data) {
+        return full_module_from_entry(entry);
+    }
+    const PREFIX: usize = 256;
+    let (prefix, _) = match inflate_raw_prefix(&entry.data, PREFIX) {
+        Ok(result) => result,
+        Err(_) => return full_module_from_entry(entry),
+    };
+    let text_prefix = match std::str::from_utf8(&prefix) {
+        Ok(s) => s,
+        Err(e) => {
+            if e.error_len().is_some() {
+                // The full payload cannot be valid UTF-8.
+                return None;
+            }
+            // Incomplete UTF-8 sequence at the cut point: inspect the valid head.
+            std::str::from_utf8(&prefix[..e.valid_up_to()]).ok()?
+        }
+    };
+    let trimmed = text_prefix.trim_start_matches('\u{feff}').trim_start();
+    if trimmed.is_empty() {
+        // Only BOM/whitespace in the prefix (or a cut multi-byte character):
+        // fall back to the full decode to be certain.
+        return full_module_from_entry(entry);
+    }
+    let ambiguous = MODULE_KEYWORDS
+        .iter()
+        .any(|kw| kw.starts_with(trimmed) || trimmed.starts_with(kw));
+    if ambiguous {
+        // Either a module (must validate the whole UTF-8 stream and keep the
+        // full source) or a prefix that ends inside a keyword.
+        return full_module_from_entry(entry);
+    }
+    None
+}
+
 fn process_config_entry(
     entry: &crate::storage::dt::DtEntry,
 ) -> (Option<ConfigFile>, Option<(String, String)>) {
@@ -1402,49 +1594,37 @@ fn process_config_entry(
     if !entry.name.ends_with(".0") {
         return (None, None);
     }
-    let decoded = match crate::storage::deflate::inflate_raw(&entry.data) {
-        Ok(d) => d,
+    (None, module_from_entry(entry))
+}
+
+/// Decode a form `.0` layout once and also run the module check on the same
+/// decoded text, so form layouts are not inflated and parsed twice.
+fn decode_form_resource(
+    entry: &crate::storage::dt::DtEntry,
+) -> (Option<(String, String)>, Option<crate::meta::form_layout::FormLayout>) {
+    let decoded = match inflate_raw(&entry.data) {
+        Ok(inflated) => inflated,
         Err(_) => entry.data.clone(),
     };
     let Ok(text) = std::str::from_utf8(&decoded) else {
         return (None, None);
     };
     let trimmed = text.trim_start_matches('\u{feff}').trim_start();
-    if trimmed.starts_with("Процедура")
-        || trimmed.starts_with("Функция")
-        || trimmed.starts_with("//")
-        || trimmed.starts_with("Перем")
-        || trimmed.starts_with("#Область")
-    {
+    let module = if is_module_start(trimmed) {
         let base = entry
             .name
             .split('.')
             .next()
             .unwrap_or(&entry.name)
             .to_ascii_lowercase();
-        return (
-            None,
-            Some((base, text.trim_start_matches('\u{feff}').to_string())),
-        );
-    }
-    (None, None)
-}
-
-fn extract_layout_module(
-    entry: &crate::storage::dt::DtEntry,
-    form_file_to_guid: &HashMap<String, String>,
-) -> Option<(String, crate::meta::form_layout::FormLayout)> {
-    if !entry.name.ends_with(".0") {
-        return None;
-    }
-    let base = entry.name[..entry.name.len() - 2].to_ascii_lowercase();
-    let guid = form_file_to_guid.get(&base)?.clone();
-    let decoded = crate::storage::deflate::inflate_raw(&entry.data)
-        .unwrap_or_else(|_| entry.data.clone());
-    let text = std::str::from_utf8(&decoded).ok()?;
-    let value = parse_v8_json(text).ok()?;
-    let layout = crate::meta::form_layout::parse_form_layout(&value);
-    Some((guid, layout))
+        Some((base, text.trim_start_matches('\u{feff}').to_string()))
+    } else {
+        None
+    };
+    let layout = parse_v8_json(text)
+        .ok()
+        .map(|value| crate::meta::form_layout::parse_form_layout(&value));
+    (module, layout)
 }
 
 fn parse_synonym(value: &V8Value) -> Option<String> {
@@ -1802,14 +1982,16 @@ fn build_configuration_from_files(
     mappings: &[MetaObjectMapping],
     schema: Option<&DbSchema>,
 ) -> Result<Configuration, String> {
-    let mut forms_by_guid: HashMap<String, FormMeta> = HashMap::new();
-    for cf in files {
-        if let Some(desc) = form_metadata_desc(&cf.value) {
+    // Scan each metadata file once for its form and object headers. Both
+    // header recognisers walk the decoded V8 tree, so do it in parallel for
+    // large configurations and keep the original file order.
+    let scan_file = |cf: &ConfigFile| {
+        let form = form_metadata_desc(&cf.value).map(|desc| {
             // Modeled/inferred: FormMeta has no explicit kind in the decoded
             // 1C form metadata header, so derive it from the form name.
             let kind = infer_form_kind(&desc.name);
             let guid_key = desc.guid.to_ascii_lowercase();
-            forms_by_guid.insert(
+            (
                 guid_key.clone(),
                 FormMeta {
                     name: desc.name,
@@ -1819,7 +2001,67 @@ fn build_configuration_from_files(
                     module: guid_key,
                     layout: None,
                 },
-            );
+            )
+        });
+        let object = object_metadata_info(&cf.value);
+        (form, object)
+    };
+    let scan_workers = configured_workers(files.len());
+    let scans: Vec<(usize, (Option<(String, FormMeta)>, Option<(NamedDesc, Option<String>, Option<i64>)>))> =
+        if scan_workers <= 1 || files.len() < 128 {
+            files
+                .iter()
+                .enumerate()
+                .map(|(index, cf)| (index, scan_file(cf)))
+                .collect()
+        } else {
+            let mut buckets: Vec<Vec<(usize, &ConfigFile)>> =
+                (0..scan_workers).map(|_| Vec::new()).collect();
+            for (index, cf) in files.iter().enumerate() {
+                buckets[index % scan_workers].push((index, cf));
+            }
+            let scan_ref = &scan_file;
+            let mut indexed = Vec::new();
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = buckets
+                    .into_iter()
+                    .map(|bucket| {
+                        scope.spawn(move || {
+                            bucket
+                                .into_iter()
+                                .map(|(index, cf)| (index, scan_ref(cf)))
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                for handle in handles {
+                    if let Ok(items) = handle.join() {
+                        indexed.extend(items);
+                    }
+                }
+            });
+            indexed.sort_by_key(|(index, _)| *index);
+            indexed
+        };
+    let mut forms_by_guid: HashMap<String, FormMeta> = HashMap::new();
+    struct ObjectDraft<'a> {
+        desc: NamedDesc,
+        type_guid: Option<String>,
+        header_code: Option<i64>,
+        value: &'a V8Value,
+    }
+    let mut drafts = Vec::new();
+    for (index, (form, object)) in scans {
+        if let Some((guid_key, meta)) = form {
+            forms_by_guid.insert(guid_key, meta);
+        }
+        if let Some((desc, type_guid, header_code)) = object {
+            drafts.push(ObjectDraft {
+                desc,
+                type_guid,
+                header_code,
+                value: &files[index].value,
+            });
         }
     }
 
@@ -1844,24 +2086,6 @@ fn build_configuration_from_files(
     // Modeled: version file is `{{216,0,{80327,0}}}`; use its largest integer.
     let version = extract_version_from_files(files).unwrap_or_else(|| "1.0".to_string());
 
-    struct ObjectDraft<'a> {
-        desc: NamedDesc,
-        type_guid: Option<String>,
-        header_code: Option<i64>,
-        value: &'a V8Value,
-    }
-    let mut drafts = Vec::new();
-    for cf in files {
-        if let Some((desc, type_guid, header_code)) = object_metadata_info(&cf.value) {
-            drafts.push(ObjectDraft {
-                desc,
-                type_guid,
-                header_code,
-                value: &cf.value,
-            });
-        }
-    }
-
     let mut type_map: HashMap<String, String> = HashMap::new();
     for mapping in mappings {
         if !mapping.type_guid.is_empty() {
@@ -1879,11 +2103,24 @@ fn build_configuration_from_files(
         }
     }
 
-    let mut objects_by_guid: HashMap<String, MetadataObject> = HashMap::new();
-    for draft in &drafts {
-        let mapping = mappings
-            .iter()
-            .find(|m| m.object_guid.eq_ignore_ascii_case(&draft.desc.guid));
+    let mut mapping_by_guid: HashMap<String, &MetaObjectMapping> = HashMap::new();
+    for mapping in mappings {
+        mapping_by_guid
+            .entry(mapping.object_guid.to_ascii_lowercase())
+            .or_insert(mapping);
+    }
+    let schema_tables: HashMap<&str, &SchemaTable> = {
+        let mut map = HashMap::new();
+        if let Some(s) = schema {
+            for table in &s.tables {
+                map.entry(table.name.as_str()).or_insert(table);
+            }
+        }
+        map
+    };
+    let build_object = |draft: &ObjectDraft| -> Option<(String, MetadataObject)> {
+        let key = draft.desc.guid.to_ascii_lowercase();
+        let mapping = mapping_by_guid.get(&key).copied();
         // If a Params `.si` mapping exists, trust it: an unmodeled mapping
         // kind (DocumentJournal, BusinessProcess, Task, ...) must be skipped
         // rather than falling back to a header code that collides with a
@@ -1891,10 +2128,7 @@ fn build_configuration_from_files(
         let kind = match mapping {
             Some(m) => m.object_kind(),
             None => kind_from_header_code(draft.header_code),
-        };
-        let Some(kind) = kind else {
-            continue;
-        };
+        }?;
         let (mut attributes, tabular_sections, forms) =
             extract_object_contents(&draft.value, &type_map, &forms_by_guid);
         if kind == ObjectKind::Enumeration && attributes.is_empty() {
@@ -1904,13 +2138,13 @@ fn build_configuration_from_files(
             let mut descs = Vec::new();
             collect_named_descs(&draft.value, &mut descs);
             let mut seen_guids = Vec::new();
-            seen_guids.push(draft.desc.guid.to_ascii_lowercase());
+            seen_guids.push(key.clone());
             for desc in descs {
-                let key = desc.guid.to_ascii_lowercase();
-                if seen_guids.contains(&key) {
+                let desc_key = desc.guid.to_ascii_lowercase();
+                if seen_guids.contains(&desc_key) {
                     continue;
                 }
-                seen_guids.push(key);
+                seen_guids.push(desc_key);
                 attributes.push(Attribute {
                     name: desc.name,
                     synonym: desc.synonym,
@@ -1922,7 +2156,7 @@ fn build_configuration_from_files(
         }
         let number_length = if kind == ObjectKind::Document {
             mapping
-                .and_then(|m| schema.and_then(|s| s.table(&m.table_name)))
+                .and_then(|m| schema_tables.get(m.table_name.as_str()).copied())
                 .and_then(|t| {
                     t.fields
                         .iter()
@@ -1947,26 +2181,63 @@ fn build_configuration_from_files(
             number_auto: false,     // modeled: numbering mode not decoded yet
             periodic: false,        // modeled: register periodicity not decoded yet
         };
-        objects_by_guid.insert(draft.desc.guid.to_ascii_lowercase(), object);
+        Some((key, object))
+    };
+
+    let extract_workers = configured_workers(drafts.len());
+    let extracted: Vec<Option<(String, MetadataObject)>> = if extract_workers <= 1 || drafts.len() < 64 {
+        drafts.iter().map(|draft| build_object(draft)).collect()
+    } else {
+        let mut buckets: Vec<Vec<(usize, &ObjectDraft)>> =
+            (0..extract_workers).map(|_| Vec::new()).collect();
+        for (index, draft) in drafts.iter().enumerate() {
+            buckets[index % extract_workers].push((index, draft));
+        }
+        let build_ref = &build_object;
+        let mut indexed = Vec::new();
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = buckets
+                .into_iter()
+                .map(|bucket| {
+                    scope.spawn(move || {
+                        bucket
+                            .into_iter()
+                            .map(|(index, draft)| (index, build_ref(draft)))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            for handle in handles {
+                if let Ok(items) = handle.join() {
+                    indexed.extend(items);
+                }
+            }
+        });
+        indexed.sort_by_key(|(index, _)| *index);
+        indexed.into_iter().map(|(_, item)| item).collect()
+    };
+    let mut objects_by_guid: HashMap<String, MetadataObject> = HashMap::new();
+    for item in extracted {
+        if let Some((key, object)) = item {
+            objects_by_guid.insert(key, object);
+        }
     }
 
     let mut objects = Vec::new();
-    let mut used = Vec::new();
+    let mut used = std::collections::HashSet::new();
     for mapping in mappings {
         let key = mapping.object_guid.to_ascii_lowercase();
         if let Some(obj) = objects_by_guid.get(&key) {
-            if !used.contains(&key) {
+            if used.insert(key) {
                 objects.push(obj.clone());
-                used.push(key);
             }
         }
     }
     for draft in &drafts {
         let key = draft.desc.guid.to_ascii_lowercase();
         if let Some(obj) = objects_by_guid.get(&key) {
-            if !used.contains(&key) {
+            if used.insert(key) {
                 objects.push(obj.clone());
-                used.push(key);
             }
         }
     }
@@ -2058,6 +2329,48 @@ pub fn load_dt_database<R: std::io::Read + std::io::Seek>(
     Ok((plans.config, db, plans.tables))
 }
 
+/// Worker count for the parallel CONFIG/PARAMS decoding stages
+/// (`DT_WORKERS` overrides; defaults to up to 8 logical CPUs).
+fn configured_workers(max_items: usize) -> usize {
+    std::env::var("DT_WORKERS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(8)
+        })
+        .min(max_items.max(1))
+}
+
+/// Drops a large collection across worker threads: freeing hundreds of
+/// thousands of small V8 allocations or 700+ MB of entry payloads is a
+/// measurable part of `load_dt_plans` on a real base.
+fn drop_parallel<T: Send>(items: Vec<T>, workers: usize) {
+    if items.is_empty() {
+        return;
+    }
+    if workers <= 1 || items.len() < 256 {
+        drop(items);
+        return;
+    }
+    let workers = workers.min(items.len());
+    let per = items.len().div_ceil(workers);
+    let mut remaining = items;
+    let mut chunks = Vec::with_capacity(workers);
+    while remaining.len() > per {
+        chunks.push(remaining.split_off(remaining.len() - per));
+    }
+    chunks.push(remaining);
+    std::thread::scope(|scope| {
+        for chunk in chunks {
+            scope.spawn(move || drop(chunk));
+        }
+    });
+}
+
 /// Metadata read from a dump plus the inputs used to derive table plans.
 pub struct DtPlanSet {
     pub config: Configuration,
@@ -2082,20 +2395,63 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
     ));
     let started = std::time::Instant::now();
     let mut folders = sections.folders;
-    let params: Vec<DbParamInfo> = folders
-        .remove("Params")
-        .unwrap_or_default()
-        .into_iter()
-        .map(|entry| DbParamInfo {
-            filename: entry.name,
-            creation: None,
-            modified: None,
-            attributes: 0,
-            data_size: entry.data.len() as u64,
-            partno: 0,
-            payload: classify_param_payload(&entry.data),
-        })
-        .collect();
+    let param_entries = folders.remove("Params").unwrap_or_default();
+    let param_workers = configured_workers(param_entries.len());
+    let params: Vec<DbParamInfo> = if param_workers <= 1 {
+        param_entries
+            .into_iter()
+            .map(|entry| DbParamInfo {
+                filename: entry.name,
+                creation: None,
+                modified: None,
+                attributes: 0,
+                data_size: entry.data.len() as u64,
+                partno: 0,
+                payload: classify_param_payload(&entry.data),
+            })
+            .collect()
+    } else {
+        let mut buckets: Vec<Vec<(usize, crate::storage::dt::DtEntry)>> =
+            (0..param_workers).map(|_| Vec::new()).collect();
+        for (index, entry) in param_entries.into_iter().enumerate() {
+            buckets[index % param_workers].push((index, entry));
+        }
+        let mut indexed = Vec::new();
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = buckets
+                .into_iter()
+                .map(|bucket| {
+                    scope.spawn(move || {
+                        bucket
+                            .into_iter()
+                            .map(|(index, entry)| {
+                                let payload = classify_param_payload(&entry.data);
+                                (
+                                    index,
+                                    DbParamInfo {
+                                        filename: entry.name,
+                                        creation: None,
+                                        modified: None,
+                                        attributes: 0,
+                                        data_size: entry.data.len() as u64,
+                                        partno: 0,
+                                        payload,
+                                    },
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            for handle in handles {
+                if let Ok(items) = handle.join() {
+                    indexed.extend(items);
+                }
+            }
+        });
+        indexed.sort_by_key(|(index, _)| *index);
+        indexed.into_iter().map(|(_, p)| p).collect()
+    };
     crate::core::dt_load::timing_log(&format!(
         "timing plans.params_classify: {:.2}s ({} params)",
         started.elapsed().as_secs_f64(),
@@ -2129,80 +2485,170 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
     let config_entries: Vec<crate::storage::dt::DtEntry> =
         folders.remove("Config").unwrap_or_default();
     let total_entries = config_entries.len();
-    let workers = std::env::var("DT_WORKERS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or_else(|| {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-                .min(4)
-        })
-        .min(total_entries.max(1));
-    let (files, modules): (Vec<ConfigFile>, Vec<(String, String)>) = if workers <= 1 {
-        let mut files = Vec::new();
-        let mut modules = Vec::new();
-        for entry in &config_entries {
-            let (file, module) = process_config_entry(entry);
-            if let Some(f) = file {
-                files.push(f);
-            }
-            if let Some(m) = module {
-                modules.push(m);
-            }
-        }
-        (files, modules)
+    let workers = configured_workers(total_entries);
+    // Metadata files are the plain (dot-less) CONFIG entries. `.0` resources
+    // are handled once the form table is known, so form layouts are inflated
+    // and parsed exactly once.
+    let metadata_entries: Vec<(usize, &crate::storage::dt::DtEntry)> = config_entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| !entry.name.contains('.'))
+        .collect();
+    let files: Vec<ConfigFile> = if workers <= 1 {
+        metadata_entries
+            .iter()
+            .filter_map(|(_, entry)| process_config_entry(entry).0)
+            .collect()
     } else {
         let mut buckets: Vec<Vec<(usize, &crate::storage::dt::DtEntry)>> =
             (0..workers).map(|_| Vec::new()).collect();
-        for (index, entry) in config_entries.iter().enumerate() {
-            buckets[index % workers].push((index, entry));
+        for (slot, item) in metadata_entries.iter().enumerate() {
+            buckets[slot % workers].push(*item);
         }
-        let (mut indexed_files, modules) = std::thread::scope(|scope| {
+        let mut indexed_files = Vec::new();
+        std::thread::scope(|scope| {
             let handles: Vec<_> = buckets
                 .into_iter()
                 .map(|bucket| {
                     scope.spawn(move || {
                         let mut files = Vec::new();
-                        let mut modules = Vec::new();
                         for (index, entry) in bucket {
-                            let (file, module) = process_config_entry(entry);
-                            if let Some(f) = file {
-                                files.push((index, f));
-                            }
-                            if let Some(m) = module {
-                                modules.push(m);
+                            if let Some(file) = process_config_entry(entry).0 {
+                                files.push((index, file));
                             }
                         }
-                        (files, modules)
+                        files
                     })
                 })
                 .collect();
-            let mut files = Vec::new();
-            let mut modules = Vec::new();
             for handle in handles {
-                if let Ok((f, m)) = handle.join() {
-                    files.extend(f);
-                    modules.extend(m);
+                if let Ok(files) = handle.join() {
+                    indexed_files.extend(files);
                 }
             }
-            (files, modules)
         });
         indexed_files.sort_by_key(|(index, _)| *index);
-        let files = indexed_files.into_iter().map(|(_, file)| file).collect();
-        (files, modules)
+        indexed_files.into_iter().map(|(_, file)| file).collect()
     };
     if files.is_empty() {
         return Err("Config file store has no metadata files".to_string());
     }
     crate::core::dt_load::timing_log(&format!(
-        "timing plans.decode_config_files: {:.2}s ({} files, {} modules of {}, workers {})",
+        "timing plans.decode_config_files: {:.2}s ({} files of {}, workers {})",
         started.elapsed().as_secs_f64(),
         files.len(),
-        modules.len(),
-        total_entries,
+        metadata_entries.len(),
         workers
+    ));
+    // A resource `<file>.0` belongs to the metadata file with its base name;
+    // translate file names to the descriptor GUIDs stored in Configuration.
+    let mut file_to_guid: HashMap<String, String> = HashMap::new();
+    let mut form_file_to_guid: HashMap<String, String> = HashMap::new();
+    for cf in &files {
+        let key = cf.filename.to_ascii_lowercase();
+        if let Some((desc, _, _)) = object_metadata_info(&cf.value) {
+            file_to_guid.insert(key.clone(), desc.guid.to_ascii_lowercase());
+        }
+        if let Some(desc) = form_metadata_desc(&cf.value) {
+            let guid = desc.guid.to_ascii_lowercase();
+            file_to_guid.insert(key.clone(), guid.clone());
+            form_file_to_guid.insert(key, guid);
+        }
+    }
+    // Decode every `.0` resource once: form layouts (full parse) and BSL
+    // module sources (prefix check for other binary resources).
+    let layout_started = std::time::Instant::now();
+    let zero_entries: Vec<(usize, &crate::storage::dt::DtEntry)> = config_entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.name.ends_with(".0"))
+        .collect();
+    let mut form_layout_entries = 0usize;
+    let (modules, form_modules): (
+        Vec<(String, String)>,
+        Vec<(String, crate::meta::form_layout::FormLayout)>,
+    ) = if workers <= 1 {
+        let mut modules = Vec::new();
+        let mut layouts = Vec::new();
+        for (_, entry) in &zero_entries {
+            let base = entry.name[..entry.name.len() - 2].to_ascii_lowercase();
+            if let Some(guid) = form_file_to_guid.get(&base) {
+                form_layout_entries += 1;
+                let (module, layout) = decode_form_resource(entry);
+                if let Some(module) = module {
+                    modules.push(module);
+                }
+                if let Some(layout) = layout {
+                    layouts.push((guid.clone(), layout));
+                }
+            } else if let Some(module) = module_from_entry(entry) {
+                modules.push(module);
+            }
+        }
+        (modules, layouts)
+    } else {
+        let mut buckets: Vec<Vec<(usize, &crate::storage::dt::DtEntry)>> =
+            (0..workers).map(|_| Vec::new()).collect();
+        for (slot, item) in zero_entries.iter().enumerate() {
+            buckets[slot % workers].push(*item);
+        }
+        let form_map = &form_file_to_guid;
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = buckets
+                .into_iter()
+                .map(|bucket| {
+                    scope.spawn(move || {
+                        let mut modules: Vec<(usize, (String, String))> = Vec::new();
+                        let mut layouts: Vec<(usize, (String, crate::meta::form_layout::FormLayout))> =
+                            Vec::new();
+                        let mut layout_count = 0usize;
+                        for (index, entry) in bucket {
+                            let base = entry.name[..entry.name.len() - 2].to_ascii_lowercase();
+                            if let Some(guid) = form_map.get(&base) {
+                                layout_count += 1;
+                                let (module, layout) = decode_form_resource(entry);
+                                if let Some(module) = module {
+                                    modules.push((index, module));
+                                }
+                                if let Some(layout) = layout {
+                                    layouts.push((index, (guid.clone(), layout)));
+                                }
+                            } else if let Some(module) = module_from_entry(entry) {
+                                modules.push((index, module));
+                            }
+                        }
+                        (modules, layouts, layout_count)
+                    })
+                })
+                .collect();
+            let mut modules = Vec::new();
+            let mut layouts = Vec::new();
+            for handle in handles {
+                if let Ok((mut m, mut l, count)) = handle.join() {
+                    modules.append(&mut m);
+                    layouts.append(&mut l);
+                    // Only used for the timing log; exact count is stable.
+                    form_layout_entries += count;
+                }
+            }
+            modules.sort_by_key(|(index, _)| *index);
+            layouts.sort_by_key(|(index, _)| *index);
+            (
+                modules.into_iter().map(|(_, module)| module).collect(),
+                layouts.into_iter().map(|(_, layout)| layout).collect(),
+            )
+        })
+    };
+    crate::core::dt_load::timing_log(&format!(
+        "timing plans.form_layout_modules: {:.2}s ({} layouts from {}, {} modules, {} with module)",
+        layout_started.elapsed().as_secs_f64(),
+        form_modules.len(),
+        form_layout_entries,
+        modules.len(),
+        form_modules
+            .iter()
+            .filter(|(_, layout)| !layout.module.is_empty())
+            .count()
     ));
     let started = std::time::Instant::now();
     let mut config = build_configuration_from_files(&files, &mappings, Some(&schema))?;
@@ -2299,77 +2745,6 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
                 .or_insert(g.object_name.as_str());
         }
     }
-    // A resource `<file>.0` belongs to the metadata file with its base name;
-    // translate file names to the descriptor GUIDs stored in Configuration.
-    let mut file_to_guid: HashMap<String, String> = HashMap::new();
-    let mut form_file_to_guid: HashMap<String, String> = HashMap::new();
-    for cf in &files {
-        let key = cf.filename.to_ascii_lowercase();
-        if let Some((desc, _, _)) = object_metadata_info(&cf.value) {
-            file_to_guid.insert(key.clone(), desc.guid.to_ascii_lowercase());
-        }
-        if let Some(desc) = form_metadata_desc(&cf.value) {
-            let guid = desc.guid.to_ascii_lowercase();
-            file_to_guid.insert(key.clone(), guid.clone());
-            form_file_to_guid.insert(key, guid);
-        }
-    }
-    // Form modules live inside the form layout JSON resource (`<formfile>.0`).
-    let layout_started = std::time::Instant::now();
-    let layout_entries: Vec<&crate::storage::dt::DtEntry> = config_entries
-        .iter()
-        .filter(|entry| {
-            entry.name.ends_with(".0") && {
-                let base = entry.name[..entry.name.len() - 2].to_ascii_lowercase();
-                form_file_to_guid.contains_key(&base)
-            }
-        })
-        .collect();
-    let form_modules: Vec<(String, crate::meta::form_layout::FormLayout)> = if layout_entries.is_empty() {
-        Vec::new()
-    } else if workers <= 1 {
-        layout_entries
-            .iter()
-            .filter_map(|entry| extract_layout_module(entry, &form_file_to_guid))
-            .collect()
-    } else {
-        let mut buckets: Vec<Vec<&crate::storage::dt::DtEntry>> =
-            (0..workers).map(|_| Vec::new()).collect();
-        for (index, entry) in layout_entries.iter().enumerate() {
-            buckets[index % workers].push(entry);
-        }
-        let form_map = &form_file_to_guid;
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = buckets
-                .into_iter()
-                .map(|bucket| {
-                    scope.spawn(move || {
-                        bucket
-                            .into_iter()
-                            .filter_map(|entry| extract_layout_module(entry, form_map))
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            let mut out = Vec::new();
-            for handle in handles {
-                if let Ok(items) = handle.join() {
-                    out.extend(items);
-                }
-            }
-            out
-        })
-    };
-    crate::core::dt_load::timing_log(&format!(
-        "timing plans.form_layout_modules: {:.2}s ({} layouts from {}, {} with module)",
-        layout_started.elapsed().as_secs_f64(),
-        form_modules.len(),
-        layout_entries.len(),
-        form_modules
-            .iter()
-            .filter(|(_, layout)| !layout.module.is_empty())
-            .count()
-    ));
     let form_module_map: HashMap<String, crate::meta::form_layout::FormLayout> =
         form_modules.into_iter().collect();
     let mut module_map: HashMap<String, &str> = HashMap::new();
@@ -2431,6 +2806,20 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
         "timing plans.derive_tables: {:.2}s ({} tables)",
         started.elapsed().as_secs_f64(),
         tables.len()
+    ));
+    let cleanup_started = std::time::Instant::now();
+    drop(module_map);
+    drop(form_module_map);
+    drop(zero_entries);
+    drop(metadata_entries);
+    drop(folders);
+    drop_parallel(config_entries, workers);
+    drop_parallel(files, workers);
+    drop(modules);
+    drop(sections.database_schema);
+    crate::core::dt_load::timing_log(&format!(
+        "timing plans.cleanup: {:.2}s",
+        cleanup_started.elapsed().as_secs_f64()
     ));
     Ok(DtPlanSet {
         config,
@@ -3080,6 +3469,36 @@ mod tests {
     }
 
     #[test]
+    fn detects_compressed_zero_resource_modules_and_form_layouts() {
+        let module_text = "Процедура Тест()\nКонецПроцедуры";
+        let module_entry = crate::storage::dt::DtEntry {
+            name: "abcdef01-2345-6789-abcd-ef0123456789.0".into(),
+            data: crate::storage::deflate::encode(module_text.as_bytes()),
+        };
+        let (file, module) = process_config_entry(&module_entry);
+        assert!(file.is_none());
+        let (base, source) = module.expect("compressed module source");
+        assert_eq!(base, "abcdef01-2345-6789-abcd-ef0123456789");
+        assert_eq!(source, module_text);
+
+        let mut binary = b"MOXCEL".to_vec();
+        binary.resize(4096, 0x7b);
+        let binary_entry = crate::storage::dt::DtEntry {
+            name: "11111111-2222-3333-4444-555555555555.0".into(),
+            data: crate::storage::deflate::encode(&binary),
+        };
+        assert!(process_config_entry(&binary_entry).1.is_none());
+
+        let layout_entry = crate::storage::dt::DtEntry {
+            name: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.0".into(),
+            data: crate::storage::deflate::encode(b"{1,2}"),
+        };
+        let (module, layout) = decode_form_resource(&layout_entry);
+        assert!(module.is_none());
+        assert!(layout.is_some());
+    }
+
+    #[test]
     fn parses_accounting_form_metadata_descriptor() {
         let text = r#"{1,{0,{12,{1,{0,0,000c05d9-cbd7-4ce7-9afc-b4e4378acf16},"ФормаРасширенныйПоиск",{1,"ru","Расширенный поиск"},"",0,1,32e087ab-1491-49b6-aba7-43571b41ac2b,3},0,1,{2,{1},0}}},0}"#;
         let desc = form_metadata_desc(&parse_v8_json(text).unwrap()).unwrap();
@@ -3223,6 +3642,26 @@ mod tests {
 
     fn real_base_enabled() -> bool {
         std::env::var("CLONE1C_REAL_BASE_TEST").map(|v| v == "1").unwrap_or(false)
+    }
+
+    #[test]
+    #[ignore]
+    fn perf_load_dt_plans_cli() {
+        let path = std::env::var("CLONE1C_DT").unwrap_or_else(|_| {
+            r"C:\Users\victor\AppData\Local\Temp\opencode\efd_out\1c\AccountingEduc\3_0_111_25\1Cv8.dt"
+                .to_string()
+        });
+        let mut file = std::fs::File::open(&path).unwrap();
+        let started = std::time::Instant::now();
+        let plans = load_dt_plans(&mut file).unwrap();
+        let secs = started.elapsed().as_secs_f64();
+        eprintln!(
+            "TOTAL load_dt_plans: {:.2}s objects={} tables={}",
+            secs,
+            plans.config.objects.len(),
+            plans.tables.len()
+        );
+        assert!(plans.config.objects.len() > 1000);
     }
 
     #[test]

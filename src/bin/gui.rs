@@ -412,8 +412,44 @@ enum EditorRemoveAction {
 
 #[derive(Clone, Copy)]
 enum EditorMenuItem {
+    OpenModule,
     DeleteObject,
     CloseWindow,
+}
+
+/// Module source of an object when editable through the project model or a
+/// decodable preserved metadata snapshot; `None` when this kind has no module.
+fn object_module_source(project: &Project, object: &str) -> Option<String> {
+    let model = &project.model;
+    if let Some(c) = model.catalog(object) {
+        return Some(c.module.clone());
+    }
+    if let Some(d) = model.document(object) {
+        return Some(d.module.clone());
+    }
+    model
+        .preserved_object(object)
+        .and_then(|p| p.to_metadata_arc())
+        .map(|meta| meta.module.clone())
+}
+
+/// Write an object module back into the project (modeled catalogs/documents
+/// or a preserved metadata snapshot), marking the project dirty on success.
+fn set_object_module_source(project: &mut Project, object: &str, source: &str) -> Result<(), String> {
+    if project.model.catalog(object).is_some() {
+        editor::set_object_module(project, &ObjectRef::catalog(object), source)
+            .map_err(|e| e.to_string())
+    } else if project.model.document(object).is_some() {
+        editor::set_object_module(project, &ObjectRef::document(object), source)
+            .map_err(|e| e.to_string())
+    } else if project.model.preserved_object(object).is_some() {
+        editor::set_preserved_object_module(project, object, source).map_err(|e| e.to_string())
+    } else {
+        Err(format!(
+            "Модуль объекта «{}» не поддерживается для этого вида метаданных",
+            object
+        ))
+    }
 }
 
 /// Clickable geometry of the object-editor child window, collected while
@@ -1289,6 +1325,43 @@ fn draw_ed_text_line(
             );
         }
     }
+}
+
+/// Shorten `text` to fit `max_w` pixels at the 13px UI font, appending «…».
+fn fit_text_ellipsis(p: &egui::Painter, text: &str, max_w: f32) -> String {
+    if max_w <= 4.0 || text.is_empty() {
+        return String::new();
+    }
+    let font = egui::FontId::proportional(13.0);
+    let full_w = p
+        .layout_no_wrap(text.to_string(), font.clone(), egui::Color32::BLACK)
+        .size()
+        .x;
+    if full_w <= max_w {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let (mut lo, mut hi) = (0usize, chars.len());
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let mut s: String = chars[..mid].iter().collect();
+        s.push('…');
+        let w = p
+            .layout_no_wrap(s, font.clone(), egui::Color32::BLACK)
+            .size()
+            .x;
+        if w <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo == 0 {
+        return "…".to_string();
+    }
+    let mut s: String = chars[..lo].iter().collect();
+    s.push('…');
+    s
 }
 
 /// Resize edge/corner under the pointer inside the outer `edge` pixels.
@@ -2556,6 +2629,13 @@ struct App {
     /// Selected table row on a tab: (section index, row index).
     editor_sel: Option<(usize, usize)>,
     editor_actions_menu: bool,
+    /// Object-module editor window (real egui TextEdit in the light 1C skin).
+    module_window_open: bool,
+    module_object: String,
+    module_title: String,
+    module_buf: String,
+    module_orig: String,
+    module_error: Option<String>,
     // "Еще" dropdown menus: 0=docList command bar, 1=docItem command bar,
     // 2=tabular-part toolbar. Only one can be open at a time (modal overlay).
     menu: Option<u8>,
@@ -2726,6 +2806,12 @@ impl App {
             editor_scroll: 0.0,
             editor_sel: None,
             editor_actions_menu: false,
+            module_window_open: false,
+            module_object: String::new(),
+            module_title: String::new(),
+            module_buf: String::new(),
+            module_orig: String::new(),
+            module_error: None,
             menu: None,
             menu_scroll: 0.0,
             menu_hover: None,
@@ -3087,6 +3173,38 @@ impl App {
             eprintln!("warning: failed to save data snapshot {}: {}", path.display(), e);
         }
     }
+}
+
+fn apply_1c_visuals(ctx: &egui::Context) {
+    let mut v = egui::Visuals::light();
+    v.window_fill = egui::Color32::from_rgb(0xFC, 0xFA, 0xEB);
+    v.panel_fill = egui::Color32::from_rgb(0xFC, 0xFA, 0xEB);
+    v.faint_bg_color = egui::Color32::from_rgb(0xF1, 0xEE, 0xDA);
+    v.extreme_bg_color = egui::Color32::WHITE;
+    v.window_stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(0x80, 0x80, 0x80));
+    v.window_corner_radius = egui::CornerRadius::same(0);
+    v.widgets.noninteractive.bg_stroke =
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(0xBC, 0xB5, 0x92));
+    v.widgets.inactive.bg_fill = egui::Color32::from_rgb(0xF4, 0xF1, 0xDC);
+    v.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(0xF4, 0xF1, 0xDC);
+    v.widgets.hovered.bg_fill = egui::Color32::from_rgb(0xE6, 0xE1, 0xC8);
+    v.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(0xE6, 0xE1, 0xC8);
+    v.widgets.active.bg_fill = egui::Color32::from_rgb(0xDF, 0xD9, 0xBE);
+    v.selection.bg_fill = egui::Color32::from_rgb(0x53, 0x6A, 0xC2);
+    v.selection.stroke = egui::Stroke::new(1.0, egui::Color32::WHITE);
+    ctx.set_theme(egui::ThemePreference::Light);
+    ctx.set_visuals(v);
+    ctx.all_styles_mut(|style| {
+        style
+            .text_styles
+            .insert(egui::TextStyle::Body, egui::FontId::proportional(13.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Button, egui::FontId::proportional(13.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Monospace, egui::FontId::monospace(13.0));
+    });
 }
 
 fn register_arial(cc: &eframe::CreationContext<'_>) {
@@ -6621,6 +6739,12 @@ impl App {
     fn run_editor_menu_item(&mut self, item: EditorMenuItem, now: f64) {
         self.editor_actions_menu = false;
         match item {
+            EditorMenuItem::OpenModule => {
+                self.editor_actions_menu = false;
+                if self.try_commit_focus(now) {
+                    self.open_module_editor_for(&self.editor_object.clone());
+                }
+            }
             EditorMenuItem::CloseWindow => {
                 if self.try_commit_focus(now) {
                     self.close_object_editor();
@@ -6632,6 +6756,126 @@ impl App {
                 }
                 self.designer_sel = format!("obj:{}", self.editor_object);
                 self.request_delete_designer_object(now);
+            }
+        }
+    }
+
+    /// Open the module editor window for `object` (catalog/document module or
+    /// the module inside a decoded preserved metadata snapshot).
+    fn open_module_editor_for(&mut self, object: &str) {
+        let Some(project) = self.project.as_ref() else {
+            return;
+        };
+        let Some(source) = object_module_source(project, object) else {
+            return;
+        };
+        let title = obj_editor::object_info(project, object)
+            .map(|i| i.window_title)
+            .unwrap_or_else(|| object.to_string());
+        self.module_object = object.to_string();
+        self.module_title = title;
+        self.module_buf = source.clone();
+        self.module_orig = source;
+        self.module_error = None;
+        self.module_window_open = true;
+    }
+
+    /// Apply the module text from the module editor window.
+    fn apply_module(&mut self, now: f64) {
+        if self.module_buf == self.module_orig {
+            self.module_error = None;
+            self.notify("Модуль не изменён", now);
+            return;
+        }
+        let object = self.module_object.clone();
+        let text = self.module_buf.clone();
+        if self.project.is_none() {
+            self.module_error = Some("Нет открытого проекта".to_string());
+            return;
+        }
+        let before = self.project.as_ref().map(|p| p.model.clone());
+        let result = set_object_module_source(self.project.as_mut().unwrap(), &object, &text);
+        match result {
+            Ok(()) => {
+                self.record_undo_snapshot(before);
+                self.module_orig = text;
+                self.module_error = None;
+                self.refresh_project_view();
+                self.tree_cache_sig = 0;
+                self.notify("Модуль объекта применён", now);
+            }
+            Err(e) => {
+                self.module_error = Some(e.clone());
+                self.notify(format!("Не удалось применить модуль: {}", e), now);
+            }
+        }
+    }
+
+    /// Floating module editor window (light 1C visuals, real multiline text
+    /// editor with caret, selection, clipboard and undo built into egui).
+    fn draw_module_window(&mut self, ctx: &egui::Context, now: f64) {
+        if !self.module_window_open {
+            return;
+        }
+        let title = format!("Модуль объекта — {}", self.module_title);
+        let mut open = true;
+        let mut apply_clicked = false;
+        let mut close_clicked = false;
+        let dirty = self.module_buf != self.module_orig;
+        egui::Window::new(title)
+            .id(egui::Id::new("remove1c_module_editor"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size([780.0, 560.0])
+            .min_size([420.0, 240.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("Применить").clicked() {
+                        apply_clicked = true;
+                    }
+                    if ui.button("Закрыть").clicked() {
+                        close_clicked = true;
+                    }
+                    if dirty {
+                        ui.label(egui::RichText::new("Есть неприменённые изменения").color(egui::Color32::from_rgb(0x9A, 0x5A, 0x00)));
+                    } else {
+                        ui.label(egui::RichText::new("Изменений нет").weak());
+                    }
+                    ui.label(egui::RichText::new("Ctrl+S — применить").weak());
+                });
+                if let Some(err) = &self.module_error {
+                    ui.label(egui::RichText::new(format!("Ошибка: {}", err)).color(egui::Color32::from_rgb(0xA6, 0x2A, 0x00)));
+                }
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.module_buf)
+                                .code_editor()
+                                .lock_focus(true)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(26)
+                                .hint_text("// Модуль объекта"),
+                        );
+                    });
+            });
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
+            apply_clicked = true;
+        }
+        if apply_clicked {
+            self.apply_module(now);
+        }
+        if close_clicked {
+            open = false;
+        }
+        if !open {
+            let unsaved = self.module_buf != self.module_orig;
+            self.module_window_open = false;
+            self.module_error = None;
+            if unsaved {
+                self.notify("Модуль закрыт без применения изменений", now);
             }
         }
     }
@@ -8189,6 +8433,11 @@ impl App {
     }
 
     fn handle_project_keys(&mut self, ctx: &egui::Context, now: f64) {
+        // The module editor is a floating window with its own egui text input:
+        // while it is open the configurator shortcuts must not steal keys.
+        if self.module_window_open {
+            return;
+        }
         // Delete confirmation and the «Действия» menu are modal: Esc closes
         // them, all other keys are ignored (clicks are the primary way).
         if self.designer_delete.is_some() {
@@ -8687,7 +8936,7 @@ impl App {
             return hit;
         }
         let object = self.editor_object.clone();
-        let (info, tabs, main_fields, content, can_delete) = {
+        let (info, tabs, main_fields, content, can_delete, can_module) = {
             let Some(project) = self.project.as_ref() else {
                 self.editor_open = false;
                 return hit;
@@ -8696,6 +8945,7 @@ impl App {
                 self.close_object_editor();
                 return hit;
             };
+            let can_module = object_module_source(project, &object).is_some();
             let tabs = obj_editor::tabs_for(project, &object);
             if tabs.is_empty() {
                 self.close_object_editor();
@@ -8715,7 +8965,7 @@ impl App {
                 Some(obj_editor::tab_content(project, &object, tab_id))
             };
             let can_delete = selected_object(&project.model, &format!("obj:{}", object)).is_some();
-            (info, tabs, main_fields, content, can_delete)
+            (info, tabs, main_fields, content, can_delete, can_module)
         };
         let page_tab = tabs[self.editor_page];
         let main_page = page_tab.id == ObjTabId::Main;
@@ -9194,7 +9444,8 @@ impl App {
                                 let cw = col_widths.get(ci).copied().unwrap_or(60.0);
                                 let cell_rect = egui::Rect::from_min_size(egui::pos2(cx, y), egui::vec2((cw - 2.0).max(4.0), 22.0));
                                 let ccp = cp.with_clip_rect(cell_rect);
-                                text(&ccp, cx + 4.0, y + 3.0, cell, 13.0, fg);
+                                let shown_cell = fit_text_ellipsis(p, cell, (cw - 8.0).max(4.0));
+                                text(&ccp, cx + 4.0, y + 3.0, &shown_cell, 13.0, fg);
                                 cx += cw;
                             }
                             cp.line_segment(
@@ -9298,7 +9549,8 @@ impl App {
 
         // «Действия» dropdown (opens upward from the button).
         if self.editor_actions_menu {
-            let items: [(EditorMenuItem, &str, bool); 2] = [
+            let items: Vec<(EditorMenuItem, &str, bool)> = vec![
+                (EditorMenuItem::OpenModule, "Открыть модуль объекта", can_module),
                 (EditorMenuItem::DeleteObject, "Удалить объект", can_delete),
                 (EditorMenuItem::CloseWindow, "Закрыть окно", true),
             ];
@@ -13499,6 +13751,7 @@ impl eframe::App for App {
         self.draw_query_constructor(&ctx);
         self.draw_debug_window(&ctx);
         self.draw_messages_window(&ctx);
+        self.draw_module_window(&ctx, now);
         if self.mode_designer {
             self.draw_designer(&p, rect, &ctx, pointer, clicked, now);
             return;
@@ -14713,6 +14966,105 @@ mod tests {
     }
 
     #[test]
+    fn object_editor_opens_and_applies_object_module() {
+        let mut app = designer_app_with_demo();
+        assert!(app.open_object_editor("Номенклатура", None));
+        app.open_module_editor_for("Номенклатура");
+        assert!(app.module_window_open);
+        assert_eq!(app.module_object, "Номенклатура");
+        app.module_buf = "Процедура ПередЗаписью(Отказ)\nКонецПроцедуры\n".to_string();
+        app.apply_module(1.0);
+        assert!(app.module_error.is_none());
+        let saved = app
+            .project
+            .as_ref()
+            .unwrap()
+            .model
+            .catalog("Номенклатура")
+            .unwrap()
+            .module
+            .clone();
+        assert_eq!(saved, app.module_buf);
+        assert!(app.project.as_ref().unwrap().dirty);
+        // Reopening loads the saved module text.
+        app.module_window_open = false;
+        app.open_module_editor_for("Номенклатура");
+        assert!(app.module_buf.contains("ПередЗаписью"));
+        // Unchanged module is a no-op.
+        app.apply_module(2.0);
+        assert!(app.module_error.is_none());
+
+        // Preserved metadata object module read/write.
+        let meta = clone1c_rust::meta::MetadataObject {
+            name: "ПеречислениеДляТеста".into(),
+            synonym: "ПеречислениеДляТеста".into(),
+            kind: ObjectKind::Enumeration,
+            attributes: vec![],
+            tabular_sections: vec![],
+            forms: vec![],
+            module: "СтарыйМодуль".into(),
+            posting: false,
+            number_length: 0,
+            number_auto: false,
+            periodic: false,
+        };
+        let preserved = clone1c_rust::designer::model::PreservedObject::from_metadata(&meta)
+            .expect("snapshot");
+        let mut project = app.project.take().unwrap();
+        project.model.preserved_objects.push(preserved);
+        assert_eq!(
+            object_module_source(&project, "ПеречислениеДляТеста").as_deref(),
+            Some("СтарыйМодуль")
+        );
+        set_object_module_source(&mut project, "ПеречислениеДляТеста", "НовыйМодуль").unwrap();
+        assert_eq!(
+            object_module_source(&project, "ПеречислениеДляТеста").as_deref(),
+            Some("НовыйМодуль")
+        );
+        assert!(project.dirty);
+        // Unsupported object kind returns an error instead of dropping text.
+        assert!(set_object_module_source(&mut project, "НетТакогоОбъекта", "X").is_err());
+    }
+
+    #[test]
+    fn text_ellipsis_fits_measured_width() {
+        let ctx = egui::Context::default();
+        let mut out: Option<(String, String, f32, f32)> = None;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400.0, 200.0),
+            )),
+            ..Default::default()
+        };
+        let mut frame_out = ctx.run_ui(input, |ui| {
+            let p = ui.painter();
+            let full = fit_text_ellipsis(p, "Коротко", 400.0);
+            let cut = fit_text_ellipsis(p, "ОченьДлинноеИмяРеквизитаКотороеНеПомещается", 80.0);
+            let font = egui::FontId::proportional(13.0);
+            let w_cut = p
+                .layout_no_wrap(cut.clone(), font.clone(), egui::Color32::BLACK)
+                .size()
+                .x;
+            let w_full = p
+                .layout_no_wrap(
+                    "ОченьДлинноеИмяРеквизитаКотороеНеПомещается".to_string(),
+                    font,
+                    egui::Color32::BLACK,
+                )
+                .size()
+                .x;
+            out = Some((full, cut, w_cut, w_full));
+        });
+        frame_out.textures_delta.clear();
+        let (full, cut, w_cut, w_full) = out.expect("one frame was laid out");
+        assert_eq!(full, "Коротко");
+        assert!(cut.ends_with('…'));
+        assert!(w_cut <= 80.0, "cut width {} > 80", w_cut);
+        assert!(w_full > 80.0);
+    }
+
+    #[test]
     fn designer_tree_rows_are_cached_between_frames_and_invalidated_by_model() {
         let mut app = designer_app_with_demo();
         app.designer_expanded.insert("obj:Номенклатура".into());
@@ -14835,6 +15187,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             register_arial(cc);
+            apply_1c_visuals(&cc.egui_ctx);
             if show_launcher {
                 Ok(Box::new(launcher::LauncherApp::new()))
             } else {

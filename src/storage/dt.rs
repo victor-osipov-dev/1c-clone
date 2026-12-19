@@ -319,7 +319,7 @@ impl<R: Read> DtReader<R> {
                                 Some(Token::Close) => break,
                                 Some(Token::Open) => {
                                     let row = self.collect_list()?;
-                                    if let DtValue::List(items) = &row {
+                                    if let DtValue::List(items) = row {
                                         if let Some(entry) = entry_from_row(items) {
                                             entries.push(entry);
                                         }
@@ -545,30 +545,51 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
 
 /// Extracts `(name, data)` from a file-store row
 /// `[1, name, 1, created, 1, modified, 1, 0, 1, size, 1, [0, chunk...]]`.
-fn entry_from_row(row: &[DtValue]) -> Option<DtEntry> {
-    let name = match row.get(1)? {
-        DtValue::Bin(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-        DtValue::Str(s) => s.clone(),
-        _ => return None,
-    };
-    let data_list = row.iter().rev().find_map(|v| match v {
-        DtValue::List(items) if matches!(items.first(), Some(DtValue::Num(0))) => {
-            Some(items.as_slice())
+///
+/// Consumes the row so that a single-chunk payload can be moved into the
+/// entry without an extra copy (real CONFIG `.0` resources are large and
+/// often stored as one chunk).
+fn entry_from_row(row: Vec<DtValue>) -> Option<DtEntry> {
+    let mut name = None;
+    let mut data = None;
+    for (index, value) in row.into_iter().enumerate() {
+        if index == 1 {
+            name = Some(match value {
+                DtValue::Bin(bytes) => match String::from_utf8(bytes) {
+                    Ok(s) => s,
+                    Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+                },
+                DtValue::Str(s) => s,
+                _ => return None,
+            });
+            continue;
         }
-        _ => None,
-    });
-    let mut data = Vec::new();
-    if let Some(chunks) = data_list {
-        for chunk in chunks.iter().skip(1) {
-            match chunk {
-                DtValue::Bin(bytes) => data.extend_from_slice(bytes),
-                // A single byte may be encoded as a plain number.
-                DtValue::Num(n) if (0..=255).contains(n) => data.push(*n as u8),
-                _ => {}
+        if let DtValue::List(items) = value {
+            if matches!(items.first(), Some(DtValue::Num(0))) {
+                let mut out = Vec::new();
+                for chunk in items.into_iter().skip(1) {
+                    match chunk {
+                        DtValue::Bin(bytes) => {
+                            if out.is_empty() {
+                                out = bytes;
+                            } else {
+                                out.extend_from_slice(&bytes);
+                            }
+                        }
+                        // A single byte may be encoded as a plain number.
+                        DtValue::Num(n) if (0..=255).contains(&n) => out.push(n as u8),
+                        _ => {}
+                    }
+                }
+                data = Some(out);
             }
         }
     }
-    Some(DtEntry { name, data })
+    let name = name?;
+    Some(DtEntry {
+        name,
+        data: data.unwrap_or_default(),
+    })
 }
 
 /// Convenience wrapper: opens a `.dt` stream and returns the rows of `table`.

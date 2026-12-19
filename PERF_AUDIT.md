@@ -82,6 +82,12 @@ What dominates the load:
 - Fixed: properties-panel per-frame work is gone from the UI: the configurator now paints only the open object-editor window, whose «Основные» page reads a handful of fields; other pages build `TabContent` from the cached decoded metadata.
 - Remaining P0/P1: accelerate `.dt`/1CD loading (double layout parse, full-file `std::fs::read`), move enterprise `initialize` (`apply_to_db` / snapshot load) off the UI thread, cache `TabContent` for very large objects, and avoid per-frame `enterprise_commands`/layout churn in enterprise lists.
 
+## Loader optimization (meta::loader + storage::dt)
+
+- `load_dt_plans` on the real 877 MiB accounting `.dt` went from **21.34 s to 8.44 s** (release, measured with `DT_TIMING=1`; quiet machine 8.44 s, contended 12.9–15.6 s).
+- Changes: `.0` CONFIG resources are pre-screened with a short inflate prefix so only form layouts/modules are fully inflated (59,890 entries → ~2.6k layouts + ~1.3k modules instead of ~24k full binary decodes); form layouts/modules are decoded once instead of twice; independent metadata/`.0`/PARAMS work runs on up to 8 workers; V8 parser avoids unnecessary allocations; schema normalization works in place; `entry_from_row` moves single-chunk payloads; large cleanup runs in parallel.
+- New ignored benchmark test: `meta::loader::tests::perf_load_dt_plans_cli` (`CLONE1C_DT=<path> DT_TIMING=1 DT_TIMING_LOG=<file>`).
+
 ## Measurement plan
 
 - Loader phases already log under `DT_TIMING=1` (`DT_TIMING_LOG=<temp path>`): `timing plans.read_sections/params/decode_config_files/form_layout_modules/build_configuration/derive_tables` (`meta/loader.rs`) and `timing read_database`, `timing pass2+pass3` (`core/dt_load.rs`). Run once in designer mode on the `.dt` and once with `1CD` (after adding similar timers around `Cd1File::open`, `load_configuration`, `derive_physical_mapping`, `load_with_mapping`).
