@@ -238,6 +238,65 @@ pub fn set_preserved_object_synonym(
     Ok(())
 }
 
+pub fn add_preserved_attribute(
+    project: &mut Project,
+    object: &str,
+    attribute: AttrDef,
+) -> Result<(), ModelError> {
+    project.model.add_preserved_attribute(object, attribute)?;
+    project.mark_dirty();
+    Ok(())
+}
+
+pub fn remove_preserved_attribute(
+    project: &mut Project,
+    object: &str,
+    attribute: &str,
+) -> Result<(), ModelError> {
+    project.model.remove_preserved_attribute(object, attribute)?;
+    project.mark_dirty();
+    Ok(())
+}
+
+pub fn rename_preserved_attribute(
+    project: &mut Project,
+    object: &str,
+    old: &str,
+    new: &str,
+) -> Result<(), ModelError> {
+    project
+        .model
+        .rename_preserved_attribute(object, old, new)?;
+    project.mark_dirty();
+    Ok(())
+}
+
+pub fn set_preserved_attribute_synonym(
+    project: &mut Project,
+    object: &str,
+    attribute: &str,
+    synonym: &str,
+) -> Result<(), ModelError> {
+    project
+        .model
+        .set_preserved_attribute_synonym(object, attribute, synonym)?;
+    project.mark_dirty();
+    Ok(())
+}
+
+pub fn set_preserved_attribute_required(
+    project: &mut Project,
+    object: &str,
+    attribute: &str,
+    required: bool,
+) -> Result<(), ModelError> {
+    project
+        .model
+        .set_preserved_attribute_required(object, attribute, required)?;
+    project.mark_dirty();
+    Ok(())
+}
+
 /// Set the synonym of a catalog or document.
 pub fn set_object_synonym(
     project: &mut Project,

@@ -1577,6 +1577,152 @@ impl ConfigModel {
         Ok(())
     }
 
+    // -- preserved (unmodeled) objects --------------------------------------
+
+    pub fn preserved_object(&self, name: &str) -> Option<&PreservedObject> {
+        self.preserved_objects.iter().find(|p| p.name == name)
+    }
+
+    fn update_preserved_object<F>(&mut self, name: &str, edit: F) -> Result<(), ModelError>
+    where
+        F: FnOnce(&mut meta::MetadataObject) -> Result<(), ModelError>,
+    {
+        let pos = self
+            .preserved_objects
+            .iter()
+            .position(|p| p.name == name)
+            .ok_or_else(|| ModelError::NotFound {
+                kind: "object".into(),
+                name: name.to_string(),
+            })?;
+        let mut object = self.preserved_objects[pos]
+            .to_metadata()
+            .ok_or_else(|| ModelError::NotFound {
+                kind: "object".into(),
+                name: name.to_string(),
+            })?;
+        edit(&mut object)?;
+        self.preserved_objects[pos] = PreservedObject::from_metadata(&object)
+            .ok_or_else(|| ModelError::NotFound {
+                kind: "object".into(),
+                name: name.to_string(),
+            })?;
+        Ok(())
+    }
+
+    pub fn add_preserved_attribute(
+        &mut self,
+        object: &str,
+        attribute: AttrDef,
+    ) -> Result<(), ModelError> {
+        check_name(&attribute.name)?;
+        self.update_preserved_object(object, |meta| {
+            ensure_unique(
+                meta.attributes.iter().map(|a| a.name.as_str()),
+                &attribute.name,
+                "attribute",
+            )?;
+            meta.attributes.push(attr_to_meta(&attribute));
+            Ok(())
+        })
+    }
+
+    pub fn remove_preserved_attribute(
+        &mut self,
+        object: &str,
+        attribute: &str,
+    ) -> Result<(), ModelError> {
+        self.update_preserved_object(object, |meta| {
+            let pos = meta
+                .attributes
+                .iter()
+                .position(|a| a.name == attribute)
+                .ok_or_else(|| ModelError::NotFound {
+                    kind: "attribute".into(),
+                    name: attribute.to_string(),
+                })?;
+            meta.attributes.remove(pos);
+            Ok(())
+        })
+    }
+
+    pub fn rename_preserved_attribute(
+        &mut self,
+        object: &str,
+        old: &str,
+        new: &str,
+    ) -> Result<(), ModelError> {
+        check_name(new)?;
+        self.update_preserved_object(object, |meta| {
+            if old != new {
+                ensure_unique(
+                    meta.attributes.iter().map(|a| a.name.as_str()),
+                    new,
+                    "attribute",
+                )?;
+            }
+            let attribute = meta
+                .attributes
+                .iter_mut()
+                .find(|a| a.name == old)
+                .ok_or_else(|| ModelError::NotFound {
+                    kind: "attribute".into(),
+                    name: old.to_string(),
+                })?;
+            attribute.name = new.to_string();
+            Ok(())
+        })
+    }
+
+    pub fn set_preserved_attribute_synonym(
+        &mut self,
+        object: &str,
+        attribute: &str,
+        synonym: &str,
+    ) -> Result<(), ModelError> {
+        self.update_preserved_object(object, |meta| {
+            let target = meta
+                .attributes
+                .iter_mut()
+                .find(|a| a.name == attribute)
+                .ok_or_else(|| ModelError::NotFound {
+                    kind: "attribute".into(),
+                    name: attribute.to_string(),
+                })?;
+            target.synonym = synonym.to_string();
+            Ok(())
+        })
+    }
+
+    pub fn set_preserved_attribute_synonym_value(
+        &mut self,
+        object: &str,
+        attribute: &str,
+        synonym: &str,
+    ) -> Result<(), ModelError> {
+        self.set_preserved_attribute_synonym(object, attribute, synonym)
+    }
+
+    pub fn set_preserved_attribute_required(
+        &mut self,
+        object: &str,
+        attribute: &str,
+        required: bool,
+    ) -> Result<(), ModelError> {
+        self.update_preserved_object(object, |meta| {
+            let target = meta
+                .attributes
+                .iter_mut()
+                .find(|a| a.name == attribute)
+                .ok_or_else(|| ModelError::NotFound {
+                    kind: "attribute".into(),
+                    name: attribute.to_string(),
+                })?;
+            target.required = required;
+            Ok(())
+        })
+    }
+
     // -- conversion ---------------------------------------------------------
 
     /// Import the real or demo configuration into the editable model.
@@ -3322,6 +3468,39 @@ mod tests {
         let parsed = ConfigModel::load_from_str(&text).expect("parse preserved model");
         assert_eq!(parsed, model);
         assert_eq!(parsed.preserved_objects.len(), 2);
+
+        let mut editable = model.clone();
+        editable
+            .add_preserved_attribute(
+                "СтавкиНДС",
+                AttrDef::new("Ставка", "Ставка НДС", TypeDef::Number { precision: 5, scale: 2 }),
+            )
+            .unwrap();
+        editable
+            .rename_preserved_attribute("СтавкиНДС", "Ставка", "Процент")
+            .unwrap();
+        editable
+            .set_preserved_attribute_synonym("СтавкиНДС", "Процент", "Процент НДС")
+            .unwrap();
+        editable
+            .set_preserved_attribute_required("СтавкиНДС", "Процент", true)
+            .unwrap();
+        let exported = editable.to_configuration();
+        let attr = &exported.object("СтавкиНДС").unwrap().attributes[0];
+        assert_eq!(attr.name, "Процент");
+        assert_eq!(attr.synonym, "Процент НДС");
+        assert!(attr.required);
+        assert_eq!(attr.ty, crate::meta::TypeDef::Number { length: 5, precision: 2 });
+        editable.remove_preserved_attribute("СтавкиНДС", "Процент").unwrap();
+        assert!(editable
+            .to_configuration()
+            .object("СтавкиНДС")
+            .unwrap()
+            .attributes
+            .is_empty());
+        assert!(editable
+            .add_preserved_attribute("НетТакого", AttrDef::new("X", "X", TypeDef::String))
+            .is_err());
     }
 
     fn sample_model() -> ConfigModel {

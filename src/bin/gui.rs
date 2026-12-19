@@ -298,6 +298,11 @@ enum NodeTarget {
     PreservedObject {
         name: String,
     },
+    /// Attribute of a verbatim-preserved object.
+    PreservedAttribute {
+        object: String,
+        attribute: String,
+    },
 }
 
 /// Hit rectangles collected while drawing the properties panel; the click
@@ -2916,22 +2921,29 @@ impl App {
         if parts.first() != Some(&"obj") || parts.len() < 2 {
             return None;
         }
-        if parts.len() == 2
-            && self.project_object_ref(parts[1]).is_none()
-            && self
-                .project
-                .as_ref()
-                .map(|p| {
-                    p.model
-                        .preserved_objects
-                        .iter()
-                        .any(|o| o.name == parts[1])
-                })
-                .unwrap_or(false)
-        {
-            return Some(NodeTarget::PreservedObject {
-                name: parts[1].to_string(),
-            });
+        let is_preserved = self
+            .project
+            .as_ref()
+            .map(|p| {
+                p.model
+                    .preserved_objects
+                    .iter()
+                    .any(|o| o.name == parts[1])
+            })
+            .unwrap_or(false);
+        if self.project_object_ref(parts[1]).is_none() && is_preserved {
+            if parts.len() == 2 {
+                return Some(NodeTarget::PreservedObject {
+                    name: parts[1].to_string(),
+                });
+            }
+            if parts.get(2) == Some(&"attr") && parts.len() >= 4 {
+                return Some(NodeTarget::PreservedAttribute {
+                    object: parts[1].to_string(),
+                    attribute: parts[3].to_string(),
+                });
+            }
+            return None;
         }
         let object = self.project_object_ref(parts[1])?;
         match parts.get(2).copied() {
@@ -3223,14 +3235,17 @@ impl App {
                     object_kind_label(&preserved.kind).into(),
                 ));
                 if let Some(meta) = preserved.to_metadata() {
-                    if !meta.attributes.is_empty() {
-                        out.push(PLine::Section("Реквизиты".into()));
-                        for attribute in &meta.attributes {
-                            out.push(PLine::Pair(
-                                attribute.name.clone(),
-                                type_name(&attribute.ty),
-                            ));
-                        }
+                    out.push(PLine::Section("Реквизиты".into()));
+                    out.push(PLine::Buttons(vec![(
+                        PropAction::AddAttribute,
+                        "Добавить".into(),
+                    )]));
+                    for attribute in &meta.attributes {
+                        out.push(PLine::Item {
+                            key: format!("{}:attr:{}", key, attribute.name),
+                            label: attribute.name.clone(),
+                            value: type_name(&attribute.ty),
+                        });
                     }
                     if !meta.forms.is_empty() {
                         out.push(PLine::Section("Формы".into()));
@@ -3242,6 +3257,57 @@ impl App {
                         }
                     }
                 }
+                if let Some((node, message)) = &self.designer_warning {
+                    if node == key {
+                        out.push(PLine::Warning(message.clone()));
+                    }
+                }
+            }
+            NodeTarget::PreservedAttribute { object, attribute } => {
+                let Some(meta) = model
+                    .preserved_objects
+                    .iter()
+                    .find(|o| &o.name == object)
+                    .and_then(|o| o.to_metadata())
+                else {
+                    return Vec::new();
+                };
+                let Some(attr) = meta
+                    .attributes
+                    .iter()
+                    .find(|a| &a.name == attribute)
+                else {
+                    return Vec::new();
+                };
+                out.push(PLine::Section("Реквизит".into()));
+                out.push(PLine::Edit {
+                    field: PropField::AttrName,
+                    label: "Имя".into(),
+                    value: attr.name.clone(),
+                });
+                out.push(PLine::Edit {
+                    field: PropField::AttrSynonym,
+                    label: "Синоним".into(),
+                    value: attr.synonym.clone(),
+                });
+                out.push(PLine::Pair("Тип".into(), type_name(&attr.ty)));
+                out.push(PLine::Pair(
+                    "Обязательный".into(),
+                    if attr.required { "Да" } else { "Нет" }.into(),
+                ));
+                out.push(PLine::Buttons(vec![
+                    (PropAction::RemoveAttribute, "Удалить".into()),
+                    (PropAction::RenameAttribute, "Переименовать".into()),
+                    (
+                        PropAction::ToggleRequired,
+                        if attr.required {
+                            "Снять обязательный".into()
+                        } else {
+                            "Сделать обязательным".into()
+                        },
+                    ),
+                ]));
+                out.push(PLine::Pair("Объект".into(), object.clone()));
                 if let Some((node, message)) = &self.designer_warning {
                     if node == key {
                         out.push(PLine::Warning(message.clone()));
@@ -3436,9 +3502,17 @@ impl App {
     }
 
     fn expand_for(&mut self, target: &NodeTarget) {
-        if let NodeTarget::PreservedObject { name } = target {
-            self.designer_expanded.insert(format!("obj:{}", name));
-            return;
+        match target {
+            NodeTarget::PreservedObject { name } => {
+                self.designer_expanded.insert(format!("obj:{}", name));
+                return;
+            }
+            NodeTarget::PreservedAttribute { object, .. } => {
+                self.designer_expanded.insert(format!("obj:{}", object));
+                self.designer_expanded.insert(format!("obj:{}:attrs", object));
+                return;
+            }
+            _ => {}
         }
         let (object, extra) = match target {
             NodeTarget::Object(o) => (o, None),
@@ -3454,7 +3528,7 @@ impl App {
             NodeTarget::FormElement { object, form, .. } => {
                 (object, Some(format!("form:{}", form)))
             }
-            NodeTarget::PreservedObject { .. } => return,
+            NodeTarget::PreservedObject { .. } | NodeTarget::PreservedAttribute { .. } => return,
         };
         let base = format!("obj:{}", object_ref_name(object));
         self.designer_expanded.insert(base.clone());
@@ -3520,6 +3594,14 @@ impl App {
                 (PropField::ObjectSynonym, NodeTarget::PreservedObject { name }) => {
                     editor::set_preserved_object_synonym(project, name, &text)
                 }
+                (
+                    PropField::AttrName,
+                    NodeTarget::PreservedAttribute { object, attribute },
+                ) => editor::rename_preserved_attribute(project, object, attribute, &text),
+                (
+                    PropField::AttrSynonym,
+                    NodeTarget::PreservedAttribute { object, attribute },
+                ) => editor::set_preserved_attribute_synonym(project, object, attribute, &text),
                 (
                     PropField::AttrSynonym,
                     NodeTarget::Attribute {
@@ -3864,6 +3946,63 @@ impl App {
                             !required,
                         ),
                     };
+                }
+            }
+            (PropAction::AddAttribute, NodeTarget::PreservedObject { name }) => {
+                let existing: Vec<String> = self
+                    .project
+                    .as_ref()
+                    .and_then(|p| p.model.preserved_object(name))
+                    .and_then(|o| o.to_metadata())
+                    .map(|m| m.attributes.into_iter().map(|a| a.name).collect())
+                    .unwrap_or_default();
+                let attr_name = unique_name("Реквизит", &existing);
+                if let Some(project) = self.project.as_mut() {
+                    result = editor::add_preserved_attribute(
+                        project,
+                        name,
+                        AttrDef::new(&attr_name, &attr_name, DType::String),
+                    );
+                }
+                if result.is_ok() {
+                    select = Some(format!("{}:attr:{}", node, attr_name));
+                }
+            }
+            (
+                PropAction::RemoveAttribute,
+                NodeTarget::PreservedAttribute { object, attribute },
+            ) => {
+                if let Some(project) = self.project.as_mut() {
+                    result = editor::remove_preserved_attribute(project, object, attribute);
+                }
+                if result.is_ok() {
+                    select = Some(format!("obj:{}", object));
+                }
+            }
+            (PropAction::RenameAttribute, NodeTarget::PreservedAttribute { attribute, .. }) => {
+                self.designer_focus = Some((node.clone(), PropField::AttrName));
+                self.designer_edit = attribute.clone();
+                return;
+            }
+            (
+                PropAction::ToggleRequired,
+                NodeTarget::PreservedAttribute { object, attribute },
+            ) => {
+                let required = self
+                    .project
+                    .as_ref()
+                    .and_then(|p| p.model.preserved_object(object))
+                    .and_then(|o| o.to_metadata())
+                    .and_then(|m| m.attributes.into_iter().find(|a| &a.name == attribute))
+                    .map(|a| a.required)
+                    .unwrap_or(false);
+                if let Some(project) = self.project.as_mut() {
+                    result = editor::set_preserved_attribute_required(
+                        project, object, attribute, !required,
+                    );
+                }
+                if result.is_ok() {
+                    select = Some(node.clone());
                 }
             }
             _ => {}
