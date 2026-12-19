@@ -101,13 +101,35 @@ impl ExternalTableData {
         table: &str,
         path: &std::path::Path,
     ) -> Result<Self, ExternalDataError> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| ExternalDataError::Io(format!("{}: {}", path.display(), e)))?;
+        Self::load_csv_text(source, table, &text)
+    }
+
+    /// Loads CSV over HTTP (plain `http://host[:port]/path`, Connection:
+    /// close). The response body is parsed into typed rows by invoking
+    /// [`ExternalTableData::load_csv_text`].
+    pub fn load_http_csv(
+        source: &ExternalDataSource,
+        table: &str,
+        url: &str,
+    ) -> Result<Self, ExternalDataError> {
+        let body = http_get_csv(url)?;
+        Self::load_csv_text(source, table, &body)
+    }
+
+    /// Parses CSV text (auto-detected `,`/`;`, quoted fields) into typed rows
+    /// according to the metadata of `table` in `source`.
+    pub fn load_csv_text(
+        source: &ExternalDataSource,
+        table: &str,
+        text: &str,
+    ) -> Result<Self, ExternalDataError> {
         let meta = source
             .table(table)
             .ok_or_else(|| ExternalDataError::Io(format!("unknown external table {}", table)))?;
         let mut data = Self::from_meta(source, table)
             .ok_or_else(|| ExternalDataError::Io(format!("unknown external table {}", table)))?;
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| ExternalDataError::Io(format!("{}: {}", path.display(), e)))?;
         let text = text.trim_start_matches('\u{feff}');
         let delimiter = detect_delimiter(text);
         let mut records = parse_csv_records(text, delimiter);
@@ -217,6 +239,50 @@ fn parse_csv_records(text: &str, delimiter: char) -> Vec<Vec<String>> {
         records.push(record);
     }
     records
+}
+
+fn http_get_csv(url: &str) -> Result<String, ExternalDataError> {
+    use std::io::{Read, Write};
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| ExternalDataError::Io(format!("unsupported URL (only http://): {}", url)))?;
+    let (host_port, path) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, "/"),
+    };
+    if host_port.is_empty() {
+        return Err(ExternalDataError::Io(format!("empty host in {}", url)));
+    }
+    let addr = if host_port.contains(':') {
+        host_port.to_string()
+    } else {
+        format!("{}:80", host_port)
+    };
+    let mut stream = std::net::TcpStream::connect(&addr)
+        .map_err(|e| ExternalDataError::Io(format!("connect {}: {}", addr, e)))?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        path, host_port
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|e| ExternalDataError::Io(format!("request {}: {}", url, e)))?;
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .map_err(|e| ExternalDataError::Io(format!("response {}: {}", url, e)))?;
+    let (headers, body) = response
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| ExternalDataError::Parse(format!("malformed HTTP response from {}", url)))?;
+    let status = headers.lines().next().unwrap_or("");
+    if !status.starts_with("HTTP/1.") || !status.contains(" 200") {
+        return Err(ExternalDataError::Io(format!(
+            "HTTP error from {}: {}",
+            url, status
+        )));
+    }
+    Ok(body.to_string())
 }
 
 fn parse_external_cell(cell: &str, ty: &crate::meta::TypeDef) -> Value {
@@ -343,6 +409,30 @@ mod tests {
         assert_eq!(data.rows[0][1], n(100.5));
         assert_eq!(data.rows[1][0], s("Товар Б"));
         assert_eq!(data.rows[1][1], n(250.0));
+    }
+
+    #[test]
+    fn loads_csv_over_http_from_local_server() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request);
+            let body = "Наименование;Цена\nТовар В;300\n";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        let source = source();
+        let url = format!("http://{}/data.csv", addr);
+        let data = ExternalTableData::load_http_csv(&source, "Товары", &url).unwrap();
+        server.join().unwrap();
+        assert_eq!(data.rows, vec![vec![s("Товар В"), n(300.0)]]);
     }
 
     #[test]
