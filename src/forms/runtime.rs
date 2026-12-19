@@ -1639,6 +1639,8 @@ mod tests {
         let mut db = demo_db();
         assert_eq!(db.load_form_extensions(&dir).unwrap(), 1);
         assert_eq!(db.form_extensions.len(), 1);
+        assert_eq!(db.load_form_extensions(&dir).unwrap(), 0);
+        assert_eq!(db.form_extensions.len(), 1);
         let form = ItemForm::new_catalog(&db, "Номенклатура").expect("new catalog form");
         assert_eq!(form.model.title, "Номенклатура (расширено)");
         let _ = std::fs::remove_dir_all(&dir);

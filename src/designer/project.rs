@@ -176,6 +176,51 @@ impl Project {
         "Безымянный".to_string()
     }
 
+    /// Loads `*.fext` form extensions stored next to the project file (sorted
+    /// by path). A project without a file, or a directory without `.fext`
+    /// files, yields an empty list.
+    pub fn load_form_extensions(
+        &self,
+    ) -> Result<Vec<crate::forms::managed::FormExtension>, ProjectError> {
+        let Some(dir) = self.path.as_deref().and_then(Path::parent) else {
+            return Ok(Vec::new());
+        };
+        if dir.as_os_str().is_empty() || !dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut files = Vec::new();
+        for entry in fs::read_dir(dir).map_err(|source| ProjectError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })? {
+            let entry = entry.map_err(|source| ProjectError::Io {
+                path: dir.to_path_buf(),
+                source,
+            })?;
+            let file = entry.path();
+            if file.is_file()
+                && file
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("fext"))
+                    .unwrap_or(false)
+            {
+                files.push(file);
+            }
+        }
+        files.sort();
+        let mut extensions = Vec::with_capacity(files.len());
+        for file in files {
+            let extension = crate::forms::managed::FormExtension::load_from_file(&file)
+                .map_err(|e| ProjectError::Parse {
+                    path: file,
+                    message: e.to_string(),
+                })?;
+            extensions.push(extension);
+        }
+        Ok(extensions)
+    }
+
     /// Caption of the project: [`Project::name`] plus ` *` while dirty.
     pub fn title(&self) -> String {
         if self.dirty {
@@ -479,6 +524,51 @@ mod tests {
 
         // The invalid file is untouched (load never writes).
         assert_eq!(fs::read_to_string(&bad).unwrap(), "not a configuration\n");
+    }
+
+    #[test]
+    fn project_loads_sibling_fext_form_extensions() {
+        let dir = TempDir::new();
+        let model = sample_model();
+        let project_path = dir.path().join("configuration.txt");
+        let project = Project {
+            path: Some(project_path.clone()),
+            model: model.clone(),
+            dirty: false,
+        };
+        assert!(project.load_form_extensions().unwrap().is_empty());
+
+        crate::forms::managed::FormExtension::new("B", "Заказы")
+            .with_title("Заказы (расш.)")
+            .save_to_file(dir.path().join("02_b.fext"))
+            .unwrap();
+        crate::forms::managed::FormExtension::new("A", "Номенклатура")
+            .hide_element("Артикул")
+            .save_to_file(dir.path().join("01_a.fext"))
+            .unwrap();
+        let loaded = project.load_form_extensions().expect("load fext");
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].name, "A");
+        assert_eq!(loaded[1].name, "B");
+        assert_eq!(loaded[1].title.as_deref(), Some("Заказы (расш.)"));
+
+        let no_path = Project::new(model);
+        assert!(no_path.load_form_extensions().unwrap().is_empty());
+    }
+
+    #[test]
+    fn project_reports_malformed_fext_file() {
+        let dir = TempDir::new();
+        fs::write(dir.path().join("broken.fext"), "{2}").unwrap();
+        let project = Project {
+            path: Some(dir.path().join("configuration.txt")),
+            model: sample_model(),
+            dirty: false,
+        };
+        assert!(matches!(
+            project.load_form_extensions(),
+            Err(ProjectError::Parse { .. })
+        ));
     }
 
     #[test]

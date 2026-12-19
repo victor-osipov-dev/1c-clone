@@ -947,6 +947,7 @@ fn selected_object(model: &ConfigModel, key: &str) -> Option<(ObjectKind, String
 enum DesignerAction {
     Add(NewObjectKind),
     Delete,
+    LoadFormExtensions,
 }
 
 enum DesignerMenuRow {
@@ -966,6 +967,11 @@ fn designer_action_rows(can_delete: bool) -> Vec<DesignerMenuRow> {
         DesignerAction::Delete,
         "Удалить объект",
         can_delete,
+    ));
+    rows.push(DesignerMenuRow::Action(
+        DesignerAction::LoadFormExtensions,
+        "Загрузить расширения форм",
+        true,
     ));
     rows
 }
@@ -3263,6 +3269,7 @@ impl App {
         match action {
             DesignerAction::Add(kind) => self.add_designer_object(kind, now),
             DesignerAction::Delete => self.request_delete_designer_object(now),
+            DesignerAction::LoadFormExtensions => self.reload_project_form_extensions(now),
         }
     }
 
@@ -4300,6 +4307,43 @@ impl App {
         self.project = Some(project);
     }
 
+    /// Loads `*.fext` files stored next to the current project file into
+    /// `session.db.form_extensions`; returns how many new extensions were added.
+    fn sync_project_form_extensions(&mut self) -> Result<usize, String> {
+        let Some(project) = self.project.as_ref() else {
+            return Ok(0);
+        };
+        let extensions = project
+            .load_form_extensions()
+            .map_err(|e| e.to_string())?;
+        let mut added = 0;
+        for extension in extensions {
+            if self.session.db.add_form_extension(extension) {
+                added += 1;
+            }
+        }
+        Ok(added)
+    }
+
+    /// Designer action: reload companion `.fext` form extensions and report.
+    fn reload_project_form_extensions(&mut self, now: f64) {
+        if self.project.is_none() {
+            self.notify("Нет открытого проекта", now);
+            return;
+        }
+        match self.sync_project_form_extensions() {
+            Ok(added) => self.notify(
+                format!(
+                    "Расширения форм загружены: новых {}, всего {}",
+                    added,
+                    self.session.db.form_extensions.len()
+                ),
+                now,
+            ),
+            Err(e) => self.notify(format!("Не удалось загрузить расширения форм: {}", e), now),
+        }
+    }
+
     /// Reset the transient designer tree/properties state (after the session
     /// configuration changed underneath it).
     fn reset_designer_view(&mut self) {
@@ -4323,7 +4367,12 @@ impl App {
                 self.recent.add_prune(path.to_path_buf());
                 self.save_recent_list();
                 self.adopt_project(project);
-                self.notify(format!("Проект открыт: {}", path.display()), now);
+                let extra = match self.sync_project_form_extensions() {
+                    Ok(added) if added > 0 => format!("; расширений форм: {}", added),
+                    Ok(_) => String::new(),
+                    Err(e) => format!(" (расширения форм: {})", e),
+                };
+                self.notify(format!("Проект открыт: {}{}", path.display(), extra), now);
             }
             Err(e) => {
                 if !path.exists() {
@@ -4415,7 +4464,12 @@ impl App {
                     self.recent.add_prune(path);
                     self.save_recent_list();
                     self.adopt_project(project);
-                    self.notify(format!("Проект открыт: {}", text), now);
+                    let extra = match self.sync_project_form_extensions() {
+                        Ok(added) if added > 0 => format!("; расширений форм: {}", added),
+                        Ok(_) => String::new(),
+                        Err(e) => format!(" (расширения форм: {})", e),
+                    };
+                    self.notify(format!("Проект открыт: {}{}", text, extra), now);
                 }
                 Err(e) => {
                     self.path_dialog = Some(PathDialog {
@@ -8730,15 +8784,19 @@ mod tests {
     #[test]
     fn actions_menu_enables_delete_only_for_a_selected_object() {
         let rows = designer_action_rows(false);
-        // Four create commands, a separator and the delete command.
-        assert_eq!(rows.len(), 6);
+        // Four create commands, a separator, delete and load form extensions.
+        assert_eq!(rows.len(), 7);
         assert!(matches!(
-            rows.last(),
+            rows.get(5),
             Some(DesignerMenuRow::Action(DesignerAction::Delete, _, false))
+        ));
+        assert!(matches!(
+            rows.get(6),
+            Some(DesignerMenuRow::Action(DesignerAction::LoadFormExtensions, _, true))
         ));
         let rows = designer_action_rows(true);
         assert!(matches!(
-            rows.last(),
+            rows.get(5),
             Some(DesignerMenuRow::Action(DesignerAction::Delete, _, true))
         ));
         let adds: Vec<NewObjectKind> = rows

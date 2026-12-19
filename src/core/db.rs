@@ -280,8 +280,13 @@ impl Db {
     // ---- Managed form extensions -----------------------------------------
 
     /// Registers a parsed form extension (applied when matching forms are built).
-    pub fn add_form_extension(&mut self, extension: crate::forms::managed::FormExtension) {
+    /// Duplicate registrations are ignored.
+    pub fn add_form_extension(&mut self, extension: crate::forms::managed::FormExtension) -> bool {
+        if self.form_extensions.contains(&extension) {
+            return false;
+        }
         self.form_extensions.push(extension);
+        true
     }
 
     /// Loads form extensions from a `.fext` file or every `*.fext` file in a
@@ -312,8 +317,9 @@ impl Db {
         for file in files {
             let extension = crate::forms::managed::FormExtension::load_from_file(&file)
                 .map_err(|e| format!("load {}: {}", file.display(), e))?;
-            self.form_extensions.push(extension);
-            loaded += 1;
+            if self.add_form_extension(extension) {
+                loaded += 1;
+            }
         }
         Ok(loaded)
     }

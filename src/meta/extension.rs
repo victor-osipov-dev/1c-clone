@@ -329,9 +329,7 @@ impl ExtensionManager {
         }
         for extension in self.extensions.iter().filter(|e| e.active) {
             for form_extension in &extension.form_extensions {
-                if !db.form_extensions.contains(form_extension) {
-                    db.form_extensions.push(form_extension.clone());
-                }
+                db.add_form_extension(form_extension.clone());
             }
         }
         db.config = applied;
