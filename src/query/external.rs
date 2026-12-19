@@ -206,6 +206,16 @@ impl ExternalTableData {
             ) -> i16;
             fn SQLDisconnect(connection_handle: *mut c_void) -> i16;
             fn SQLFreeHandle(handle_type: i16, handle: *mut c_void) -> i16;
+            fn SQLGetDiagRecW(
+                handle_type: i16,
+                handle: *mut c_void,
+                record_number: i16,
+                sql_state: *mut u16,
+                native_error: *mut i32,
+                message_text: *mut u16,
+                buffer_length: i16,
+                text_length: *mut i16,
+            ) -> i16;
         }
         const SQL_HANDLE_ENV: i16 = 1;
         const SQL_HANDLE_DBC: i16 = 2;
@@ -230,6 +240,34 @@ impl ExternalTableData {
         let mut env: *mut c_void = null_mut();
         let mut dbc: *mut c_void = null_mut();
         let mut stmt: *mut c_void = null_mut();
+        let diag = |handle_type: i16, handle: *mut c_void| -> String {
+            unsafe {
+                let mut state = [0u16; 6];
+                let mut native_error = 0i32;
+                let mut message = [0u16; 512];
+                let mut text_len = 0i16;
+                let rc = SQLGetDiagRecW(
+                    handle_type,
+                    handle,
+                    1,
+                    state.as_mut_ptr(),
+                    &mut native_error,
+                    message.as_mut_ptr(),
+                    message.len() as i16,
+                    &mut text_len,
+                );
+                if ok(rc) && text_len >= 0 {
+                    format!(
+                        "{} ({}): {}",
+                        String::from_utf16_lossy(&state[..5]),
+                        native_error,
+                        String::from_utf16_lossy(&message[..(text_len as usize).min(message.len())])
+                    )
+                } else {
+                    String::new()
+                }
+            }
+        };
         let result = (|| -> Result<(), ExternalDataError> {
             unsafe {
                 let rc = SQLAllocHandle(SQL_HANDLE_ENV, null_mut(), &mut env);
@@ -258,7 +296,11 @@ impl ExternalTableData {
                     SQL_DRIVER_NOPROMPT,
                 );
                 if !ok(rc) {
-                    return Err(ExternalDataError::Io(format!("ODBC SQLDriverConnect failed: {}", rc)));
+                    return Err(ExternalDataError::Io(format!(
+                        "ODBC SQLDriverConnect failed: {} {}",
+                        rc,
+                        diag(SQL_HANDLE_DBC, dbc)
+                    )));
                 }
                 let rc = SQLAllocHandle(SQL_HANDLE_STMT, dbc, &mut stmt);
                 if !ok(rc) {
@@ -267,7 +309,11 @@ impl ExternalTableData {
                 let query = wide(sql);
                 let rc = SQLExecDirectW(stmt, query.as_ptr(), -3);
                 if !ok(rc) {
-                    return Err(ExternalDataError::Io(format!("ODBC SQLExecDirect failed: {}", rc)));
+                    return Err(ExternalDataError::Io(format!(
+                        "ODBC SQLExecDirect failed: {} {}",
+                        rc,
+                        diag(SQL_HANDLE_STMT, stmt)
+                    )));
                 }
                 let mut cols: i16 = 0;
                 let rc = SQLNumResultCols(stmt, &mut cols);
@@ -636,6 +682,40 @@ mod tests {
         let data = ExternalTableData::load_http_csv(&source, "Товары", &url).unwrap();
         server.join().unwrap();
         assert_eq!(data.rows, vec![vec![s("Товар В"), n(300.0)]]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires the Windows Microsoft Text ODBC driver"]
+    fn odbc_text_driver_reads_csv() {
+        let dir = std::env::temp_dir().join(format!("clone1c_odbc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("data.csv"), "name;price\r\nA;10\r\nB;20,5\r\n").unwrap();
+        std::fs::write(
+            dir.join("schema.ini"),
+            "[data.csv]\r\nFormat=Delimited(;)\r\nColNameHeader=True\r\nCol1=name Text\r\nCol2=price Double\r\n",
+        )
+        .unwrap();
+        let connection = format!(
+            "Driver={{Microsoft Access Text Driver (*.txt, *.csv)}};Dbq={};Extensions=csv;",
+            dir.display()
+        );
+        let source = ExternalDataSource::new("ext", ExternalConnectionKind::Odbc, connection).with_table(
+            ExternalTable::new("data")
+                .with_field(ExternalField::new("name", crate::meta::TypeDef::String { length: 20 }))
+                .with_field(ExternalField::new(
+                    "price",
+                    crate::meta::TypeDef::Number { length: 15, precision: 2 },
+                )),
+        );
+        let result = ExternalTableData::load_odbc(&source, "data", "SELECT name, price FROM data.csv");
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = result.expect("ODBC text driver query");
+        assert_eq!(data.rows.len(), 2);
+        assert_eq!(data.rows[0][0], Value::String("A".into()));
+        assert_eq!(data.rows[0][1], Value::Number(10.0));
+        assert_eq!(data.rows[1][1], Value::Number(20.5));
     }
 
     #[test]
