@@ -75,6 +75,13 @@ What dominates the load:
 - Avoid per-frame `session.kind().to_string()`/`session.title()` clones and `format!` title/caption churn where trivial.
 - `ConfigModel::to_configuration`: replace linear `source_for` with a `HashMap` if still needed after caching.
 
+## Update after the object-editor and input work
+
+- Fixed: `designer_rows` is now cached (`designer_rows_cached`, signature over search + expansion + model content) and only visible rows are painted.
+- Fixed: `ListForm`/`RegisterListForm` filtering is cached behind `filtered_indices() -> Arc<Vec<usize>>` (the GUI no longer calls `filtered_rows()` per frame); the identity view (no search/filters/sort) is O(1).
+- Fixed: properties-panel per-frame work is gone from the UI: the configurator now paints only the open object-editor window, whose «Основные» page reads a handful of fields; other pages build `TabContent` from the cached decoded metadata.
+- Remaining P0/P1: accelerate `.dt`/1CD loading (double layout parse, full-file `std::fs::read`), move enterprise `initialize` (`apply_to_db` / snapshot load) off the UI thread, cache `TabContent` for very large objects, and avoid per-frame `enterprise_commands`/layout churn in enterprise lists.
+
 ## Measurement plan
 
 - Loader phases already log under `DT_TIMING=1` (`DT_TIMING_LOG=<temp path>`): `timing plans.read_sections/params/decode_config_files/form_layout_modules/build_configuration/derive_tables` (`meta/loader.rs`) and `timing read_database`, `timing pass2+pass3` (`core/dt_load.rs`). Run once in designer mode on the `.dt` and once with `1CD` (after adding similar timers around `Cd1File::open`, `load_configuration`, `derive_physical_mapping`, `load_with_mapping`).

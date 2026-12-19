@@ -9,6 +9,10 @@ Set-Location $root
 
 if (-not $SkipBuild) {
     cargo build --release --bins
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "error: cargo build --release --bins failed with exit code $LASTEXITCODE"
+        exit $LASTEXITCODE
+    }
 }
 
 $version = "0.1.0"

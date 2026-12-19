@@ -1,3 +1,4 @@
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 // GUI (Rust/egui) of the 1C clone: Enterprise shell + Заказы list/form.
 // Geometry/colours measured live from the original (see rea-1c/REPORT.md):
 // title h=30 #FBED9E; sections h=68; light band #FFFFD9 h=54; tabs 142/137;
@@ -9,6 +10,7 @@ use clone1c_rust::api::{ApplyMode, Session};
 use clone1c_rust::apply_config::ApplyReport;
 use clone1c_rust::core::Value;
 use clone1c_rust::designer::editor;
+use clone1c_rust::designer::obj_editor::{self, ObjAction, ObjTabId};
 use clone1c_rust::designer::model::{
     AccKind, AttrDef, ConfigModel, FormKind as DFormKind, ModelError, ObjectRef, TabularDef,
     TypeDef as DType,
@@ -375,6 +377,94 @@ impl Default for PropsHit {
             type_entries: Vec::new(),
             kind_row: None,
             kind_entries: Vec::new(),
+        }
+    }
+}
+
+/// Inline field being edited in the object-editor window.
+#[derive(Clone, PartialEq, Eq)]
+enum EditorFocus {
+    /// Field on the «Основные» page (stable key from `MainFieldId::key`).
+    Main(String),
+    /// Field on another tab (`set_tab_field` id).
+    Tab { tab: ObjTabId, field: String },
+}
+
+#[derive(Clone)]
+enum EditorAddAction {
+    Attribute,
+    TabularSection,
+    TabularAttribute(String),
+    Form,
+    Dimension,
+    Resource,
+}
+
+#[derive(Clone)]
+enum EditorRemoveAction {
+    Attribute(String),
+    TabularSection(String),
+    TabularAttribute(String, String),
+    Form(String),
+    Dimension(String),
+    Resource(String),
+}
+
+#[derive(Clone, Copy)]
+enum EditorMenuItem {
+    DeleteObject,
+    CloseWindow,
+}
+
+/// Clickable geometry of the object-editor child window, collected while
+/// painting and consumed by `handle_object_editor_click`.
+struct EditorHit {
+    rect: egui::Rect,
+    title_rect: egui::Rect,
+    min_btn: egui::Rect,
+    max_btn: egui::Rect,
+    close_btn: egui::Rect,
+    tabs: Vec<(egui::Rect, usize)>,
+    /// (rect, focus, value, editable, note)
+    fields: Vec<(egui::Rect, EditorFocus, String, bool, String)>,
+    rows: Vec<(egui::Rect, usize, usize, String)>,
+    remove_buttons: Vec<(egui::Rect, EditorRemoveAction)>,
+    add_buttons: Vec<(egui::Rect, EditorAddAction)>,
+    prev: egui::Rect,
+    next: egui::Rect,
+    prev_enabled: bool,
+    next_enabled: bool,
+    close_bottom: egui::Rect,
+    help: egui::Rect,
+    actions_btn: egui::Rect,
+    actions_menu: egui::Rect,
+    action_items: Vec<(egui::Rect, EditorMenuItem)>,
+    pane: egui::Rect,
+}
+
+impl Default for EditorHit {
+    fn default() -> Self {
+        EditorHit {
+            rect: egui::Rect::NOTHING,
+            title_rect: egui::Rect::NOTHING,
+            min_btn: egui::Rect::NOTHING,
+            max_btn: egui::Rect::NOTHING,
+            close_btn: egui::Rect::NOTHING,
+            tabs: Vec::new(),
+            fields: Vec::new(),
+            rows: Vec::new(),
+            remove_buttons: Vec::new(),
+            add_buttons: Vec::new(),
+            prev: egui::Rect::NOTHING,
+            next: egui::Rect::NOTHING,
+            prev_enabled: false,
+            next_enabled: false,
+            close_bottom: egui::Rect::NOTHING,
+            help: egui::Rect::NOTHING,
+            actions_btn: egui::Rect::NOTHING,
+            actions_menu: egui::Rect::NOTHING,
+            action_items: Vec::new(),
+            pane: egui::Rect::NOTHING,
         }
     }
 }
@@ -863,6 +953,389 @@ fn unique_name(base: &str, taken: &[String]) -> String {
         }
     }
     base.to_string()
+}
+
+/// Names (first column) of the rows in the object-editor section with the
+/// given title; used to pick free default names for new metadata items.
+fn editor_section_names(project: &Project, object: &str, tab: ObjTabId, title: &str) -> Vec<String> {
+    let content = obj_editor::tab_content(project, object, tab);
+    let mut out = Vec::new();
+    for section in &content.sections {
+        if section.title == title {
+            for row in &section.rows {
+                if let Some(first) = row.cells.first() {
+                    out.push(first.clone());
+                } else {
+                    out.push(row.id.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether `row` can be removed from a tab section and produce the
+/// matching action. `None` for sections without removable rows.
+fn editor_row_remove_action(
+    tab: ObjTabId,
+    section_title: &str,
+    row: &obj_editor::TabRow,
+) -> Option<EditorRemoveAction> {
+    if tab == ObjTabId::Forms && section_title == "Формы" && row.editable {
+        return Some(EditorRemoveAction::Form(row.id.clone()));
+    }
+    if tab == ObjTabId::Data && row.editable {
+        if section_title == "Реквизиты" {
+            return Some(EditorRemoveAction::Attribute(row.id.clone()));
+        }
+        if section_title == "Табличные части" {
+            return Some(EditorRemoveAction::TabularSection(row.id.clone()));
+        }
+        if let Some(rest) = section_title.strip_prefix("Реквизиты табличной части «") {
+            if let Some(section) = rest.strip_suffix('»') {
+                return Some(EditorRemoveAction::TabularAttribute(
+                    section.to_string(),
+                    row.id.rsplit('.').next().unwrap_or(&row.id).to_string(),
+                ));
+            }
+        }
+        if section_title == "Измерения" {
+            return Some(EditorRemoveAction::Dimension(row.id.clone()));
+        }
+        if section_title == "Ресурсы" {
+            return Some(EditorRemoveAction::Resource(row.id.clone()));
+        }
+    }
+    None
+}
+
+const ED_BG: egui::Color32 = egui::Color32::from_rgb(0xFC, 0xFA, 0xEB);
+const ED_BORDER: egui::Color32 = egui::Color32::from_rgb(0xB3, 0xAC, 0x86);
+const ED_TAB: egui::Color32 = egui::Color32::from_rgb(0xEB, 0xE6, 0xCC);
+const ED_TAB_LINE: egui::Color32 = egui::Color32::from_rgb(0xCC, 0xC6, 0xAD);
+const ED_TITLE: egui::Color32 = egui::Color32::from_rgb(0xCC, 0xCC, 0xCC);
+const ED_DARK: egui::Color32 = egui::Color32::from_rgb(0x73, 0x73, 0x73);
+const ED_SEL: egui::Color32 = egui::Color32::from_rgb(0x53, 0x6A, 0xC2);
+
+/// Position/size of the object-editor child window inside the workspace.
+fn object_editor_window_rect(
+    work: egui::Rect,
+    maximized: bool,
+    pos: Option<(f32, f32)>,
+    size: Option<(f32, f32)>,
+) -> egui::Rect {
+    let avail = work.shrink(6.0);
+    if maximized {
+        return avail;
+    }
+    let def_w = 612.0f32.min(avail.width().max(1.0));
+    let def_h = 625.0f32.min(avail.height().max(1.0));
+    let (w, h) = match size {
+        Some((w, h)) => (
+            w.clamp(520.0f32.min(avail.width().max(1.0)), avail.width().max(1.0)),
+            h.clamp(430.0f32.min(avail.height().max(1.0)), avail.height().max(1.0)),
+        ),
+        None => (def_w, def_h),
+    };
+    let (px, py) = pos.unwrap_or((0.0, 0.0));
+    let x = avail.left() + px.clamp(0.0, (avail.width() - w).max(0.0));
+    let y = avail.top() + py.clamp(0.0, (avail.height() - h).max(0.0));
+    egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h))
+}
+
+/// 1C olive-glass button used in the object editor (pressed/disabled states).
+fn draw_ed_button(
+    p: &egui::Painter,
+    r: egui::Rect,
+    label: &str,
+    enabled: bool,
+    pressed: bool,
+    with_arrow: bool,
+    pointer: Option<egui::Pos2>,
+) {
+    let hovered = enabled && pointer.map(|pt| r.contains(pt)).unwrap_or(false);
+    let (top, mid, bot, border) = if !enabled {
+        (
+            egui::Color32::from_rgb(0xFA, 0xF8, 0xEE),
+            egui::Color32::from_rgb(0xF6, 0xF3, 0xE4),
+            egui::Color32::from_rgb(0xF2, 0xEF, 0xDF),
+            egui::Color32::from_rgb(0xDB, 0xD7, 0xBE),
+        )
+    } else if pressed || hovered {
+        (
+            egui::Color32::from_rgb(0xEC, 0xE8, 0xD2),
+            egui::Color32::from_rgb(0xE6, 0xE1, 0xC8),
+            egui::Color32::from_rgb(0xDF, 0xD9, 0xBE),
+            egui::Color32::from_rgb(0xB0, 0xA8, 0x82),
+        )
+    } else {
+        (
+            egui::Color32::from_rgb(0xFE, 0xFD, 0xFC),
+            egui::Color32::from_rgb(0xF4, 0xF1, 0xDC),
+            egui::Color32::from_rgb(0xEA, 0xE6, 0xCE),
+            egui::Color32::from_rgb(0xBC, 0xB5, 0x92),
+        )
+    };
+    let h = r.height();
+    p.rect_filled(
+        egui::Rect::from_min_size(egui::pos2(r.left() + 1.0, r.top()), egui::vec2(r.width() - 2.0, h * 0.5)),
+        0.0,
+        top,
+    );
+    p.rect_filled(
+        egui::Rect::from_min_size(egui::pos2(r.left(), r.top() + h * 0.5), egui::vec2(r.width(), h * 0.25)),
+        0.0,
+        mid,
+    );
+    p.rect_filled(
+        egui::Rect::from_min_size(egui::pos2(r.left() + 1.0, r.top() + h * 0.75), egui::vec2(r.width() - 2.0, h * 0.25)),
+        0.0,
+        bot,
+    );
+    p.rect_stroke(r, 3.0, egui::Stroke::new(1.0, border), egui::StrokeKind::Inside);
+    let color = if enabled {
+        egui::Color32::BLACK
+    } else {
+        egui::Color32::from_rgb(0x9A, 0x97, 0x88)
+    };
+    if with_arrow {
+        let lr = egui::Rect::from_min_max(r.min, egui::pos2(r.right() - 18.0, r.bottom()));
+        p.text(
+            lr.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(13.0),
+            color,
+        );
+        p.text(
+            egui::pos2(r.right() - 12.0, r.center().y),
+            egui::Align2::CENTER_CENTER,
+            "▾",
+            egui::FontId::proportional(10.0),
+            color,
+        );
+    } else {
+        p.text(
+            r.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(13.0),
+            color,
+        );
+    }
+}
+
+/// Small 14x14 metadata-object icon in the editor title bar.
+fn draw_ed_object_icon(p: &egui::Painter, x: f32, y: f32, kind: &ObjectKind) {
+    let r = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(14.0, 14.0));
+    p.rect_filled(r, 1.0, egui::Color32::WHITE);
+    p.rect_stroke(
+        r,
+        1.0,
+        egui::Stroke::new(1.0, egui::Color32::from_rgb(0x7A, 0x7A, 0x7A)),
+        egui::StrokeKind::Inside,
+    );
+    let head = match kind {
+        ObjectKind::Catalog => egui::Color32::from_rgb(0x4A, 0x7E, 0xB5),
+        ObjectKind::Document => egui::Color32::from_rgb(0x5A, 0x9A, 0x5A),
+        _ => egui::Color32::from_rgb(0x8A, 0x7A, 0x4A),
+    };
+    p.rect_filled(
+        egui::Rect::from_min_size(egui::pos2(x + 2.0, y + 2.0), egui::vec2(10.0, 3.0)),
+        0.0,
+        head,
+    );
+    for dx in [4.0f32, 7.0, 10.0] {
+        p.line_segment(
+            [egui::pos2(x + dx, y + 7.5), egui::pos2(x + dx, y + 12.0)],
+            egui::Stroke::new(1.0, egui::Color32::from_rgb(0x9A, 0x9A, 0x9A)),
+        );
+    }
+}
+
+/// One text-editing operation decoded from the frame's input events.
+enum EdKeyOp {
+    Text(String),
+    Paste(String),
+    Backspace,
+    Delete,
+    Left(bool),
+    Right(bool),
+    Home(bool),
+    End(bool),
+    SelectAll,
+    Copy,
+    Cut,
+    Newline,
+}
+
+/// Selected character range `(start, end)` for the caret/anchor pair.
+fn ed_selection(caret: usize, anchor: Option<usize>) -> Option<(usize, usize)> {
+    anchor.and_then(|a| {
+        if a == caret {
+            None
+        } else {
+            Some((a.min(caret), a.max(caret)))
+        }
+    })
+}
+
+/// Replace the selection (if any) with `s` at the caret, then move the caret
+/// past the inserted text. This is the core of real in-place 1C editing:
+/// characters appear where the caret is, not always at the end.
+fn ed_insert(chars: &mut Vec<char>, caret: &mut usize, anchor: &mut Option<usize>, s: &str) {
+    if let Some((a, b)) = ed_selection(*caret, *anchor) {
+        chars.drain(a..b);
+        *caret = a;
+    }
+    for ch in s.chars() {
+        chars.insert(*caret, ch);
+        *caret += 1;
+    }
+    *anchor = None;
+}
+
+/// Delete the selected range. Returns false when there was no selection.
+fn ed_delete_selection(chars: &mut Vec<char>, caret: &mut usize, anchor: &mut Option<usize>) -> bool {
+    if let Some((a, b)) = ed_selection(*caret, *anchor) {
+        chars.drain(a..b);
+        *caret = a;
+        *anchor = None;
+        true
+    } else {
+        false
+    }
+}
+
+/// Character index of the caret nearest to `rel_x` inside a single-line text
+/// layout (used when clicking inside an already focused field).
+fn ed_caret_at(ctx: &egui::Context, text: &str, rel_x: f32) -> usize {
+    let font = egui::FontId::proportional(13.0);
+    let galley = ctx.fonts_mut(|f| f.layout_no_wrap(text.to_string(), font, egui::Color32::BLACK));
+    usize::from(galley.cursor_from_pos(egui::vec2(rel_x, 8.0)).index)
+}
+
+/// Paint an editable single-line field's text with a real caret, selection
+/// highlight limited to the selected characters, horizontal scrolling and
+/// clipping to the input box.
+fn draw_ed_text_line(
+    p: &egui::Painter,
+    inner: egui::Rect,
+    text: &str,
+    focused: bool,
+    caret: usize,
+    anchor: Option<usize>,
+    scroll_x: &mut f32,
+) {
+    let font = egui::FontId::proportional(13.0);
+    let galley = p.layout_no_wrap(text.to_string(), font.clone(), egui::Color32::BLACK);
+    let text_w = galley.size().x;
+    let len = text.chars().count();
+    let caret = caret.min(len);
+    let sel = ed_selection(caret, anchor);
+    let caret_x = galley
+        .pos_from_cursor(egui::text::CCursor::new(caret))
+        .left();
+    let inner_w = inner.width();
+    let max_scroll = (text_w + 6.0 - inner_w).max(0.0);
+    if focused {
+        if caret_x - *scroll_x > inner_w - 8.0 {
+            *scroll_x = (caret_x - inner_w + 14.0).min(max_scroll);
+        }
+        if caret_x < *scroll_x + 2.0 {
+            *scroll_x = (caret_x - 2.0).max(0.0);
+        }
+    } else {
+        *scroll_x = 0.0;
+    }
+    let sx = scroll_x.clamp(0.0, max_scroll);
+    let cp = p.with_clip_rect(inner);
+    let ox = inner.left() + 2.0 - sx;
+    let oy = inner.top() + 2.5;
+    let x_at = |idx: usize| -> f32 {
+        if idx == 0 {
+            ox
+        } else if idx >= len {
+            ox + text_w
+        } else {
+            ox + galley
+                .pos_from_cursor(egui::text::CCursor::new(idx))
+                .left()
+        }
+    };
+    let sel_rect = sel.and_then(|(a, b)| {
+        let (ax, bx) = (x_at(a), x_at(b));
+        let r = egui::Rect::from_min_max(
+            egui::pos2(ax, inner.top() + 1.0),
+            egui::pos2(bx.max(ax + 1.0), inner.bottom() - 1.0),
+        )
+        .intersect(inner);
+        (r.width() > 0.0).then_some(r)
+    });
+    if let Some(hr) = sel_rect {
+        cp.rect_filled(hr, 0.0, ED_SEL);
+    }
+    cp.galley(egui::pos2(ox, oy), galley.clone(), egui::Color32::BLACK);
+    if let Some(hr) = sel_rect {
+        let wg = p.layout_no_wrap(text.to_string(), font, egui::Color32::WHITE);
+        p.with_clip_rect(hr).galley(egui::pos2(ox, oy), wg, egui::Color32::WHITE);
+    }
+    if focused && sel.is_none() {
+        let cx = x_at(caret) + 0.5;
+        if cx >= inner.left() - 1.0 && cx <= inner.right() + 1.0 {
+            cp.line_segment(
+                [egui::pos2(cx, inner.top() + 1.0), egui::pos2(cx, inner.bottom() - 1.0)],
+                egui::Stroke::new(1.0, egui::Color32::BLACK),
+            );
+        }
+    }
+}
+
+/// Resize edge/corner under the pointer inside the outer `edge` pixels.
+fn resize_dir_at(
+    rect: egui::Rect,
+    pos: egui::Pos2,
+    edge: f32,
+) -> Option<egui::ResizeDirection> {
+    use egui::ResizeDirection as RD;
+    let (dl, dr, dt, db) = (
+        pos.x - rect.left(),
+        rect.right() - pos.x,
+        pos.y - rect.top(),
+        rect.bottom() - pos.y,
+    );
+    if dl < 0.0 || dr < 0.0 || dt < 0.0 || db < 0.0 {
+        return None;
+    }
+    if dl <= edge && dt <= edge {
+        Some(RD::NorthWest)
+    } else if dr <= edge && dt <= edge {
+        Some(RD::NorthEast)
+    } else if dl <= edge && db <= edge {
+        Some(RD::SouthWest)
+    } else if dr <= edge && db <= edge {
+        Some(RD::SouthEast)
+    } else if dl <= edge {
+        Some(RD::West)
+    } else if dr <= edge {
+        Some(RD::East)
+    } else if dt <= edge {
+        Some(RD::North)
+    } else if db <= edge {
+        Some(RD::South)
+    } else {
+        None
+    }
+}
+
+fn resize_cursor(dir: egui::ResizeDirection) -> egui::CursorIcon {
+    use egui::ResizeDirection as RD;
+    match dir {
+        RD::North | RD::South => egui::CursorIcon::ResizeVertical,
+        RD::East | RD::West => egui::CursorIcon::ResizeHorizontal,
+        RD::NorthWest | RD::SouthEast => egui::CursorIcon::ResizeNwSe,
+        RD::NorthEast | RD::SouthWest => egui::CursorIcon::ResizeNeSw,
+    }
 }
 
 // ---- creating and deleting metadata objects ---------------------------------
@@ -2020,6 +2493,12 @@ struct App {
     designer_sel: String,
     designer_expanded: HashSet<String>,
     designer_scroll: f32,
+    /// Cached configurator tree rows (rebuilt only when search, expansion or
+    /// the configuration model changes): building rows every frame stalled
+    /// the UI on real accounting configurations.
+    tree_cache: std::rc::Rc<Vec<DRow>>,
+    tree_cache_sig: u64,
+    tree_cache_query: String,
     designer_props: Option<String>,
     props_scroll: f32,
     designer_last_key: String,
@@ -2055,9 +2534,28 @@ struct App {
     project_notice: Option<(String, f64)>,
     last_window_title: String,
     editor_open: bool,
-    editor_is_catalog: bool,
     editor_object: String,
     editor_page: usize,
+    /// Object-editor field being edited: focus, buffer and original value.
+    editor_focus: Option<EditorFocus>,
+    editor_edit: String,
+    editor_orig: String,
+    /// Caret position (character index) and selection anchor inside the
+    /// focused field (`None` = no selection, typing inserts at the caret).
+    editor_caret: usize,
+    editor_sel_anchor: Option<usize>,
+    /// Horizontal scroll of a focused single-line field, keeping the caret in view.
+    editor_scroll_x: f32,
+    /// Floating child-window geometry (relative to the workspace top-left).
+    editor_pos: Option<(f32, f32)>,
+    editor_size: Option<(f32, f32)>,
+    editor_maximized: bool,
+    editor_drag: Option<egui::Vec2>,
+    editor_resize: Option<(egui::ResizeDirection, (f32, f32), egui::Vec2, egui::Pos2)>,
+    editor_scroll: f32,
+    /// Selected table row on a tab: (section index, row index).
+    editor_sel: Option<(usize, usize)>,
+    editor_actions_menu: bool,
     // "Еще" dropdown menus: 0=docList command bar, 1=docItem command bar,
     // 2=tabular-part toolbar. Only one can be open at a time (modal overlay).
     menu: Option<u8>,
@@ -2187,6 +2685,9 @@ impl App {
             designer_sel: "root".into(),
             designer_expanded: HashSet::from(["root".to_string()]),
             designer_scroll: 0.0,
+            tree_cache: std::rc::Rc::new(Vec::new()),
+            tree_cache_sig: 0,
+            tree_cache_query: String::new(),
             designer_props: None,
             props_scroll: 0.0,
             designer_last_key: String::new(),
@@ -2209,9 +2710,22 @@ impl App {
             project_notice: None,
             last_window_title: String::new(),
             editor_open: false,
-            editor_is_catalog: true,
-            editor_object: "Номенклатура".into(),
+            editor_object: String::new(),
             editor_page: 0,
+            editor_focus: None,
+            editor_edit: String::new(),
+            editor_orig: String::new(),
+            editor_caret: 0,
+            editor_sel_anchor: None,
+            editor_scroll_x: 0.0,
+            editor_pos: None,
+            editor_size: None,
+            editor_maximized: false,
+            editor_drag: None,
+            editor_resize: None,
+            editor_scroll: 0.0,
+            editor_sel: None,
+            editor_actions_menu: false,
             menu: None,
             menu_scroll: 0.0,
             menu_hover: None,
@@ -3423,6 +3937,72 @@ impl App {
         }
     }
 
+    /// Cheap signature of everything that influences the tree rows: search
+    /// text, expanded keys and the visible configuration/model content.
+    fn tree_rows_signature(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let cfg = &self.session.db.config;
+        cfg.name.hash(&mut h);
+        cfg.synonym.hash(&mut h);
+        cfg.objects.len().hash(&mut h);
+        for o in &cfg.objects {
+            o.name.hash(&mut h);
+            o.synonym.hash(&mut h);
+            std::mem::discriminant(&o.kind).hash(&mut h);
+            o.attributes.len().hash(&mut h);
+            o.tabular_sections.len().hash(&mut h);
+            o.forms.len().hash(&mut h);
+            for a in &o.attributes {
+                a.name.hash(&mut h);
+            }
+            for t in &o.tabular_sections {
+                t.name.hash(&mut h);
+                t.attributes.len().hash(&mut h);
+            }
+            for f in &o.forms {
+                f.name.hash(&mut h);
+            }
+        }
+        if let Some(project) = self.project.as_ref() {
+            let m = &project.model;
+            for c in &m.catalogs {
+                for f in &c.forms {
+                    f.name.hash(&mut h);
+                    for e in &f.elements {
+                        e.name.hash(&mut h);
+                    }
+                }
+            }
+            for d in &m.documents {
+                for f in &d.forms {
+                    f.name.hash(&mut h);
+                    for e in &f.elements {
+                        e.name.hash(&mut h);
+                    }
+                }
+            }
+        }
+        let mut ex: Vec<&str> = self.designer_expanded.iter().map(String::as_str).collect();
+        ex.sort_unstable();
+        ex.hash(&mut h);
+        h.finish()
+    }
+
+    /// Cached tree rows: recomputed only when the expansion, search or model
+    /// signature changes, returned as a cheap shared `Rc` so draw calls do not
+    /// rebuild or clone the list on every frame.
+    fn designer_rows_cached(&mut self) -> std::rc::Rc<Vec<DRow>> {
+        let sig = self.tree_rows_signature();
+        let query = self.designer_search.trim().to_lowercase();
+        if sig != self.tree_cache_sig || query != self.tree_cache_query {
+            self.tree_cache = std::rc::Rc::new(self.designer_rows());
+            self.tree_cache_sig = sig;
+            self.tree_cache_query = query;
+        }
+        self.tree_cache.clone()
+    }
+
     // Tree rows of the running configuration, filtered by the expand state.
     fn designer_rows(&self) -> Vec<DRow> {
         let cfg = &self.session.db.config;
@@ -4513,6 +5093,10 @@ impl App {
                 let child_prefix = format!("{}:", prefix);
                 self.designer_expanded
                     .retain(|k| k != &prefix && !k.starts_with(&child_prefix));
+                self.designer_actions_menu = false;
+                if self.editor_open && self.editor_object == name {
+                    self.close_object_editor();
+                }
                 self.notify(
                     format!("Удалён {} {}", object_kind_label(&kind).to_lowercase(), name),
                     now,
@@ -4627,12 +5211,15 @@ impl App {
     /// Commit the inline property editor (if any) and record an undo snapshot
     /// only when a field was actually being edited.
     fn try_commit_focus(&mut self, now: f64) -> bool {
-        if self.designer_focus.is_none() {
-            return true;
+        let mut ok = true;
+        if self.designer_focus.is_some() {
+            let before = self.project.as_ref().map(|p| p.model.clone());
+            ok = self.try_commit_focus_inner(now);
+            self.record_undo_snapshot(before);
         }
-        let before = self.project.as_ref().map(|p| p.model.clone());
-        let ok = self.try_commit_focus_inner(now);
-        self.record_undo_snapshot(before);
+        if ok && self.editor_focus.is_some() {
+            ok = self.commit_editor_focus(now);
+        }
         ok
     }
 
@@ -5862,27 +6449,309 @@ impl App {
         hit
     }
 
-    // Open the measured object-editor window for the object owning the
-    // properties node (the editor is still the full "Основные" page window).
+    // Legacy panel entry point (the panel itself is no longer shown): open the
+    // 1C object-editor window for the object owning the node key.
     fn open_designer_editor(&mut self) {
         let Some(key) = self.designer_props.clone() else {
             return;
         };
-        let Some(rest) = key.strip_prefix("obj:") else {
-            return;
+        if let Some(rest) = key.strip_prefix("obj:") {
+            let name = rest.split(':').next().unwrap_or(rest);
+            self.open_object_editor(name, self.editor_tab_for_tree_key(&key));
+        }
+    }
+
+    /// Open the 1C object-editing child window for a configuration object and
+    /// optionally jump to one of its tabs.
+    fn open_object_editor(&mut self, name: &str, tab: Option<ObjTabId>) -> bool {
+        let Some(project) = self.project.as_ref() else {
+            return false;
         };
-        let name = rest.split(':').next().unwrap_or(rest);
-        let info = self
-            .session
-            .db
-            .config
-            .object(name)
-            .map(|o| (o.name.clone(), o.kind == ObjectKind::Catalog));
-        if let Some((name, is_catalog)) = info {
-            self.editor_object = name;
-            self.editor_is_catalog = is_catalog;
-            self.editor_page = 0;
-            self.editor_open = true;
+        let Some(info) = obj_editor::object_info(project, name) else {
+            return false;
+        };
+        let tabs = obj_editor::tabs_for(project, &info.name);
+        let page = tab
+            .and_then(|want| tabs.iter().position(|t| t.id == want))
+            .unwrap_or(0);
+        self.editor_object = info.name;
+        self.editor_open = true;
+        self.editor_page = page;
+        self.editor_focus = None;
+        self.editor_edit.clear();
+        self.editor_orig.clear();
+        self.editor_scroll = 0.0;
+        self.editor_sel = None;
+        self.editor_actions_menu = false;
+        true
+    }
+
+    /// Open the editor from the selected/double-clicked tree row key. Returns
+    /// true when the key addressed an object (or a child of one).
+    fn open_editor_for_key(&mut self, key: &str) -> bool {
+        let Some(rest) = key.strip_prefix("obj:") else {
+            return false;
+        };
+        let parts: Vec<&str> = rest.split(':').collect();
+        let Some(name) = parts.first().copied() else {
+            return false;
+        };
+        let tab = if parts.len() == 1 {
+            Some(ObjTabId::Main)
+        } else {
+            match parts.get(1).copied() {
+                Some("attr") | Some("attrs") | Some("tab") | Some("tabs") => Some(ObjTabId::Data),
+                Some("form") | Some("forms") => Some(ObjTabId::Forms),
+                Some("module") => Some(ObjTabId::Other),
+                _ => None,
+            }
+        };
+        match tab {
+            Some(t) => self.open_object_editor(name, Some(t)),
+            None => false,
+        }
+    }
+
+    fn editor_tab_for_tree_key(&self, key: &str) -> Option<ObjTabId> {
+        let rest = key.strip_prefix("obj:")?;
+        let parts: Vec<&str> = rest.split(':').collect();
+        if parts.len() == 1 {
+            return Some(ObjTabId::Main);
+        }
+        match parts.get(1).copied() {
+            Some("attr") | Some("attrs") | Some("tab") | Some("tabs") => Some(ObjTabId::Data),
+            Some("form") | Some("forms") => Some(ObjTabId::Forms),
+            Some("module") => Some(ObjTabId::Other),
+            _ => None,
+        }
+    }
+
+    /// Hide the object-editor window (reopened by double-clicking the object).
+    fn close_object_editor(&mut self) {
+        self.editor_open = false;
+        self.editor_focus = None;
+        self.editor_edit.clear();
+        self.editor_orig.clear();
+        self.editor_sel_anchor = None;
+        self.editor_scroll_x = 0.0;
+        self.editor_scroll = 0.0;
+        self.editor_sel = None;
+        self.editor_actions_menu = false;
+        self.editor_drag = None;
+        self.editor_resize = None;
+    }
+
+    /// Start editing an object-editor field with its current value.
+    fn start_editor_focus(&mut self, focus: EditorFocus, value: String) {
+        let len = value.chars().count();
+        self.editor_edit = value.clone();
+        self.editor_orig = value;
+        self.editor_focus = Some(focus);
+        self.editor_caret = len;
+        self.editor_sel_anchor = if len > 0 { Some(0) } else { None };
+        self.editor_scroll_x = 0.0;
+    }
+
+    /// Commit the focused object-editor field into the project model. Returns
+    /// false (keeping focus and buffer) when the model rejects the value.
+    fn commit_editor_focus(&mut self, now: f64) -> bool {
+        let Some(focus) = self.editor_focus.clone() else {
+            return true;
+        };
+        if self.editor_edit == self.editor_orig {
+            self.editor_focus = None;
+            self.editor_edit.clear();
+            self.editor_orig.clear();
+            self.editor_sel_anchor = None;
+            self.editor_scroll_x = 0.0;
+            return true;
+        }
+        let object = self.editor_object.clone();
+        let text = self.editor_edit.clone();
+        let before = self.project.as_ref().map(|p| p.model.clone());
+        let result = match (&focus, self.project.as_mut()) {
+            (EditorFocus::Main(key), Some(project)) => {
+                obj_editor::set_main_field_by_key(project, &object, key, &text)
+            }
+            (EditorFocus::Tab { tab, field }, Some(project)) => {
+                obj_editor::set_tab_field(project, &object, *tab, field, &text)
+            }
+            (_, None) => Err("Нет открытого проекта".to_string()),
+        };
+        match result {
+            Ok(()) => {
+                if let EditorFocus::Main(key) = &focus {
+                    if key == "name" {
+                        self.editor_object = text.trim().to_string();
+                        self.designer_sel = format!("obj:{}", self.editor_object);
+                    }
+                }
+                self.record_undo_snapshot(before);
+                self.refresh_project_view();
+                self.editor_focus = None;
+                self.editor_edit.clear();
+                self.editor_orig.clear();
+                self.editor_sel_anchor = None;
+                self.editor_scroll_x = 0.0;
+                self.tree_cache_sig = 0;
+                self.notify("Изменения применены", now);
+                true
+            }
+            Err(e) => {
+                self.notify(e, now);
+                false
+            }
+        }
+    }
+
+    fn editor_transition(&mut self, tab: ObjTabId) {
+        let page = self
+            .project
+            .as_ref()
+            .and_then(|p| obj_editor::tabs_for(p, &self.editor_object).iter().position(|t| t.id == tab))
+            .unwrap_or(0);
+        if page != self.editor_page {
+            self.editor_page = page;
+            self.editor_scroll = 0.0;
+            self.editor_sel = None;
+        }
+    }
+
+    /// «Действия» menu of the object-editor window: delete the edited object.
+    fn run_editor_menu_item(&mut self, item: EditorMenuItem, now: f64) {
+        self.editor_actions_menu = false;
+        match item {
+            EditorMenuItem::CloseWindow => {
+                if self.try_commit_focus(now) {
+                    self.close_object_editor();
+                }
+            }
+            EditorMenuItem::DeleteObject => {
+                if !self.try_commit_focus(now) {
+                    return;
+                }
+                self.designer_sel = format!("obj:{}", self.editor_object);
+                self.request_delete_designer_object(now);
+            }
+        }
+    }
+
+    fn run_editor_add(&mut self, action: EditorAddAction, now: f64) {
+        let object = self.editor_object.clone();
+        if self.project.is_none() {
+            self.notify("Нет открытого проекта", now);
+            return;
+        }
+        let before = self.project.as_ref().map(|p| p.model.clone());
+        let result = {
+            let project = self.project.as_mut().unwrap();
+            match action {
+                EditorAddAction::Attribute => {
+                    let taken = editor_section_names(project, &object, ObjTabId::Data, "Реквизиты");
+                    let name = unique_name("Реквизит", &taken);
+                    obj_editor::add_attribute(
+                        project,
+                        &object,
+                        AttrDef::new(&name, &name, DType::String),
+                    )
+                }
+                EditorAddAction::TabularSection => {
+                    let taken =
+                        editor_section_names(project, &object, ObjTabId::Data, "Табличные части");
+                    let name = unique_name("ТабличнаяЧасть", &taken);
+                    obj_editor::add_tabular_section(
+                        project,
+                        &object,
+                        TabularDef::new(&name, &name),
+                    )
+                }
+                EditorAddAction::TabularAttribute(section) => {
+                    let title = format!("Реквизиты табличной части «{}»", section);
+                    let taken = editor_section_names(project, &object, ObjTabId::Data, &title);
+                    let name = unique_name("Реквизит", &taken);
+                    obj_editor::add_tabular_attribute(
+                        project,
+                        &object,
+                        &section,
+                        AttrDef::new(&name, &name, DType::String),
+                    )
+                }
+                EditorAddAction::Form => {
+                    let taken = editor_section_names(project, &object, ObjTabId::Forms, "Формы");
+                    let name = unique_name("Форма", &taken);
+                    obj_editor::add_form(project, &object, &name, &name, DFormKind::Item)
+                }
+                EditorAddAction::Dimension => {
+                    let taken =
+                        editor_section_names(project, &object, ObjTabId::Data, "Измерения");
+                    let name = unique_name("Измерение", &taken);
+                    obj_editor::add_dimension(
+                        project,
+                        &object,
+                        AttrDef::new(&name, &name, DType::String),
+                    )
+                }
+                EditorAddAction::Resource => {
+                    let taken = editor_section_names(project, &object, ObjTabId::Data, "Ресурсы");
+                    let name = unique_name("Ресурс", &taken);
+                    obj_editor::add_resource(
+                        project,
+                        &object,
+                        AttrDef::new(&name, &name, DType::String),
+                    )
+                }
+            }
+        };
+        match result {
+            Ok(()) => {
+                self.record_undo_snapshot(before);
+                self.refresh_project_view();
+                self.tree_cache_sig = 0;
+                self.editor_sel = None;
+                self.notify("Добавлено", now);
+            }
+            Err(e) => self.notify(e, now),
+        }
+    }
+
+    fn run_editor_remove(&mut self, action: EditorRemoveAction, now: f64) {
+        let object = self.editor_object.clone();
+        if self.project.is_none() {
+            self.notify("Нет открытого проекта", now);
+            return;
+        }
+        let before = self.project.as_ref().map(|p| p.model.clone());
+        let result = {
+            let project = self.project.as_mut().unwrap();
+            match action {
+                EditorRemoveAction::Attribute(name) => {
+                    obj_editor::remove_attribute(project, &object, &name)
+                }
+                EditorRemoveAction::TabularSection(name) => {
+                    obj_editor::remove_tabular_section(project, &object, &name)
+                }
+                EditorRemoveAction::TabularAttribute(section, name) => {
+                    obj_editor::remove_tabular_attribute(project, &object, &section, &name)
+                }
+                EditorRemoveAction::Form(name) => obj_editor::remove_form(project, &object, &name),
+                EditorRemoveAction::Dimension(name) => {
+                    obj_editor::remove_dimension(project, &object, &name)
+                }
+                EditorRemoveAction::Resource(name) => {
+                    obj_editor::remove_resource(project, &object, &name)
+                }
+            }
+        };
+        match result {
+            Ok(()) => {
+                self.record_undo_snapshot(before);
+                self.refresh_project_view();
+                self.tree_cache_sig = 0;
+                self.editor_sel = None;
+                self.editor_actions_menu = false;
+                self.notify("Удалено", now);
+            }
+            Err(e) => self.notify(e, now),
         }
     }
 
@@ -6497,15 +7366,18 @@ impl App {
                 if self.designer_focus.is_some() {
                     self.designer_clipboard = self.designer_edit.clone();
                     self.notify("Скопировано в буфер обмена", now);
-                } else if let Some(row) = self
-                    .designer_rows()
-                    .into_iter()
-                    .find(|r| r.key == self.designer_sel)
-                {
-                    self.designer_clipboard = row.label;
-                    self.notify("Имя элемента скопировано в буфер обмена", now);
                 } else {
-                    self.notify("Нечего копировать", now);
+                    let label = self
+                        .designer_rows_cached()
+                        .iter()
+                        .find(|r| r.key == self.designer_sel)
+                        .map(|r| r.label.clone());
+                    if let Some(label) = label {
+                        self.designer_clipboard = label;
+                        self.notify("Имя элемента скопировано в буфер обмена", now);
+                    } else {
+                        self.notify("Нечего копировать", now);
+                    }
                 }
             }
             BarAction::Paste => {
@@ -7341,6 +8213,223 @@ impl App {
             }
             return;
         }
+        // Object-editor «Действия» menu is modal for the keyboard: Esc closes.
+        if self.editor_actions_menu {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.editor_actions_menu = false;
+            }
+            return;
+        }
+        // Inline field of the object-editor window: typing edits its buffer,
+        // Enter (Ctrl+Enter for «Пояснение») commits into the project model,
+        // Esc cancels, Ctrl+S commits and saves the project.
+        if self.editor_focus.is_some() && self.path_dialog.is_none() {
+            let multiline = matches!(
+                self.editor_focus,
+                Some(EditorFocus::Main(ref k)) if k == "explanation"
+            );
+            let mut ops: Vec<EdKeyOp> = Vec::new();
+            let mut esc = false;
+            let mut enter = false;
+            let mut save = false;
+            ctx.input(|i| {
+                for ev in &i.events {
+                    match ev {
+                        egui::Event::Text(t) => {
+                            let s: String = if multiline {
+                                t.replace("\r\n", "\n")
+                                    .replace('\r', "\n")
+                                    .chars()
+                                    .filter(|c| *c == '\n' || !c.is_control())
+                                    .collect()
+                            } else {
+                                t.chars().filter(|c| !c.is_control()).collect()
+                            };
+                            if !s.is_empty() {
+                                ops.push(EdKeyOp::Text(s));
+                            }
+                        }
+                        egui::Event::Paste(t) => {
+                            let s: String = if multiline {
+                                t.replace("\r\n", "\n")
+                                    .replace('\r', "\n")
+                                    .chars()
+                                    .filter(|c| *c == '\n' || !c.is_control())
+                                    .collect()
+                            } else {
+                                t.chars().filter(|c| !c.is_control()).collect()
+                            };
+                            if !s.is_empty() {
+                                ops.push(EdKeyOp::Paste(s));
+                            }
+                        }
+                        egui::Event::Key {
+                            key,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } => match key {
+                            egui::Key::Backspace => ops.push(EdKeyOp::Backspace),
+                            egui::Key::Delete => ops.push(EdKeyOp::Delete),
+                            egui::Key::Enter => {
+                                if multiline && !modifiers.command {
+                                    ops.push(EdKeyOp::Newline);
+                                } else {
+                                    enter = true;
+                                }
+                            }
+                            egui::Key::Escape => esc = true,
+                            egui::Key::ArrowLeft => ops.push(EdKeyOp::Left(modifiers.shift)),
+                            egui::Key::ArrowRight => ops.push(EdKeyOp::Right(modifiers.shift)),
+                            egui::Key::Home => ops.push(EdKeyOp::Home(modifiers.shift)),
+                            egui::Key::End => ops.push(EdKeyOp::End(modifiers.shift)),
+                            egui::Key::A if modifiers.command => ops.push(EdKeyOp::SelectAll),
+                            egui::Key::C if modifiers.command => ops.push(EdKeyOp::Copy),
+                            egui::Key::X if modifiers.command => ops.push(EdKeyOp::Cut),
+                            egui::Key::S if modifiers.command => save = true,
+                            _ => {}
+                        },
+                        _ => {}
+                    }
+                }
+            });
+            if esc {
+                self.editor_focus = None;
+                self.editor_edit.clear();
+                self.editor_orig.clear();
+                self.editor_sel_anchor = None;
+                self.editor_scroll_x = 0.0;
+                return;
+            }
+            let mut chars: Vec<char> = self.editor_edit.chars().collect();
+            let mut caret = self.editor_caret.min(chars.len());
+            let mut anchor = self.editor_sel_anchor.map(|a| a.min(chars.len()));
+            let mut changed = false;
+            let mut copied: Option<String> = None;
+            for op in ops {
+                match op {
+                    EdKeyOp::Text(s) | EdKeyOp::Paste(s) => {
+                        ed_insert(&mut chars, &mut caret, &mut anchor, &s);
+                        changed = true;
+                    }
+                    EdKeyOp::Backspace => {
+                        if !ed_delete_selection(&mut chars, &mut caret, &mut anchor) && caret > 0 {
+                            caret -= 1;
+                            chars.remove(caret);
+                        }
+                        changed = true;
+                    }
+                    EdKeyOp::Delete => {
+                        if !ed_delete_selection(&mut chars, &mut caret, &mut anchor)
+                            && caret < chars.len()
+                        {
+                            chars.remove(caret);
+                        }
+                        changed = true;
+                    }
+                    EdKeyOp::Left(shift) => {
+                        let old = caret;
+                        if shift {
+                            if caret > 0 {
+                                caret -= 1;
+                            }
+                            anchor = Some(anchor.unwrap_or(old));
+                            if anchor == Some(caret) {
+                                anchor = None;
+                            }
+                        } else if let Some((a, _)) = ed_selection(caret, anchor) {
+                            caret = a;
+                            anchor = None;
+                        } else {
+                            if caret > 0 {
+                                caret -= 1;
+                            }
+                            anchor = None;
+                        }
+                    }
+                    EdKeyOp::Right(shift) => {
+                        let old = caret;
+                        if shift {
+                            if caret < chars.len() {
+                                caret += 1;
+                            }
+                            anchor = Some(anchor.unwrap_or(old));
+                            if anchor == Some(caret) {
+                                anchor = None;
+                            }
+                        } else if let Some((_, b)) = ed_selection(caret, anchor) {
+                            caret = b;
+                            anchor = None;
+                        } else {
+                            if caret < chars.len() {
+                                caret += 1;
+                            }
+                            anchor = None;
+                        }
+                    }
+                    EdKeyOp::Home(shift) => {
+                        let old = caret;
+                        caret = 0;
+                        if shift {
+                            anchor = Some(anchor.unwrap_or(old));
+                            if anchor == Some(caret) {
+                                anchor = None;
+                            }
+                        } else {
+                            anchor = None;
+                        }
+                    }
+                    EdKeyOp::End(shift) => {
+                        let old = caret;
+                        caret = chars.len();
+                        if shift {
+                            anchor = Some(anchor.unwrap_or(old));
+                            if anchor == Some(caret) {
+                                anchor = None;
+                            }
+                        } else {
+                            anchor = None;
+                        }
+                    }
+                    EdKeyOp::SelectAll => {
+                        anchor = if chars.is_empty() { None } else { Some(0) };
+                        caret = chars.len();
+                    }
+                    EdKeyOp::Copy => {
+                        if let Some((a, b)) = ed_selection(caret, anchor) {
+                            copied = Some(chars[a..b].iter().collect());
+                        }
+                    }
+                    EdKeyOp::Cut => {
+                        if let Some((a, b)) = ed_selection(caret, anchor) {
+                            copied = Some(chars[a..b].iter().collect());
+                            chars.drain(a..b);
+                            caret = a;
+                            anchor = None;
+                            changed = true;
+                        }
+                    }
+                    EdKeyOp::Newline => {
+                        ed_insert(&mut chars, &mut caret, &mut anchor, "\n");
+                        changed = true;
+                    }
+                }
+            }
+            if let Some(text) = copied {
+                ctx.copy_text(text);
+            }
+            if changed {
+                self.editor_edit = chars.into_iter().collect();
+            }
+            self.editor_caret = caret;
+            self.editor_sel_anchor = anchor;
+            if enter {
+                let _ = self.commit_editor_focus(now);
+            } else if save && self.commit_editor_focus(now) {
+                self.do_file_action(FileAction::Save, now);
+            }
+            return;
+        }
         // Search box of the configurator (toolbar combo / tree panel field) is
         // an ordinary editable field: typing filters the tree live.
         if self.designer_search_focus && self.designer_focus.is_none() && self.path_dialog.is_none() {
@@ -7412,6 +8501,7 @@ impl App {
         let mut redo_key = false;
         let mut run_enterprise = false;
         let mut help_key = false;
+        let mut open_selected = false;
         ctx.input(|i| {
             for ev in &i.events {
                 match ev {
@@ -7457,6 +8547,11 @@ impl App {
                             edit_commit = true;
                         }
                     }
+                    egui::Event::Key {
+                        key: egui::Key::Enter,
+                        pressed: true,
+                        ..
+                    } if !editing && !dialog_open => open_selected = true,
                     egui::Event::Key {
                         key: egui::Key::Escape,
                         pressed: true,
@@ -7564,10 +8659,798 @@ impl App {
             if help_key {
                 self.designer_help = true;
             }
+            if open_selected {
+                let key = self.designer_sel.clone();
+                if key != "root" && !key.starts_with("folder:") {
+                    self.open_editor_for_key(&key);
+                }
+            }
             if run_enterprise && self.path_dialog.is_none() && self.designer_delete.is_none() {
                 self.launch_enterprise(now);
             }
         }
+    }
+
+    /// Object-editing child window of the configurator (real 1C
+    /// "Справочник Номенклатура" look): title bar, left vertical page list,
+    /// page content and the bottom command bar. Painted over the workspace.
+    fn draw_object_editor(
+        &mut self,
+        p: &egui::Painter,
+        work_rect: egui::Rect,
+        ctx: &egui::Context,
+        pointer: Option<egui::Pos2>,
+        now: f64,
+    ) -> EditorHit {
+        let mut hit = EditorHit::default();
+        if !self.editor_open {
+            return hit;
+        }
+        let object = self.editor_object.clone();
+        let (info, tabs, main_fields, content, can_delete) = {
+            let Some(project) = self.project.as_ref() else {
+                self.editor_open = false;
+                return hit;
+            };
+            let Some(info) = obj_editor::object_info(project, &object) else {
+                self.close_object_editor();
+                return hit;
+            };
+            let tabs = obj_editor::tabs_for(project, &object);
+            if tabs.is_empty() {
+                self.close_object_editor();
+                return hit;
+            }
+            let page = self.editor_page.min(tabs.len() - 1);
+            self.editor_page = page;
+            let tab_id = tabs[page].id;
+            let main_fields = if tab_id == ObjTabId::Main {
+                obj_editor::main_fields(project, &object)
+            } else {
+                Vec::new()
+            };
+            let content = if tab_id == ObjTabId::Main {
+                None
+            } else {
+                Some(obj_editor::tab_content(project, &object, tab_id))
+            };
+            let can_delete = selected_object(&project.model, &format!("obj:{}", object)).is_some();
+            (info, tabs, main_fields, content, can_delete)
+        };
+        let page_tab = tabs[self.editor_page];
+        let main_page = page_tab.id == ObjTabId::Main;
+
+        // ---- floating child window: drag by title, resize by edges --------
+        let title_h = 24.0f32;
+        let btn_w = 22.0f32;
+        if !self.editor_maximized && self.editor_size.is_none() {
+            // Freeze the default floating size on first paint so resizing the
+            // main window does not reflow the editor content every frame.
+            let avail = work_rect.shrink(6.0);
+            self.editor_size = Some((
+                612.0f32.min(avail.width().max(1.0)),
+                625.0f32.min(avail.height().max(1.0)),
+            ));
+        }
+        let mut rect = object_editor_window_rect(
+            work_rect,
+            self.editor_maximized,
+            self.editor_pos,
+            self.editor_size,
+        );
+        if let Some(pt) = pointer {
+            if !self.editor_maximized {
+                if let Some(dir) = resize_dir_at(rect, pt, 5.0) {
+                    ctx.set_cursor_icon(resize_cursor(dir));
+                }
+            }
+        }
+        let pressed = ctx.input(|i| i.pointer.primary_pressed());
+        let down = ctx.input(|i| i.pointer.primary_down());
+        let dbl = ctx.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
+        let avail = work_rect.shrink(6.0);
+        if pressed {
+            if let Some(pt) = pointer {
+                if rect.contains(pt) {
+                    let over_buttons = pt.y < rect.top() + title_h
+                        && pt.x >= rect.right() - 2.0 - btn_w * 3.0;
+                    let dir = if self.editor_maximized || over_buttons {
+                        None
+                    } else {
+                        resize_dir_at(rect, pt, 5.0)
+                    };
+                    if let Some(d) = dir {
+                        self.editor_resize = Some((
+                            d,
+                            (rect.width(), rect.height()),
+                            egui::vec2(rect.left() - avail.left(), rect.top() - avail.top()),
+                            pt,
+                        ));
+                        self.editor_drag = None;
+                    } else if !self.editor_maximized
+                        && pt.y >= rect.top()
+                        && pt.y < rect.top() + title_h
+                        && !over_buttons
+                    {
+                        if dbl {
+                            self.editor_maximized = true;
+                            self.editor_drag = None;
+                        } else {
+                            self.editor_drag = Some(pt - rect.min);
+                            self.editor_resize = None;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(off) = self.editor_drag {
+            if down {
+                if let Some(pt) = pointer {
+                    let nx = (pt.x - off.x).clamp(avail.left(), (avail.right() - rect.width()).max(avail.left()));
+                    let ny = (pt.y - off.y).clamp(avail.top(), (avail.bottom() - rect.height()).max(avail.top()));
+                    self.editor_pos = Some((nx - avail.left(), ny - avail.top()));
+                    rect = egui::Rect::from_min_size(egui::pos2(nx, ny), rect.size());
+                }
+            } else {
+                self.editor_drag = None;
+            }
+        }
+        if let Some((dir, (sw, sh), start_pos, start_pt)) = self.editor_resize {
+            if down {
+                if let Some(pt) = pointer {
+                    use egui::ResizeDirection as RD;
+                    let dx = pt.x - start_pt.x;
+                    let dy = pt.y - start_pt.y;
+                    let min_w = 520.0f32.min(avail.width());
+                    let min_h = 430.0f32.min(avail.height());
+                    let mut w = sw;
+                    let mut h = sh;
+                    let mut px = avail.left() + start_pos.x;
+                    let mut py = avail.top() + start_pos.y;
+                    match dir {
+                        RD::East | RD::NorthEast | RD::SouthEast => {
+                            w = (sw + dx).clamp(min_w, (avail.right() - px).max(min_w));
+                        }
+                        RD::West | RD::NorthWest | RD::SouthWest => {
+                            let d = dx.clamp(avail.left() - px, sw - min_w);
+                            w = sw - d;
+                            px += d;
+                        }
+                        _ => {}
+                    }
+                    match dir {
+                        RD::South | RD::SouthEast | RD::SouthWest => {
+                            h = (sh + dy).clamp(min_h, (avail.bottom() - py).max(min_h));
+                        }
+                        RD::North | RD::NorthEast | RD::NorthWest => {
+                            let d = dy.clamp(avail.top() - py, sh - min_h);
+                            h = sh - d;
+                            py += d;
+                        }
+                        _ => {}
+                    }
+                    w = w.min(avail.right() - px).max(min_w.min(avail.width()));
+                    h = h.min(avail.bottom() - py).max(min_h.min(avail.height()));
+                    self.editor_size = Some((w, h));
+                    self.editor_pos = Some((px - avail.left(), py - avail.top()));
+                    rect = egui::Rect::from_min_size(egui::pos2(px, py), egui::vec2(w, h));
+                }
+            } else {
+                self.editor_resize = None;
+            }
+        }
+        hit.rect = rect;
+
+        // ---- window frame and title bar --------------------------------------
+        p.rect_filled(rect, 0.0, ED_TITLE);
+        let inner_frame = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 2.0, rect.top() + title_h),
+            egui::pos2(rect.right() - 2.0, rect.bottom() - 2.0),
+        );
+        p.rect_filled(inner_frame, 0.0, ED_DARK);
+        let client = inner_frame.shrink(1.0);
+        p.rect_filled(client, 0.0, ED_BG);
+        hit.title_rect = egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), title_h));
+        draw_ed_object_icon(p, rect.left() + 9.0, rect.top() + 5.0, &info.kind);
+        text(p, rect.left() + 29.0, rect.top() + 4.0, &info.window_title, 13.0, egui::Color32::BLACK);
+        let bx = rect.right() - 2.0 - 3.0 * btn_w;
+        hit.min_btn = egui::Rect::from_min_size(egui::pos2(bx, rect.top()), egui::vec2(btn_w, title_h));
+        hit.max_btn = egui::Rect::from_min_size(egui::pos2(bx + btn_w, rect.top()), egui::vec2(btn_w, title_h));
+        hit.close_btn = egui::Rect::from_min_size(egui::pos2(bx + 2.0 * btn_w, rect.top()), egui::vec2(btn_w, title_h));
+        for (r, g) in [(&hit.min_btn, "−"), (&hit.max_btn, "□"), (&hit.close_btn, "✕")] {
+            let is_close = *r == hit.close_btn;
+            let hovered = pointer.map(|pt| r.contains(pt)).unwrap_or(false);
+            if hovered {
+                p.rect_filled(
+                    *r,
+                    0.0,
+                    if is_close {
+                        egui::Color32::from_rgb(0xE8, 0x11, 0x23)
+                    } else {
+                        egui::Color32::from_rgb(0xC6, 0xDA, 0xF2)
+                    },
+                );
+            }
+            let color = if hovered && is_close {
+                egui::Color32::WHITE
+            } else {
+                egui::Color32::BLACK
+            };
+            p.text(
+                r.center(),
+                egui::Align2::CENTER_CENTER,
+                g,
+                egui::FontId::proportional(13.0),
+                color,
+            );
+        }
+
+        // ---- inner tabbed frame ---------------------------------------------
+        let frame = egui::Rect::from_min_max(
+            egui::pos2(client.left() + 5.0, client.top() + 5.0),
+            egui::pos2(client.right() - 8.0, client.bottom() - 30.0),
+        );
+        p.rect_filled(frame, 0.0, ED_BG);
+        p.rect_stroke(
+            frame,
+            0.0,
+            egui::Stroke::new(1.0, ED_BORDER),
+            egui::StrokeKind::Inside,
+        );
+
+        // Left vertical page list: the selected tab blends into the content
+        // pane (same cream), the others are olive buttons with 26px pitch.
+        let tab_w = 196.0f32.min((frame.width() - 220.0).max(150.0));
+        let content_left = frame.left() + 1.0 + tab_w;
+        for (i, tab) in tabs.iter().enumerate() {
+            let selected = i == self.editor_page;
+            let row_y = if i == 0 {
+                frame.top() + 1.0
+            } else {
+                frame.top() + 26.0 + (i as f32 - 1.0) * 26.0
+            };
+            let row_h = if selected { 25.0 } else { 26.0 };
+            if row_y + row_h > frame.bottom() - 1.0 {
+                break;
+            }
+            let row = egui::Rect::from_min_size(
+                egui::pos2(frame.left() + 1.0, row_y),
+                egui::vec2(tab_w - 1.0, row_h),
+            );
+            if selected {
+                p.rect_filled(
+                    egui::Rect::from_min_size(row.min, egui::vec2(tab_w, row_h)),
+                    0.0,
+                    ED_BG,
+                );
+                p.line_segment([row.left_top(), row.left_bottom()], egui::Stroke::new(1.0, ED_BORDER));
+                p.line_segment(
+                    [
+                        egui::pos2(row.left(), row.top()),
+                        egui::pos2(row.right() + 1.0, row.top()),
+                    ],
+                    egui::Stroke::new(1.0, ED_BORDER),
+                );
+                p.line_segment(
+                    [
+                        egui::pos2(row.left(), row.bottom() - 0.5),
+                        egui::pos2(row.right() + 1.0, row.bottom() - 0.5),
+                    ],
+                    egui::Stroke::new(1.0, ED_BORDER),
+                );
+                let tri = [
+                    egui::pos2(row.left() + 8.0, row.top() + 8.0),
+                    egui::pos2(row.left() + 8.0, row.top() + 16.0),
+                    egui::pos2(row.left() + 14.0, row.top() + 12.0),
+                ];
+                p.add(egui::Shape::convex_polygon(
+                    tri.to_vec(),
+                    egui::Color32::BLACK,
+                    egui::Stroke::NONE,
+                ));
+            } else {
+                let hovered = pointer.map(|pt| row.contains(pt)).unwrap_or(false);
+                p.rect_filled(row, 0.0, if hovered { egui::Color32::from_rgb(0xF1, 0xED, 0xD6) } else { ED_TAB });
+                p.rect_stroke(
+                    row,
+                    0.0,
+                    egui::Stroke::new(1.0, ED_BORDER),
+                    egui::StrokeKind::Inside,
+                );
+                p.line_segment(
+                    [
+                        egui::pos2(row.left() + 1.0, row.bottom() - 1.0),
+                        egui::pos2(row.right() - 1.0, row.bottom() - 1.0),
+                    ],
+                    egui::Stroke::new(1.0, ED_TAB_LINE),
+                );
+            }
+            text(p, row.left() + 22.0, row.top() + 5.0, tab.title, 13.0, egui::Color32::BLACK);
+            hit.tabs.push((row, i));
+        }
+
+        let pane = egui::Rect::from_min_max(
+            egui::pos2(content_left, frame.top() + 1.0),
+            egui::pos2(frame.right() - 1.0, frame.bottom() - 1.0),
+        );
+        hit.pane = pane;
+
+        // ---- page content ----------------------------------------------------
+        if main_page {
+            // Measured against the live 1C «Справочник Номенклатура» window:
+            // label x = pane+24, input x = pane+129, input width to frame-8.
+            let base = frame.top();
+            let label_x = pane.left() + 24.0;
+            let input_x = pane.left() + 129.0;
+            let input_w = (frame.right() - 8.0 - input_x).max(120.0);
+            let tops = [11.0f32, 46.0, 81.0, 166.0, 221.0, 271.0, 321.0];
+            for (i, field) in main_fields.iter().enumerate() {
+                let multiline = field.multiline;
+                let top = if multiline {
+                    base + 356.0
+                } else {
+                    base + tops.get(i).copied().unwrap_or(356.0)
+                };
+                let h = if multiline { 85.0 } else { 24.0 };
+                let input = egui::Rect::from_min_size(egui::pos2(input_x, top), egui::vec2(input_w, h));
+                let label = format!("{}:", field.label);
+                let ly = if i <= 2 { input.top() + 4.0 } else { input.top() - 20.0 };
+                text(p, label_x, ly, &label, 13.0, egui::Color32::BLACK);
+                p.rect_filled(input, 0.0, egui::Color32::WHITE);
+                p.rect_stroke(
+                    input,
+                    0.0,
+                    egui::Stroke::new(1.0, if field.editable { ED_BORDER } else { egui::Color32::from_rgb(0xC9, 0xC4, 0xAD) }),
+                    egui::StrokeKind::Inside,
+                );
+                let focus = EditorFocus::Main(field.key.to_string());
+                let focused = self.editor_focus.as_ref() == Some(&focus);
+                let shown: &str = if focused {
+                    self.editor_edit.as_str()
+                } else {
+                    field.value.as_str()
+                };
+                let inner = input.shrink(2.0);
+                let cp = p.with_clip_rect(inner);
+                if multiline {
+                    for (li, line) in shown.split('\n').enumerate() {
+                        let ly2 = inner.top() + 2.0 + li as f32 * 17.0;
+                        text(&cp, inner.left() + 2.0, ly2, line, 13.0, egui::Color32::BLACK);
+                    }
+                    if focused {
+                        let lines: Vec<&str> = shown.split('\n').collect();
+                        let last = lines.last().copied().unwrap_or("");
+                        let w = p
+                            .layout_no_wrap(last.to_string(), egui::FontId::proportional(13.0), egui::Color32::BLACK)
+                            .size()
+                            .x;
+                        let lx = inner.left() + 2.0 + w;
+                        let ly2 = inner.top() + 2.0 + lines.len().saturating_sub(1) as f32 * 17.0;
+                        p.line_segment(
+                            [egui::pos2(lx + 1.0, ly2), egui::pos2(lx + 1.0, ly2 + 15.0)],
+                            egui::Stroke::new(1.0, egui::Color32::BLACK),
+                        );
+                    }
+                } else {
+                    let caret = if focused { self.editor_caret } else { 0 };
+                    let anchor = if focused { self.editor_sel_anchor } else { None };
+                    draw_ed_text_line(
+                        p,
+                        inner,
+                        shown,
+                        focused,
+                        caret,
+                        anchor,
+                        &mut self.editor_scroll_x,
+                    );
+                }
+                hit.fields.push((
+                    input,
+                    focus,
+                    field.value.clone(),
+                    field.editable,
+                    field.note.unwrap_or("").to_string(),
+                ));
+            }
+        } else if let Some(content) = &content {
+            let has = |a: ObjAction| content.actions.contains(&a);
+            let mut toolbar: Vec<(EditorAddAction, String)> = Vec::new();
+            match page_tab.id {
+                ObjTabId::Data => {
+                    if has(ObjAction::AddAttribute) {
+                        toolbar.push((EditorAddAction::Attribute, "Добавить реквизит".into()));
+                    }
+                    if has(ObjAction::AddTabularSection) {
+                        toolbar.push((EditorAddAction::TabularSection, "Добавить табличную часть".into()));
+                    }
+                    if has(ObjAction::AddDimension) {
+                        toolbar.push((EditorAddAction::Dimension, "Добавить измерение".into()));
+                    }
+                    if has(ObjAction::AddResource) {
+                        toolbar.push((EditorAddAction::Resource, "Добавить ресурс".into()));
+                    }
+                }
+                ObjTabId::Forms => {
+                    if has(ObjAction::AddForm) {
+                        toolbar.push((EditorAddAction::Form, "Добавить".into()));
+                    }
+                }
+                _ => {}
+            }
+            let toolbar_h = if toolbar.is_empty() { 0.0 } else { 32.0 };
+            let mut total_h = 10.0 + toolbar_h;
+            for sec in &content.sections {
+                total_h += 22.0;
+                if !sec.columns.is_empty() {
+                    total_h += 22.0 + sec.rows.len().max(1) as f32 * 22.0;
+                } else {
+                    total_h += sec.fields.len() as f32 * 30.0;
+                }
+                total_h += 10.0;
+            }
+            if let Some(pt) = pointer {
+                if pane.contains(pt) {
+                    let dy = ctx.input(|i| i.smooth_scroll_delta.y);
+                    if dy != 0.0 {
+                        self.editor_scroll -= dy;
+                    }
+                }
+            }
+            let scroll_max = (total_h - (pane.height() - 4.0)).max(0.0);
+            self.editor_scroll = self.editor_scroll.clamp(0.0, scroll_max);
+            let cp = p.with_clip_rect(pane);
+            let left = pane.left() + 16.0;
+            let right = pane.right() - 12.0;
+            let mut y = pane.top() + 8.0 - self.editor_scroll;
+            if !toolbar.is_empty() {
+                let mut bx = left;
+                for (action, label) in &toolbar {
+                    let w = (label.chars().count() as f32 * 7.2 + 22.0).max(70.0);
+                    let r = egui::Rect::from_min_size(egui::pos2(bx, y), egui::vec2(w, 22.0));
+                    if r.bottom() > pane.top() && r.top() < pane.bottom() {
+                        draw_ed_button(&cp, r, label, true, false, false, pointer);
+                        hit.add_buttons.push((r, action.clone()));
+                    }
+                    bx += w + 8.0;
+                }
+                y += toolbar_h;
+            }
+            if content.sections.is_empty() {
+                text(
+                    &cp,
+                    left,
+                    (pane.top() + 16.0).max(y),
+                    "Нет данных: раздел не загружен в модель конфигурации.",
+                    13.0,
+                    egui::Color32::from_rgb(0x80, 0x7C, 0x68),
+                );
+            }
+            for (si, sec) in content.sections.iter().enumerate() {
+                if y + 22.0 > pane.top() && y < pane.bottom() {
+                    text(&cp, left, y + 2.0, &sec.title, 13.0, egui::Color32::from_rgb(0x33, 0x30, 0x20));
+                }
+                y += 22.0;
+                if !sec.columns.is_empty() {
+                    let allow_remove = match (page_tab.id, sec.title.as_str()) {
+                        (ObjTabId::Data, "Реквизиты") => has(ObjAction::RemoveAttribute),
+                        (ObjTabId::Data, "Табличные части") => has(ObjAction::RemoveTabularSection),
+                        (ObjTabId::Data, t) if t.starts_with("Реквизиты табличной части «") => {
+                            has(ObjAction::RemoveTabularAttribute)
+                        }
+                        (ObjTabId::Data, "Измерения") => has(ObjAction::RemoveDimension),
+                        (ObjTabId::Data, "Ресурсы") => has(ObjAction::RemoveResource),
+                        (ObjTabId::Forms, "Формы") => has(ObjAction::RemoveForm),
+                        _ => false,
+                    };
+                    let has_rm = allow_remove && sec.rows.iter().any(|r| r.editable);
+                    let table_w = (right - left).max(100.0);
+                    let usable = table_w - if has_rm { 26.0 } else { 0.0 };
+                    let n = sec.columns.len().max(1);
+                    let col_widths: Vec<f32> = match n {
+                        1 => vec![usable],
+                        2 => vec![usable * 0.55, usable * 0.45],
+                        3 => vec![usable * 0.42, usable * 0.28, usable * 0.30],
+                        4 => vec![usable * 0.27, usable * 0.21, usable * 0.28, usable * 0.24],
+                        _ => vec![usable / n as f32; n],
+                    };
+                    if y + 22.0 > pane.top() && y < pane.bottom() {
+                        let hdr = egui::Rect::from_min_size(egui::pos2(left, y), egui::vec2(table_w, 22.0));
+                        cp.rect_filled(hdr, 0.0, egui::Color32::from_rgb(0xF0, 0xED, 0xD9));
+                        let mut cx = left;
+                        for (ci, col) in sec.columns.iter().enumerate() {
+                            let cw = col_widths.get(ci).copied().unwrap_or(60.0);
+                            text(&cp, cx + 4.0, y + 3.0, col, 12.0, egui::Color32::from_rgb(0x4D, 0x4A, 0x3A));
+                            cx += cw;
+                        }
+                        cp.line_segment(
+                            [egui::pos2(left, y + 21.5), egui::pos2(left + table_w, y + 21.5)],
+                            egui::Stroke::new(1.0, ED_BORDER),
+                        );
+                    }
+                    y += 22.0;
+                    if sec.rows.is_empty() {
+                        if y + 20.0 > pane.top() && y < pane.bottom() {
+                            text(
+                                &cp,
+                                left + 4.0,
+                                y + 3.0,
+                                "(нет записей)",
+                                12.0,
+                                egui::Color32::from_rgb(0x8A, 0x86, 0x70),
+                            );
+                        }
+                        y += 22.0;
+                    }
+                    for (ri, row) in sec.rows.iter().enumerate() {
+                        let row_rect = egui::Rect::from_min_size(egui::pos2(left, y), egui::vec2(table_w, 22.0));
+                        if y + 22.0 >= pane.top() && y <= pane.bottom() {
+                            let selected = self.editor_sel == Some((si, ri));
+                            if selected {
+                                cp.rect_filled(row_rect, 0.0, ED_SEL);
+                            }
+                            let mut cx = left;
+                            let fg = if selected { egui::Color32::WHITE } else { egui::Color32::BLACK };
+                            for (ci, cell) in row.cells.iter().enumerate() {
+                                let cw = col_widths.get(ci).copied().unwrap_or(60.0);
+                                let cell_rect = egui::Rect::from_min_size(egui::pos2(cx, y), egui::vec2((cw - 2.0).max(4.0), 22.0));
+                                let ccp = cp.with_clip_rect(cell_rect);
+                                text(&ccp, cx + 4.0, y + 3.0, cell, 13.0, fg);
+                                cx += cw;
+                            }
+                            cp.line_segment(
+                                [egui::pos2(left, y + 21.5), egui::pos2(left + table_w, y + 21.5)],
+                                egui::Stroke::new(1.0, egui::Color32::from_rgb(0xE3, 0xDE, 0xC6)),
+                            );
+                            if allow_remove {
+                                if let Some(rm) = editor_row_remove_action(page_tab.id, &sec.title, row) {
+                                    let rb = egui::Rect::from_min_size(egui::pos2(right - 20.0, y + 2.0), egui::vec2(18.0, 18.0));
+                                    let hov = pointer.map(|pt| rb.contains(pt)).unwrap_or(false);
+                                    cp.rect_filled(
+                                        rb,
+                                        2.0,
+                                        if hov { egui::Color32::from_rgb(0xF3, 0xE9, 0xE0) } else { egui::Color32::WHITE },
+                                    );
+                                    cp.rect_stroke(
+                                        rb,
+                                        2.0,
+                                        egui::Stroke::new(1.0, egui::Color32::from_rgb(0xBC, 0xB5, 0x92)),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    cp.text(
+                                        rb.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "×",
+                                        egui::FontId::proportional(13.0),
+                                        if hov {
+                                            egui::Color32::from_rgb(0xA6, 0x2A, 0x00)
+                                        } else {
+                                            egui::Color32::from_rgb(0x60, 0x50, 0x30)
+                                        },
+                                    );
+                                    hit.remove_buttons.push((rb, rm));
+                                }
+                            }
+                            hit.rows.push((row_rect, si, ri, row.id.clone()));
+                        }
+                        y += 22.0;
+                    }
+                } else {
+                    for f in &sec.fields {
+                        let label_x = left + 4.0;
+                        let input_x = left + 220.0f32.min((right - left) * 0.45);
+                        let input_w = (right - input_x).max(140.0).min(320.0);
+                        if y + 28.0 >= pane.top() && y <= pane.bottom() {
+                            text(&cp, label_x, y + 4.0, &f.label, 13.0, egui::Color32::BLACK);
+                            let input = egui::Rect::from_min_size(egui::pos2(input_x, y), egui::vec2(input_w, 24.0));
+                            cp.rect_filled(input, 0.0, egui::Color32::WHITE);
+                            cp.rect_stroke(
+                                input,
+                                0.0,
+                                egui::Stroke::new(1.0, ED_BORDER),
+                                egui::StrokeKind::Inside,
+                            );
+                            let focus = EditorFocus::Tab { tab: page_tab.id, field: f.id.clone() };
+                            let focused = self.editor_focus.as_ref() == Some(&focus);
+                            let shown = if focused { self.editor_edit.as_str() } else { f.value.as_str() };
+                            let inner = input.shrink(2.0);
+                            let caret = if focused { self.editor_caret } else { 0 };
+                            let anchor = if focused { self.editor_sel_anchor } else { None };
+                            draw_ed_text_line(
+                                p,
+                                inner,
+                                shown,
+                                focused,
+                                caret,
+                                anchor,
+                                &mut self.editor_scroll_x,
+                            );
+                            let note = if f.editable { String::new() } else { "Поле только для чтения".to_string() };
+                            hit.fields.push((input, focus, f.value.clone(), f.editable, note));
+                        }
+                        y += 30.0;
+                    }
+                }
+                y += 10.0;
+            }
+        }
+
+        // ---- bottom command bar ---------------------------------------------
+        let btn_h = 24.0f32;
+        let bw = 95.0f32;
+        let by = frame.bottom() + 1.0;
+        let x4 = frame.right() - bw;
+        let x3 = x4 - bw - 7.0;
+        let x2 = x3 - bw - 7.0;
+        let x1 = x2 - bw - 7.0;
+        let x0 = (x1 - bw - 8.0).max(frame.left() + 6.0);
+        hit.actions_btn = egui::Rect::from_min_size(egui::pos2(x0, by), egui::vec2(bw, btn_h));
+        draw_ed_button(p, hit.actions_btn, "Действия", true, self.editor_actions_menu, true, pointer);
+        hit.prev = egui::Rect::from_min_size(egui::pos2(x1, by), egui::vec2(bw, btn_h));
+        hit.prev_enabled = self.editor_page > 0;
+        draw_ed_button(p, hit.prev, "<Назад", hit.prev_enabled, false, false, pointer);
+        hit.next = egui::Rect::from_min_size(egui::pos2(x2, by), egui::vec2(bw, btn_h));
+        hit.next_enabled = self.editor_page + 1 < tabs.len();
+        draw_ed_button(p, hit.next, "Далее>", hit.next_enabled, false, false, pointer);
+        hit.close_bottom = egui::Rect::from_min_size(egui::pos2(x3, by), egui::vec2(bw, btn_h));
+        draw_ed_button(p, hit.close_bottom, "Закрыть", true, false, false, pointer);
+        hit.help = egui::Rect::from_min_size(egui::pos2(x4, by), egui::vec2(bw, btn_h));
+        draw_ed_button(p, hit.help, "Справка", true, false, false, pointer);
+
+        // «Действия» dropdown (opens upward from the button).
+        if self.editor_actions_menu {
+            let items: [(EditorMenuItem, &str, bool); 2] = [
+                (EditorMenuItem::DeleteObject, "Удалить объект", can_delete),
+                (EditorMenuItem::CloseWindow, "Закрыть окно", true),
+            ];
+            let mw = 200.0f32;
+            let mh = items.len() as f32 * 24.0 + 6.0;
+            let menu = egui::Rect::from_min_size(
+                egui::pos2(
+                    hit.actions_btn.left(),
+                    (hit.actions_btn.top() - mh - 2.0).max(frame.top() + 2.0),
+                ),
+                egui::vec2(mw, mh),
+            );
+            p.rect_filled(menu, 2.0, egui::Color32::WHITE);
+            p.rect_stroke(
+                menu,
+                2.0,
+                egui::Stroke::new(1.0, egui::Color32::from_rgb(0xBC, 0xB5, 0x92)),
+                egui::StrokeKind::Inside,
+            );
+            let mut iy = menu.top() + 3.0;
+            for (item, label, enabled) in items {
+                let r = egui::Rect::from_min_size(egui::pos2(menu.left() + 2.0, iy), egui::vec2(mw - 4.0, 24.0));
+                if enabled && pointer.map(|pt| r.contains(pt)).unwrap_or(false) {
+                    p.rect_filled(r, 0.0, egui::Color32::from_rgb(0xCE, 0xE0, 0xF5));
+                }
+                text(
+                    p,
+                    r.left() + 8.0,
+                    r.top() + 4.0,
+                    label,
+                    13.0,
+                    if enabled { egui::Color32::BLACK } else { egui::Color32::from_rgb(0x99, 0x96, 0x86) },
+                );
+                hit.action_items.push((r, item));
+                iy += 24.0;
+            }
+            hit.actions_menu = menu;
+        }
+        let _ = now;
+        hit
+    }
+
+    /// Click handling of the object-editor child window.
+    fn handle_object_editor_click(&mut self, hit: &EditorHit, pos: egui::Pos2, now: f64, ctx: &egui::Context) {
+        if !hit.rect.contains(pos) {
+            return;
+        }
+        if self.editor_actions_menu {
+            if let Some((_, item)) = hit.action_items.iter().find(|(r, _)| r.contains(pos)) {
+                let item = *item;
+                self.run_editor_menu_item(item, now);
+                return;
+            }
+            if !hit.actions_btn.contains(pos) && !hit.actions_menu.contains(pos) {
+                self.editor_actions_menu = false;
+                return;
+            }
+        }
+        if hit.actions_btn.contains(pos) {
+            if self.try_commit_focus(now) {
+                self.editor_actions_menu = !self.editor_actions_menu;
+            }
+            return;
+        }
+        if hit.close_btn.contains(pos) || hit.min_btn.contains(pos) || hit.close_bottom.contains(pos) {
+            if self.try_commit_focus(now) {
+                self.close_object_editor();
+            }
+            return;
+        }
+        if hit.max_btn.contains(pos) {
+            self.editor_maximized = !self.editor_maximized;
+            return;
+        }
+        if hit.help.contains(pos) {
+            self.designer_help = true;
+            return;
+        }
+        if let Some((_, idx)) = hit.tabs.iter().find(|(r, _)| r.contains(pos)) {
+            if self.try_commit_focus(now) && *idx != self.editor_page {
+                self.editor_page = *idx;
+                self.editor_scroll = 0.0;
+                self.editor_sel = None;
+            }
+            return;
+        }
+        if hit.prev.contains(pos) {
+            if hit.prev_enabled && self.try_commit_focus(now) {
+                self.editor_page -= 1;
+                self.editor_scroll = 0.0;
+                self.editor_sel = None;
+            }
+            return;
+        }
+        if hit.next.contains(pos) {
+            if hit.next_enabled && self.try_commit_focus(now) {
+                self.editor_page += 1;
+                self.editor_scroll = 0.0;
+                self.editor_sel = None;
+            }
+            return;
+        }
+        if let Some((_, action)) = hit.add_buttons.iter().find(|(r, _)| r.contains(pos)) {
+            if self.try_commit_focus(now) {
+                let action = action.clone();
+                self.run_editor_add(action, now);
+            }
+            return;
+        }
+        if let Some((_, action)) = hit.remove_buttons.iter().find(|(r, _)| r.contains(pos)) {
+            if self.try_commit_focus(now) {
+                let action = action.clone();
+                self.run_editor_remove(action, now);
+            }
+            return;
+        }
+        if let Some((rect, focus, value, editable, note)) = hit.fields.iter().find(|(r, ..)| r.contains(pos)) {
+            let rect = *rect;
+            let focus = focus.clone();
+            let value = value.clone();
+            let editable = *editable;
+            let note = note.clone();
+            if !editable {
+                let _ = self.try_commit_focus(now);
+                let msg = if note.is_empty() {
+                    "Поле нельзя изменить в этой конфигурации".to_string()
+                } else {
+                    format!("Поле только для просмотра: {}", note)
+                };
+                self.notify(msg, now);
+                return;
+            }
+            if self.editor_focus.as_ref() == Some(&focus) {
+                // Already editing: place the caret at the clicked character.
+                let rel_x = pos.x - (rect.left() + 2.0 - self.editor_scroll_x);
+                self.editor_caret = ed_caret_at(ctx, &self.editor_edit, rel_x);
+                self.editor_sel_anchor = None;
+                return;
+            }
+            if self.try_commit_focus(now) {
+                self.start_editor_focus(focus, value);
+            }
+            return;
+        }
+        if let Some((_, si, ri, _)) = hit.rows.iter().find(|(r, ..)| r.contains(pos)) {
+            if self.try_commit_focus(now) {
+                self.editor_sel = Some((*si, *ri));
+            }
+            return;
+        }
+        // Clicking anywhere else in the window commits the edited field.
+        let _ = self.try_commit_focus(now);
     }
 
     fn draw_designer(&mut self, p: &egui::Painter, rect: egui::Rect, ctx: &egui::Context, pointer: Option<egui::Pos2>, clicked: bool, now: f64) {
@@ -7670,7 +9553,8 @@ impl App {
             egui::pos2(x + 1.0, tree_top),
             egui::pos2(x + 233.0, client_bottom - 1.0),
         );
-        let rows = self.designer_rows();
+        let rows_rc = self.designer_rows_cached();
+        let rows: &[DRow] = rows_rc.as_slice();
         let content_h = rows.len() as f32 * designer_skin::TREE_ROW_H;
         let max_scroll = (content_h - tree_h).max(0.0);
         if let Some(pt) = pointer {
@@ -7685,7 +9569,8 @@ impl App {
         self.designer_scroll = self.designer_scroll.clamp(0.0, max_scroll);
 
         let tp = p.with_clip_rect(list_rect);
-        for (i, row) in rows.iter().enumerate() {
+        let first_visible = ((self.designer_scroll / designer_skin::TREE_ROW_H).floor() as usize).min(rows.len());
+        for (i, row) in rows.iter().enumerate().skip(first_visible) {
             let row_top = tree_top + (i as f32) * designer_skin::TREE_ROW_H - self.designer_scroll;
             if row_top + designer_skin::TREE_ROW_H < tree_top || row_top > client_bottom - 1.0 {
                 continue;
@@ -7714,130 +9599,20 @@ impl App {
             tree_h,
         );
 
-        // ---- properties view of the selected configuration object ----------
+        // Workspace: the object-editing child window opens on double-click in
+        // the configuration tree (real 1C MDI child). There is no persistent
+        // properties panel and no non-original «Редактор объекта» button.
         let work_rect = egui::Rect::from_min_max(
-            egui::pos2(x + 253.0, y + 98.0),
+            egui::pos2(x + 250.0, y + 98.0),
             egui::pos2(x + w, client_bottom),
         );
-        let props_rect = work_rect.shrink2(egui::vec2(4.0, 4.0));
-        let props_hit = if self.designer_props.is_some() {
-            self.draw_props_view(p, &rows, props_rect, pointer, ctx)
-        } else {
-            text(
-                p,
-                work_rect.left() + 16.0,
-                work_rect.top() + 16.0,
-                "Выберите объект в дереве конфигурации",
-                13.0,
-                egui::Color32::from_rgb(0x80, 0x80, 0x80),
-            );
-            text(
-                p,
-                work_rect.left() + 16.0,
-                work_rect.top() + 34.0,
-                "Двойной клик открывает свойства",
-                13.0,
-                egui::Color32::from_rgb(0x80, 0x80, 0x80),
-            );
-            PropsHit {
-                rect: props_rect,
-                ..PropsHit::default()
-            }
-        };
-
         // status bar (hint + CAP / NUM / ru panes)
         designer_skin::draw_status_bar(p, x, w, client_bottom, bottom);
-
-        // object editor window (modal-ish, centered 500x505, clamped)
-        let ed_w = 500.0;
-        let ed_h = 505.0;
-        let edx = x + ((w - ed_w) / 2.0).max(0.0);
-        let edy = y + ((bottom - y - ed_h) / 2.0).max(0.0);
-        let ed_rect = egui::Rect::from_min_size(egui::pos2(edx, edy), egui::vec2(ed_w, ed_h));
-        // editor title-bar close (right-21) and bottom Закрыть button rects
-        let ed_close = egui::Rect::from_min_size(egui::pos2(edx + ed_w - 21.0, edy), egui::vec2(21.0, 21.0));
-        let ed_btn_close = egui::Rect::from_min_size(egui::pos2(edx + 335.0, edy + 480.0), egui::vec2(75.0, 23.0));
-        let ed_pages: &[&str] = if self.editor_is_catalog { CATALOG_PAGES } else { DOC_PAGES };
-        if self.editor_open {
-            let ed_fill = egui::Color32::from_rgb(252, 250, 235);
-            let ed_gray = egui::Color32::from_rgb(204, 204, 204);
-            let col_fill = egui::Color32::from_rgb(235, 230, 204);
-            let input_border = egui::Color32::from_rgb(0xD7, 0xD7, 0xD7);
-            p.rect_filled(ed_rect, 0.0, ed_fill);
-            // title bar h21
-            p.rect_filled(egui::Rect::from_min_size(egui::pos2(edx, edy), egui::vec2(ed_w, 21.0)), 0.0, ed_gray);
-            let ed_title = if self.editor_is_catalog {
-                format!("Справочник {}", self.editor_object)
-            } else {
-                format!("Документ {}", self.editor_object)
-            };
-            text(p, edx + 6.0, edy + 4.0, &ed_title, 13.0, egui::Color32::BLACK);
-            for (off, glyph) in [(437.0, "−"), (458.0, "□"), (479.0, "✕")] {
-                let gr = egui::Rect::from_min_size(egui::pos2(edx + off, edy), egui::vec2(21.0, 21.0));
-                p.text(gr.center(), egui::Align2::CENTER_CENTER, glyph, egui::FontId::proportional(12.0), egui::Color32::BLACK);
-            }
-            // left page-list column
-            let col_x = edx + 12.0;
-            let col_top = edy + 21.0;
-            p.rect_filled(
-                egui::Rect::from_min_size(egui::pos2(col_x, col_top), egui::vec2(157.0, 480.0 - 21.0)),
-                0.0, col_fill,
-            );
-            for (i, page) in ed_pages.iter().enumerate() {
-                let row = egui::Rect::from_min_size(
-                    egui::pos2(col_x, col_top + (i as f32) * 22.0),
-                    egui::vec2(157.0, 22.0),
-                );
-                if i == self.editor_page {
-                    p.rect_filled(row, 0.0, ed_gray);
-                }
-                text(p, row.left() + 6.0, row.top() + 4.0, page, 13.0, egui::Color32::BLACK);
-            }
-            // Основные page fields (other pages blank)
-            if self.editor_page == 0 {
-                let obj_name = self.editor_object.as_str();
-                let blue = egui::Color32::from_rgb(83, 106, 194);
-                for (i, (label, off)) in EDITOR_FIELDS.iter().enumerate() {
-                    text(p, edx + 191.0, edy + off + 3.0, label, 13.0, egui::Color32::BLACK);
-                    let input = egui::Rect::from_min_size(
-                        egui::pos2(edx + 278.0, edy + off),
-                        egui::vec2(203.0, 19.0),
-                    );
-                    p.rect_filled(input, 0.0, egui::Color32::WHITE);
-                    p.rect_stroke(input, 0.0, egui::Stroke::new(1.0, input_border), egui::StrokeKind::Inside);
-                    if i == 0 {
-                        // Имя highlighted like live: blue fill across value width (~chars*7.5), white text
-                        let bw = ((obj_name.chars().count() as f32) * 7.5).min(input.width() - 2.0);
-                        let hl = egui::Rect::from_min_size(
-                            egui::pos2(input.left() + 1.0, input.top() + 1.0),
-                            egui::vec2(bw, input.height() - 2.0),
-                        );
-                        p.rect_filled(hl, 0.0, blue);
-                        text(p, input.left() + 3.0, input.top() + 2.0, obj_name, 13.0, egui::Color32::WHITE);
-                    }
-                }
-                text(p, edx + 191.0, edy + 294.0 + 3.0, "Пояснение", 13.0, egui::Color32::BLACK);
-                let multi = egui::Rect::from_min_size(
-                    egui::pos2(edx + 278.0, edy + 310.0),
-                    egui::vec2(203.0, 70.0),
-                );
-                p.rect_filled(multi, 0.0, egui::Color32::WHITE);
-                p.rect_stroke(multi, 0.0, egui::Stroke::new(1.0, input_border), egui::StrokeKind::Inside);
-            }
-            // bottom buttons y+480 h23 w75
-            let by = edy + 480.0;
-            let mk = |off: f32| egui::Rect::from_min_size(egui::pos2(edx + off, by), egui::vec2(75.0, 23.0));
-            btn(p, mk(85.0), "Действия▾", egui::Color32::WHITE, BTN_BORDER, false);
-            // Назад disabled (gray text)
-            let back = mk(170.0);
-            p.rect_filled(back, 0.0, egui::Color32::WHITE);
-            p.rect_stroke(back, 0.0, egui::Stroke::new(1.0, BTN_BORDER), egui::StrokeKind::Inside);
-            p.text(back.center(), egui::Align2::CENTER_CENTER, "Назад", egui::FontId::proportional(13.0), egui::Color32::GRAY);
-            btn(p, mk(252.0), "Далее›", egui::Color32::WHITE, BTN_BORDER, false);
-            btn(p, ed_btn_close, "Закрыть", egui::Color32::WHITE, BTN_BORDER, false);
-            btn(p, mk(417.0), "Справка", egui::Color32::WHITE, BTN_BORDER, false);
-            p.rect_stroke(ed_rect, 0.0, egui::Stroke::new(1.0, egui::Color32::from_rgb(0x80, 0x80, 0x80)), egui::StrokeKind::Inside);
-        }
+        let ed_hit = if self.editor_open {
+            self.draw_object_editor(p, work_rect, ctx, pointer, now)
+        } else {
+            EditorHit::default()
+        };
 
         // Project menu, path prompt and apply confirmation are topmost overlays.
         if self.file_menu_open {
@@ -7994,18 +9769,6 @@ impl App {
                     self.file_menu_open = true;
                     self.designer_actions_menu = false;
                     self.designer_menu = None;
-                } else if self.editor_open {
-                    // modal-ish: only editor interactions (close / page select)
-                    if ed_close.contains(pos) || ed_btn_close.contains(pos) {
-                        self.editor_open = false;
-                    } else if pos.x >= edx + 12.0 && pos.x < edx + 12.0 + 157.0
-                        && pos.y >= edy + 21.0 && pos.y < edy + 21.0 + (ed_pages.len() as f32) * 22.0
-                    {
-                        let pidx = ((pos.y - (edy + 21.0)) / 22.0).floor() as usize;
-                        if pidx < ed_pages.len() {
-                            self.editor_page = pidx;
-                        }
-                    }
                 } else if btn_close.contains(pos) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 } else if btn_max.contains(pos) {
@@ -8014,7 +9777,7 @@ impl App {
                 } else if btn_min.contains(pos) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 } else if pos.y >= y && pos.y < y + 23.0 && pos.x < x + w - 84.0 {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    // Title-bar press/drag is handled in `handle_window_chrome`.
                 } else if pos.x >= x && pos.x < x + 250.0 && pos.y >= y + designer_skin::SEARCH_Y
                     && pos.y < y + designer_skin::SEARCH_Y + 19.0
                 {
@@ -8042,28 +9805,32 @@ impl App {
                             }
                         } else {
                             let dbl = row.key == self.designer_last_key && (now - self.last_click) < 1.0;
-                            let opens_props = self.designer_props.is_some()
-                                || matches!(
-                                    self.parse_node_target(&row.key),
-                                    Some(NodeTarget::FormElement { .. })
-                                );
                             self.last_click = now;
                             self.designer_last_key = row.key.clone();
                             self.designer_sel = row.key.clone();
-                            if opens_props {
-                                self.designer_props = Some(row.key.clone());
-                                self.props_scroll = 0.0;
-                            }
+                            self.editor_actions_menu = false;
                             if dbl {
-                                // double click opens the properties view
-                                self.designer_props = Some(row.key.clone());
-                                self.props_scroll = 0.0;
+                                // Real 1C: double-click opens the object's edit
+                                // window; child rows jump to the owning object's
+                                // tab; configuration branches just expand.
+                                if row.key == "root" || row.key.starts_with("folder:") {
+                                    if row.expandable {
+                                        if self.designer_expanded.contains(&row.key) {
+                                            self.designer_expanded.remove(&row.key);
+                                        } else {
+                                            self.designer_expanded.insert(row.key.clone());
+                                        }
+                                    }
+                                } else {
+                                    self.open_editor_for_key(&row.key);
+                                }
                             }
                         }
                     }
-                } else if self.designer_props.is_some() && props_hit.rect.contains(pos) {
-                    self.designer_search_focus = false;
-                    self.handle_props_click(&props_hit, pos, now);
+                } else if self.editor_open && ed_hit.rect.contains(pos) {
+                    self.handle_object_editor_click(&ed_hit, pos, now, ctx);
+                } else if self.editor_focus.is_some() {
+                    let _ = self.try_commit_focus(now);
                 }
             }
         }
@@ -9414,19 +11181,22 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
         // Virtualized table: a real catalog can hold tens of thousands of
         // items, so only rows intersecting the viewport are drawn and shaped.
         // The search text filters rows through ListForm::filtered_rows().
-        let indices: Vec<usize> = if let Some(list) = self.session.list.as_mut() {
+        let indices: std::sync::Arc<Vec<usize>> = if let Some(list) = self.session.list.as_mut() {
             list.search = self.doc_search.clone();
-            let base_indices = list.filtered_rows();
+            let base_indices = list.filtered_indices();
             if self.catalog_filter_marked {
-                base_indices
-                    .into_iter()
-                    .filter(|&i| list.rows.get(i).map(|r| r.marked).unwrap_or(false))
-                    .collect()
+                std::sync::Arc::new(
+                    base_indices
+                        .iter()
+                        .copied()
+                        .filter(|&i| list.rows.get(i).map(|r| r.marked).unwrap_or(false))
+                        .collect(),
+                )
             } else {
                 base_indices
             }
         } else {
-            Vec::new()
+            std::sync::Arc::new(Vec::new())
         };
         let visible_top = ty + 28.0 + 2.0;
         let view_bottom = (bottom - 6.0).max(visible_top + 28.0);
@@ -9782,7 +11552,7 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
             egui::Color32::from_gray(110),
         );
         let columns = list_columns(&reg.list.model);
-        let indices = reg.list.filtered_rows();
+        let indices = reg.list.filtered_indices();
         let ty = top + 82.0;
         p.rect_filled(
             egui::Rect::from_min_size(egui::pos2(x, ty), egui::vec2(w, 28.0)),
@@ -11653,18 +13423,19 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let rect = ui.max_rect();
+        let ctx = ui.ctx().clone();
         if self.loading.is_some() || self.load_error.is_some() {
-            let ctx = ui.ctx().clone();
+            let pointer = ctx.input(|i| i.pointer.latest_pos());
+            handle_window_chrome(&ctx, rect, pointer, false, true);
             self.draw_loading(ui, &ctx);
             return;
         }
-        let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0.0, egui::Color32::WHITE);
         let p = ui.painter().clone();
         let x = rect.left();
         let y = rect.top();
         let w = rect.width();
-        let ctx = ui.ctx().clone();
         if ctx.input(|i| i.key_pressed(egui::Key::F2)) {
             self.query_window_open = !self.query_window_open;
         }
@@ -11685,6 +13456,11 @@ impl eframe::App for App {
         let pointer = ctx.input(|i| i.pointer.latest_pos());
         let clicked_raw = ctx.input(|i| i.pointer.primary_clicked());
         let now = ui.ctx().input(|i| i.time);
+        // Borderless window chrome: resize from edges/corners and move by the
+        // painted title bar on pointer press (a drag cancels `clicked`, so
+        // doing this on click never moved the window before).
+        handle_window_chrome(&ctx, rect, pointer, self.mode_designer, self.loading.is_some() || self.load_error.is_some());
+        self.maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         if let Some((line1, line2)) = self.save_notice.take() {
             self.toast_lines = Some((line1, line2, now));
         }
@@ -11779,9 +13555,6 @@ impl eframe::App for App {
                     title_handled = true;
                 } else if btn_min.contains(pos) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                    title_handled = true;
-                } else if pos.y >= y && pos.y < y + TITLE_H && pos.x < x + w - 84.0 && pos.x < x + w - 237.0 && !title_search.contains(pos) {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                     title_handled = true;
                 }
             }
@@ -12638,6 +14411,321 @@ mod tests {
             .description
             .contains("ДТест"));
     }
+
+    fn designer_app_with_demo() -> App {
+        let mut app = App::blank();
+        app.session = Session::new();
+        app.session.seed_gui_demo();
+        app.mode_designer = true;
+        app.ensure_project();
+        app.designer_expanded.insert("root".into());
+        app.designer_expanded
+            .insert(format!("folder:{}", object_kind_branch(&ObjectKind::Catalog)));
+        app
+    }
+
+    #[test]
+    fn object_editor_opens_by_object_key_and_jumps_to_child_tab() {
+        let mut app = designer_app_with_demo();
+        assert!(app.open_editor_for_key("obj:Номенклатура"));
+        assert!(app.editor_open);
+        assert_eq!(app.editor_object, "Номенклатура");
+        assert_eq!(app.editor_page, 0);
+        let tabs = obj_editor::tabs_for(app.project.as_ref().unwrap(), "Номенклатура");
+        let titles: Vec<&str> = tabs.iter().map(|t| t.title).collect();
+        assert_eq!(titles.first().copied(), Some("Основные"));
+        assert!(titles.contains(&"Данные"));
+        assert!(titles.contains(&"Формы"));
+        assert_eq!(titles.len(), 15, "catalog has the 15 real 1C tabs");
+        // A tree child row opens the same editor on the owning tab.
+        assert!(app.open_editor_for_key("obj:Номенклатура:attr:Цена"));
+        let data_page = tabs.iter().position(|t| t.id == ObjTabId::Data).unwrap();
+        assert_eq!(app.editor_page, data_page);
+        assert!(app.open_editor_for_key("obj:Номенклатура:form:ФормаЭлемента"));
+        let forms_page = tabs.iter().position(|t| t.id == ObjTabId::Forms).unwrap();
+        assert_eq!(app.editor_page, forms_page);
+        // Non-object rows are not opened by the editor.
+        assert!(!app.open_editor_for_key("root"));
+        assert!(!app.open_editor_for_key("folder:Справочники"));
+    }
+
+    #[test]
+    fn object_editor_main_field_edit_commits_to_project_and_config() {
+        let mut app = designer_app_with_demo();
+        assert!(app.open_editor_for_key("obj:Номенклатура"));
+        let fields = obj_editor::main_fields(app.project.as_ref().unwrap(), "Номенклатура");
+        assert_eq!(fields.len(), 8);
+        assert_eq!(fields[0].label, "Имя");
+        let syn = fields.iter().find(|f| f.key == "synonym").unwrap();
+        assert!(syn.editable);
+        app.start_editor_focus(EditorFocus::Main("synonym".into()), syn.value.clone());
+        app.editor_edit = "Товары и услуги".into();
+        assert!(app.commit_editor_focus(1.0));
+        assert!(app.editor_focus.is_none());
+        let model_syn = app
+            .project
+            .as_ref()
+            .unwrap()
+            .model
+            .catalog("Номенклатура")
+            .unwrap()
+            .synonym
+            .clone();
+        assert_eq!(model_syn, "Товары и услуги");
+        assert!(app.project.as_ref().unwrap().dirty);
+        assert_eq!(
+            app.session.db.config.object("Номенклатура").unwrap().synonym,
+            "Товары и услуги"
+        );
+        // Committing an unchanged buffer is a no-op and leaves no focus.
+        app.start_editor_focus(EditorFocus::Main("synonym".into()), "Товары и услуги".into());
+        assert!(app.commit_editor_focus(2.0));
+        assert!(app.editor_focus.is_none());
+        // Esc-like cancel: dropping the focus restores nothing to the model.
+        app.start_editor_focus(EditorFocus::Main("synonym".into()), "Товары и услуги".into());
+        app.editor_edit = "Черновик".into();
+        app.editor_focus = None;
+        app.editor_edit.clear();
+        assert_eq!(
+            app.project
+                .as_ref()
+                .unwrap()
+                .model
+                .catalog("Номенклатура")
+                .unwrap()
+                .synonym,
+            "Товары и услуги"
+        );
+    }
+
+    #[test]
+    fn object_editor_renames_object_and_updates_selection() {
+        let mut app = designer_app_with_demo();
+        assert!(app.open_object_editor("Номенклатура", None));
+        app.start_editor_focus(EditorFocus::Main("name".into()), "Номенклатура".into());
+        app.editor_edit = "НоменклатураНовая".into();
+        assert!(app.commit_editor_focus(1.0));
+        assert_eq!(app.editor_object, "НоменклатураНовая");
+        assert_eq!(app.designer_sel, "obj:НоменклатураНовая");
+        let model = &app.project.as_ref().unwrap().model;
+        assert!(model.catalog("Номенклатура").is_none());
+        assert!(model.catalog("НоменклатураНовая").is_some());
+        assert!(app.session.db.config.object("НоменклатураНовая").is_some());
+    }
+
+    #[test]
+    fn object_editor_data_and_forms_tabs_add_and_remove_rows() {
+        let mut app = designer_app_with_demo();
+        assert!(app.open_object_editor("Номенклатура", Some(ObjTabId::Data)));
+        let attrs_before = app
+            .project
+            .as_ref()
+            .unwrap()
+            .model
+            .catalog("Номенклатура")
+            .unwrap()
+            .attributes
+            .len();
+        app.run_editor_add(EditorAddAction::Attribute, 1.0);
+        let cat = app.project.as_ref().unwrap().model.catalog("Номенклатура").unwrap();
+        assert_eq!(cat.attributes.len(), attrs_before + 1);
+        let new_attr = cat.attributes.last().unwrap().name.clone();
+        assert!(new_attr.starts_with("Реквизит"));
+        app.run_editor_remove(EditorRemoveAction::Attribute(new_attr), 2.0);
+        assert_eq!(
+            app.project
+                .as_ref()
+                .unwrap()
+                .model
+                .catalog("Номенклатура")
+                .unwrap()
+                .attributes
+                .len(),
+            attrs_before
+        );
+        let sections_before = app
+            .project
+            .as_ref()
+            .unwrap()
+            .model
+            .catalog("Номенклатура")
+            .unwrap()
+            .tabular_sections
+            .len();
+        app.run_editor_add(EditorAddAction::TabularSection, 3.0);
+        let cat = app.project.as_ref().unwrap().model.catalog("Номенклатура").unwrap();
+        assert_eq!(cat.tabular_sections.len(), sections_before + 1);
+        let ts = cat.tabular_sections.last().unwrap().name.clone();
+        assert!(ts.starts_with("ТабличнаяЧасть"));
+        app.run_editor_add(EditorAddAction::TabularAttribute(ts.clone()), 4.0);
+        let cat = app.project.as_ref().unwrap().model.catalog("Номенклатура").unwrap();
+        let section = cat.tabular_sections.iter().find(|s| s.name == ts).unwrap();
+        assert_eq!(section.attributes.len(), 1);
+        let ts_attr = section.attributes[0].name.clone();
+        app.run_editor_remove(EditorRemoveAction::TabularAttribute(ts.clone(), ts_attr), 5.0);
+        let cat = app.project.as_ref().unwrap().model.catalog("Номенклатура").unwrap();
+        assert!(cat.tabular_sections.iter().find(|s| s.name == ts).unwrap().attributes.is_empty());
+        app.run_editor_remove(EditorRemoveAction::TabularSection(ts), 6.0);
+        assert_eq!(
+            app.project
+                .as_ref()
+                .unwrap()
+                .model
+                .catalog("Номенклатура")
+                .unwrap()
+                .tabular_sections
+                .len(),
+            sections_before
+        );
+        // Forms tab
+        assert!(app.open_object_editor("Номенклатура", Some(ObjTabId::Forms)));
+        let forms_before = app
+            .project
+            .as_ref()
+            .unwrap()
+            .model
+            .catalog("Номенклатура")
+            .unwrap()
+            .forms
+            .len();
+        app.run_editor_add(EditorAddAction::Form, 7.0);
+        let cat = app.project.as_ref().unwrap().model.catalog("Номенклатура").unwrap();
+        assert_eq!(cat.forms.len(), forms_before + 1);
+        let form = cat.forms.last().unwrap().name.clone();
+        app.run_editor_remove(EditorRemoveAction::Form(form), 8.0);
+        assert_eq!(
+            app.project
+                .as_ref()
+                .unwrap()
+                .model
+                .catalog("Номенклатура")
+                .unwrap()
+                .forms
+                .len(),
+            forms_before
+        );
+    }
+
+    #[test]
+    fn object_editor_tabs_expose_real_model_data_and_table_actions() {
+        let app = designer_app_with_demo();
+        let project = app.project.as_ref().unwrap();
+        let data = obj_editor::tab_content(project, "Номенклатура", ObjTabId::Data);
+        assert!(!data.sections.is_empty(), "Данные tab must show real attributes");
+        let attrs = data.sections.iter().find(|s| s.title == "Реквизиты").expect("Реквизиты section");
+        assert!(attrs
+            .rows
+            .iter()
+            .any(|r| r.cells.first().map(|c| c == "Цена").unwrap_or(false)));
+        assert!(data.actions.contains(&ObjAction::AddAttribute));
+        assert!(data.actions.contains(&ObjAction::RemoveAttribute));
+        let row = attrs.rows.iter().find(|r| r.cells.first().map(|c| c == "Цена").unwrap_or(false)).unwrap();
+        assert!(matches!(
+            editor_row_remove_action(ObjTabId::Data, "Реквизиты", row),
+            Some(EditorRemoveAction::Attribute(ref n)) if n == "Цена"
+        ));
+        let forms = obj_editor::tab_content(project, "Номенклатура", ObjTabId::Forms);
+        assert!(!forms.sections.is_empty());
+        assert!(forms.actions.contains(&ObjAction::AddForm));
+        // Numbering tab is a real field page (Длина кода) and editable.
+        let numbering = obj_editor::tab_content(project, "Номенклатура", ObjTabId::Numbering);
+        assert!(numbering
+            .sections
+            .iter()
+            .flat_map(|s| s.fields.iter())
+            .any(|f| f.id == "code_length" && f.editable));
+    }
+
+    #[test]
+    fn object_editor_numbering_field_commits_and_keeps_focus_on_error() {
+        let mut app = designer_app_with_demo();
+        assert!(app.open_object_editor("Номенклатура", Some(ObjTabId::Numbering)));
+        let before = app
+            .project
+            .as_ref()
+            .unwrap()
+            .model
+            .catalog("Номенклатура")
+            .unwrap()
+            .code_length;
+        app.start_editor_focus(
+            EditorFocus::Tab { tab: ObjTabId::Numbering, field: "code_length".into() },
+            before.to_string(),
+        );
+        assert_eq!(
+            ed_selection(app.editor_caret, app.editor_sel_anchor),
+            Some((0, before.to_string().chars().count())),
+            "fresh focus selects the whole value for replacement"
+        );
+        app.editor_edit = "7".into();
+        assert!(app.commit_editor_focus(1.0));
+        assert_eq!(
+            app.project.as_ref().unwrap().model.catalog("Номенклатура").unwrap().code_length,
+            7
+        );
+        assert!(app.editor_sel_anchor.is_none());
+        // An invalid number is rejected, the field keeps its buffer and the
+        // model stays untouched (no silent save).
+        app.start_editor_focus(
+            EditorFocus::Tab { tab: ObjTabId::Numbering, field: "code_length".into() },
+            "7".into(),
+        );
+        app.editor_edit = "abc".into();
+        assert!(!app.commit_editor_focus(2.0));
+        assert!(app.editor_focus.is_some());
+        assert_eq!(app.editor_edit, "abc");
+        assert_eq!(
+            app.project.as_ref().unwrap().model.catalog("Номенклатура").unwrap().code_length,
+            7
+        );
+    }
+
+    #[test]
+    fn editor_text_ops_insert_at_caret_replace_selection_and_backspace() {
+        let mut chars: Vec<char> = "Номенклатура".chars().collect();
+        let mut caret = 4; // after "Номе"
+        let mut anchor = None;
+        ed_insert(&mut chars, &mut caret, &mut anchor, "X");
+        assert_eq!(chars.iter().collect::<String>(), "НомеXнклатура");
+        assert_eq!(caret, 5);
+        // Select the whole value (like Ctrl+A) and type: replaces, not appends.
+        anchor = Some(0);
+        caret = chars.len();
+        ed_insert(&mut chars, &mut caret, &mut anchor, "Товары");
+        assert_eq!(chars.iter().collect::<String>(), "Товары");
+        assert_eq!(caret, 6);
+        assert!(anchor.is_none());
+        // Selection deletion.
+        anchor = Some(0);
+        caret = 3;
+        assert!(ed_delete_selection(&mut chars, &mut caret, &mut anchor));
+        assert_eq!(chars.iter().collect::<String>(), "ары");
+        assert_eq!(caret, 0);
+        // Backspace in the middle deletes before the caret, not at the end.
+        let mut chars: Vec<char> = "Товары".chars().collect();
+        let mut caret = 3;
+        let mut anchor = None;
+        assert!(!ed_delete_selection(&mut chars, &mut caret, &mut anchor));
+        caret -= 1;
+        chars.remove(caret);
+        assert_eq!(chars.iter().collect::<String>(), "Тоары");
+        assert_eq!(caret, 2);
+    }
+
+    #[test]
+    fn designer_tree_rows_are_cached_between_frames_and_invalidated_by_model() {
+        let mut app = designer_app_with_demo();
+        app.designer_expanded.insert("obj:Номенклатура".into());
+        let a = app.designer_rows_cached();
+        let b = app.designer_rows_cached();
+        assert!(std::rc::Rc::ptr_eq(&a, &b), "unchanged state reuses the cached rows");
+        assert!(a.iter().any(|r| r.key == "obj:Номенклатура"));
+        // Adding an attribute changes the model signature and rebuilds rows.
+        assert!(app.open_editor_for_key("obj:Номенклатура"));
+        app.run_editor_add(EditorAddAction::Attribute, 1.0);
+        let c = app.designer_rows_cached();
+        assert!(!std::rc::Rc::ptr_eq(&a, &c));
+    }
 }
 
 /// True when the process was started without an explicit mode/base/project,
@@ -12658,6 +14746,67 @@ fn launcher_requested() -> bool {
     true
 }
 
+/// Borderless main window chrome shared by designer and enterprise modes:
+/// resize from the outer 5 px frame and move by dragging the painted title
+/// bar. Done on pointer press (not click): a drag cancels egui's click event,
+/// so issuing StartDrag on click never worked for real drags. Double-clicking
+/// the title bar toggles maximize, like a native window.
+fn handle_window_chrome(
+    ctx: &egui::Context,
+    rect: egui::Rect,
+    pointer: Option<egui::Pos2>,
+    designer: bool,
+    loading: bool,
+) {
+    use egui::ViewportCommand as VC;
+    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+    // Resize arrows on the outer frame, like a native window.
+    if let Some(pos) = pointer {
+        if !maximized {
+            if let Some(dir) = resize_dir_at(rect, pos, 5.0) {
+                ctx.set_cursor_icon(resize_cursor(dir));
+            }
+        }
+    }
+    let pressed = ctx.input(|i| i.pointer.primary_pressed());
+    if !pressed {
+        return;
+    }
+    let Some(pos) = pointer else {
+        return;
+    };
+    if !maximized {
+        if let Some(d) = resize_dir_at(rect, pos, 5.0) {
+            ctx.send_viewport_cmd(VC::BeginResize(d));
+            return;
+        }
+    }
+    if loading || !rect.contains(pos) {
+        return;
+    }
+    let (x, y, r) = (rect.left(), rect.top(), rect.right());
+    let title_h = if designer { designer_skin::TITLE_H } else { TITLE_H };
+    if pos.y < y || pos.y >= y + title_h || pos.x >= r - 84.0 {
+        return;
+    }
+    if !designer {
+        // The enterprise title bar hosts the search box: keep it clickable.
+        let title_search = egui::Rect::from_min_size(
+            egui::pos2(x + rect.width() - 237.0 - 298.0, y + 4.0),
+            egui::vec2(298.0, 22.0),
+        );
+        if title_search.contains(pos) {
+            return;
+        }
+    }
+    let dbl = ctx.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary));
+    if dbl {
+        ctx.send_viewport_cmd(VC::Maximized(!maximized));
+    } else {
+        ctx.send_viewport_cmd(VC::StartDrag);
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let show_launcher = launcher_requested();
     let options = if show_launcher {
@@ -12665,8 +14814,7 @@ fn main() -> eframe::Result<()> {
             viewport: egui::ViewportBuilder::default()
                 .with_inner_size([launcher::WIN_W, launcher::WIN_H])
                 .with_min_inner_size([launcher::WIN_W, launcher::WIN_H])
-                .with_max_inner_size([launcher::WIN_W, launcher::WIN_H])
-                .with_resizable(false)
+                .with_resizable(true)
                 .with_decorations(false)
                 .with_title("Запуск 1С:Предприятия (учебной версии)"),
             ..Default::default()
@@ -12674,7 +14822,9 @@ fn main() -> eframe::Result<()> {
     } else {
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
-                .with_inner_size([1438.0, 753.0])
+                .with_inner_size([1200.0, 700.0])
+                .with_min_inner_size([900.0, 600.0])
+                .with_resizable(true)
                 .with_decorations(false)
                 .with_title("Конфигурация (1С:Предприятие, учебная версия) — remove-1c"),
             ..Default::default()

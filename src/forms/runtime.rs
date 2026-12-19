@@ -18,6 +18,7 @@ use crate::meta::ObjectKind;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FormError {
@@ -935,7 +936,65 @@ pub struct ListSort {
     pub ascending: bool,
 }
 
-#[derive(Debug, Clone)]
+/// Memoized result of [`ListForm::filtered_rows`] / [`ListForm::filtered_indices`].
+///
+/// `ListForm` keeps its inputs in public fields (`search`, `filter`, `filters`,
+/// `sort`, `rows`) that callers may mutate directly, so the cache stores the
+/// exact input values plus a content fingerprint of `rows` (and of the display
+/// columns when search is active) and recomputes whenever any of them changes.
+#[derive(Debug, Default)]
+struct FilterCache {
+    key: Option<FilterKey>,
+    indices: Arc<Vec<usize>>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct FilterKey {
+    search: String,
+    filter: String,
+    filters: Vec<ListFilter>,
+    sort: Option<ListSort>,
+    rows_len: usize,
+    /// Content fingerprint of all rows (only used when a filter/search/sort is
+    /// active; the unfiltered, unsorted view depends only on `rows_len`).
+    rows_hash: u64,
+    /// Fingerprint of the displayed columns (only used when search is active).
+    columns_hash: u64,
+}
+
+impl Clone for ListForm {
+    fn clone(&self) -> Self {
+        ListForm {
+            model: self.model.clone(),
+            object: self.object.clone(),
+            object_kind: self.object_kind.clone(),
+            rows: self.rows.clone(),
+            selected: self.selected,
+            filter: self.filter.clone(),
+            filters: self.filters.clone(),
+            search: self.search.clone(),
+            sort: self.sort.clone(),
+            cache: Mutex::new(FilterCache::default()),
+        }
+    }
+}
+
+impl fmt::Debug for ListForm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ListForm")
+            .field("model", &self.model)
+            .field("object", &self.object)
+            .field("object_kind", &self.object_kind)
+            .field("rows", &self.rows)
+            .field("selected", &self.selected)
+            .field("filter", &self.filter)
+            .field("filters", &self.filters)
+            .field("search", &self.search)
+            .field("sort", &self.sort)
+            .finish()
+    }
+}
+
 pub struct ListForm {
     pub model: FormModel,
     pub object: String,
@@ -951,6 +1010,7 @@ pub struct ListForm {
     /// Global search text, matched against all displayed columns.
     pub search: String,
     pub sort: Option<ListSort>,
+    cache: Mutex<FilterCache>,
 }
 
 impl ListForm {
@@ -975,6 +1035,7 @@ impl ListForm {
             filters: Vec::new(),
             search: String::new(),
             sort: None,
+            cache: Mutex::new(FilterCache::default()),
         };
         form.refresh(db);
         Ok(form)
@@ -1069,17 +1130,152 @@ impl ListForm {
         self.search = text.to_string();
     }
 
+    fn lock_cache(&self) -> MutexGuard<'_, FilterCache> {
+        self.cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Whether the view is the identity view: every row in original order.
+    fn is_identity_view(&self) -> bool {
+        self.filter.trim().is_empty()
+            && self.filters.is_empty()
+            && self.search.trim().is_empty()
+            && self.sort.is_none()
+    }
+
+    fn columns_fingerprint(&self) -> u64 {
+        let mut hash = HASH_SEED;
+        for column in self.display_columns() {
+            hash_bytes(&mut hash, column.as_bytes());
+        }
+        hash
+    }
+
+    fn rows_fingerprint(&self) -> u64 {
+        let mut hash = HASH_SEED;
+        hash_u64(&mut hash, self.rows.len() as u64);
+        for row in &self.rows {
+            hash_bytes(&mut hash, row.key.as_bytes());
+            hash_bytes(&mut hash, row.date.as_bytes());
+            hash_bytes(&mut hash, row.description.as_bytes());
+            hash_u64(&mut hash, row.posted as u64);
+            hash_u64(&mut hash, row.marked as u64);
+            hash_u64(&mut hash, row.values.len() as u64);
+            for (name, value) in &row.values {
+                hash_bytes(&mut hash, name.as_bytes());
+                hash_value(&mut hash, value);
+            }
+        }
+        hash
+    }
+
     /// Row indices in display order: filters first, then search, then sort.
     /// Indices point into [`ListForm::rows`], so selection by index/key is
     /// stable regardless of the current view.
+    ///
+    /// The result is cached: repeated calls with unchanged inputs (including
+    /// direct mutations of `search`, `filter`, `filters`, `sort`, `rows` or
+    /// `model.elements`) reuse the cached index vector.
     pub fn filtered_rows(&self) -> Vec<usize> {
-        let mut indices: Vec<usize> = (0..self.rows.len())
-            .filter(|&i| self.row_matches(&self.rows[i]))
+        (*self.filtered_indices()).clone()
+    }
+
+    /// Shared row indices in display order (same result as [`Self::filtered_rows`])
+    /// without cloning the index vector on every call; intended for per-frame
+    /// UI rendering.
+    pub fn filtered_indices(&self) -> Arc<Vec<usize>> {
+        let identity = self.is_identity_view();
+        let rows_len = self.rows.len();
+
+        // Fast path: parameters match the cached entry and row content is
+        // unchanged (or irrelevant for the identity view).
+        {
+            let cache = self.lock_cache();
+            if let Some(key) = &cache.key {
+                if key.rows_len == rows_len
+                    && key.search == self.search
+                    && key.filter == self.filter
+                    && key.filters == self.filters
+                    && key.sort == self.sort
+                {
+                    if identity {
+                        return Arc::clone(&cache.indices);
+                    }
+                    let rows_hash = self.rows_fingerprint();
+                    let columns_hash = if self.search.trim().is_empty() {
+                        0
+                    } else {
+                        self.columns_fingerprint()
+                    };
+                    if key.rows_hash == rows_hash && key.columns_hash == columns_hash {
+                        return Arc::clone(&cache.indices);
+                    }
+                }
+            }
+        }
+
+        let key = FilterKey {
+            search: self.search.clone(),
+            filter: self.filter.clone(),
+            filters: self.filters.clone(),
+            sort: self.sort.clone(),
+            rows_len,
+            rows_hash: if identity { 0 } else { self.rows_fingerprint() },
+            columns_hash: if identity || self.search.trim().is_empty() {
+                0
+            } else {
+                self.columns_fingerprint()
+            },
+        };
+        let indices = Arc::new(if identity {
+            (0..rows_len).collect::<Vec<usize>>()
+        } else {
+            self.compute_filtered_indices()
+        });
+        let mut cache = self.lock_cache();
+        cache.key = Some(key);
+        cache.indices = Arc::clone(&indices);
+        indices
+    }
+
+    fn compute_filtered_indices(&self) -> Vec<usize> {
+        let quick = self.filter.trim().to_lowercase();
+        let needle = self.search.trim().to_lowercase();
+        let columns: Vec<String> = if needle.is_empty() {
+            Vec::new()
+        } else {
+            self.display_columns()
+                .iter()
+                .map(|column| column.to_lowercase())
+                .collect()
+        };
+        let filters: Vec<PreparedFilter<'_>> = self
+            .filters
+            .iter()
+            .map(|filter| PreparedFilter {
+                field_lower: filter.field.to_lowercase(),
+                value: &filter.value,
+                value_lower: filter.value.to_1c_string().to_lowercase(),
+                cmp: filter.cmp,
+            })
             .collect();
+        let mut indices: Vec<usize> = Vec::with_capacity(self.rows.len());
+        for (i, row) in self.rows.iter().enumerate() {
+            if row_matches_prepared(row, &quick, &filters, &needle, &columns) {
+                indices.push(i);
+            }
+        }
         if let Some(sort) = &self.sort {
-            // `sort_by` is stable: equal keys keep their original order.
+            // Resolve the sort column once per row instead of recomputing it
+            // inside every comparison. `sort_by` is stable: equal keys keep
+            // their original order.
+            let field_lower = sort.field.to_lowercase();
+            let keys: Vec<Option<Value>> = self
+                .rows
+                .iter()
+                .map(|row| column_value_lower(row, &field_lower))
+                .collect();
             indices.sort_by(|&a, &b| {
-                let ord = compare_rows(&self.rows[a], &self.rows[b], &sort.field);
+                let ord = compare_options(keys[a].as_ref(), keys[b].as_ref());
                 if sort.ascending {
                     ord
                 } else {
@@ -1092,34 +1288,10 @@ impl ListForm {
 
     /// Rows in display order (after filters, search and sort).
     pub fn visible_rows(&self) -> Vec<&ListRow> {
-        self.filtered_rows()
-            .into_iter()
-            .map(|i| &self.rows[i])
+        self.filtered_indices()
+            .iter()
+            .map(|&i| &self.rows[i])
             .collect()
-    }
-
-    fn row_matches(&self, row: &ListRow) -> bool {
-        // Legacy quick filter: substring across key/date/description.
-        let quick = self.filter.trim().to_lowercase();
-        if !quick.is_empty()
-            && !(row.key.to_lowercase().contains(&quick)
-                || row.date.to_lowercase().contains(&quick)
-                || row.description.to_lowercase().contains(&quick))
-        {
-            return false;
-        }
-        if !self.filters.iter().all(|f| filter_matches(row, f)) {
-            return false;
-        }
-        let needle = self.search.trim().to_lowercase();
-        if needle.is_empty() {
-            return true;
-        }
-        self.display_columns().iter().any(|column| {
-            column_value(row, column)
-                .map(|v| v.to_1c_string().to_lowercase().contains(&needle))
-                .unwrap_or(false)
-        })
     }
 
     /// Column data paths of the list table (deduplicated), or the standard
@@ -1290,6 +1462,7 @@ impl RegisterListForm {
                 filters: Vec::new(),
                 search: String::new(),
                 sort: None,
+                cache: Mutex::new(FilterCache::default()),
             },
         };
         form.refresh(db);
@@ -1403,6 +1576,11 @@ impl RegisterListForm {
         self.list.filtered_rows()
     }
 
+    /// Shared cached row indices (see [`ListForm::filtered_indices`]).
+    pub fn filtered_indices(&self) -> Arc<Vec<usize>> {
+        self.list.filtered_indices()
+    }
+
     pub fn visible_rows(&self) -> Vec<&ListRow> {
         self.list.visible_rows()
     }
@@ -1424,12 +1602,11 @@ impl RegisterListForm {
     }
 }
 
-/// Value of a list column by metadata name (case-insensitive). Standard
-/// identity columns are always available; other names come from the row's
-/// attribute map.
-fn column_value(row: &ListRow, field: &str) -> Option<Value> {
-    let lower = field.to_lowercase();
-    let standard = match lower.as_str() {
+/// Value of a list column by metadata name (case-insensitive), with the field
+/// name already lowercased. Standard identity columns are always available;
+/// other names come from the row's attribute map.
+fn column_value_lower(row: &ListRow, lower: &str) -> Option<Value> {
+    let standard = match lower {
         "код" | "code" | "key" | "номер" | "number" => Some(Value::String(row.key.clone())),
         "наименование" | "description" | "комментарий" | "comment" => {
             Some(Value::String(row.description.clone()))
@@ -1454,26 +1631,157 @@ fn values_equal(a: &Value, b: &Value) -> bool {
     }
 }
 
-fn filter_matches(row: &ListRow, filter: &ListFilter) -> bool {
-    let Some(actual) = column_value(row, &filter.field) else {
+/// A structured filter with its case-folded field/value prepared once per
+/// filtering pass instead of once per row.
+struct PreparedFilter<'a> {
+    field_lower: String,
+    value: &'a Value,
+    value_lower: String,
+    cmp: CompareOp,
+}
+
+fn filter_matches_prepared(row: &ListRow, filter: &PreparedFilter<'_>) -> bool {
+    let Some(actual) = column_value_lower(row, &filter.field_lower) else {
         return false;
     };
     match filter.cmp {
-        CompareOp::Eq => values_equal(&actual, &filter.value),
-        CompareOp::NotEq => !values_equal(&actual, &filter.value),
+        CompareOp::Eq => values_equal(&actual, filter.value),
+        CompareOp::NotEq => !values_equal(&actual, filter.value),
         CompareOp::Contains => actual
             .to_1c_string()
             .to_lowercase()
-            .contains(&filter.value.to_1c_string().to_lowercase()),
+            .contains(&filter.value_lower),
     }
 }
 
-fn compare_rows(a: &ListRow, b: &ListRow, field: &str) -> Ordering {
-    match (column_value(a, field), column_value(b, field)) {
-        (Some(x), Some(y)) => compare_values(&x, &y),
+fn row_matches_prepared(
+    row: &ListRow,
+    quick: &str,
+    filters: &[PreparedFilter<'_>],
+    needle: &str,
+    columns_lower: &[String],
+) -> bool {
+    // Legacy quick filter: substring across key/date/description.
+    if !quick.is_empty()
+        && !(row.key.to_lowercase().contains(quick)
+            || row.date.to_lowercase().contains(quick)
+            || row.description.to_lowercase().contains(quick))
+    {
+        return false;
+    }
+    if !filters.is_empty() && !filters.iter().all(|f| filter_matches_prepared(row, f)) {
+        return false;
+    }
+    if needle.is_empty() {
+        return true;
+    }
+    columns_lower.iter().any(|column| {
+        column_value_lower(row, column)
+            .map(|v| v.to_1c_string().to_lowercase().contains(needle))
+            .unwrap_or(false)
+    })
+}
+
+fn compare_options(a: Option<&Value>, b: Option<&Value>) -> Ordering {
+    match (a, b) {
+        (Some(x), Some(y)) => compare_values(x, y),
         (Some(_), None) => Ordering::Less,
         (None, Some(_)) => Ordering::Greater,
         (None, None) => Ordering::Equal,
+    }
+}
+
+const HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
+
+#[inline]
+fn hash_u64(hash: &mut u64, value: u64) {
+    *hash ^= value;
+    *hash = hash.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    *hash ^= *hash >> 32;
+}
+
+#[inline]
+fn hash_bytes(hash: &mut u64, bytes: &[u8]) {
+    hash_u64(hash, bytes.len() as u64);
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(chunk);
+        hash_u64(hash, u64::from_le_bytes(word));
+    }
+    let remainder = chunks.remainder();
+    if !remainder.is_empty() {
+        let mut word = [0u8; 8];
+        word[..remainder.len()].copy_from_slice(remainder);
+        hash_u64(hash, u64::from_le_bytes(word));
+    }
+}
+
+fn hash_value(hash: &mut u64, value: &Value) {
+    match value {
+        Value::Undefined => hash_u64(hash, 0),
+        Value::Null => hash_u64(hash, 1),
+        Value::Bool(b) => hash_u64(hash, 2 + *b as u64),
+        Value::Number(n) => {
+            hash_u64(hash, 4);
+            hash_u64(hash, n.to_bits());
+        }
+        Value::String(s) => {
+            hash_u64(hash, 5);
+            hash_bytes(hash, s.as_bytes());
+        }
+        Value::Date(s) => {
+            hash_u64(hash, 6);
+            hash_bytes(hash, s.as_bytes());
+        }
+        Value::Ref(r) => {
+            hash_u64(hash, 7);
+            hash_bytes(hash, r.object.as_bytes());
+            hash_bytes(hash, r.key.as_bytes());
+        }
+        Value::Array(items) => {
+            hash_u64(hash, 8);
+            hash_u64(hash, items.len() as u64);
+            for item in items {
+                hash_value(hash, item);
+            }
+        }
+        Value::Structure(map) => {
+            hash_u64(hash, 9);
+            hash_u64(hash, map.len() as u64);
+            for (key, item) in map {
+                hash_bytes(hash, key.as_bytes());
+                hash_value(hash, item);
+            }
+        }
+        Value::Map(pairs) => {
+            hash_u64(hash, 10);
+            hash_u64(hash, pairs.len() as u64);
+            for (key, item) in pairs {
+                hash_value(hash, key);
+                hash_value(hash, item);
+            }
+        }
+        Value::Query(id) => hash_u64(hash, 11 + *id as u64 * 32),
+        Value::QueryResult(id) => hash_u64(hash, 12 + *id as u64 * 32),
+        Value::QuerySelection(id) => hash_u64(hash, 13 + *id as u64 * 32),
+        Value::CatalogsRoot => hash_u64(hash, 14),
+        Value::DocumentsRoot => hash_u64(hash, 15),
+        Value::CatalogManager(name) => {
+            hash_u64(hash, 16);
+            hash_bytes(hash, name.as_bytes());
+        }
+        Value::DocumentManager(name) => {
+            hash_u64(hash, 17);
+            hash_bytes(hash, name.as_bytes());
+        }
+        Value::CatalogObject(id) => hash_u64(hash, 18 + *id as u64 * 32),
+        Value::DocumentObject(id) => hash_u64(hash, 19 + *id as u64 * 32),
+        Value::TabularSection(id) => hash_u64(hash, 20 + *id as u64 * 32),
+        Value::TabularRow(id) => hash_u64(hash, 21 + *id as u64 * 32),
+        Value::ValueTable(id) => hash_u64(hash, 22 + *id as u64 * 32),
+        Value::ValueTableColumns(id) => hash_u64(hash, 23 + *id as u64 * 32),
+        Value::ValueTableRow(id) => hash_u64(hash, 24 + *id as u64 * 32),
     }
 }
 
@@ -2963,5 +3271,169 @@ mod tests {
         form.clear_filters();
         form.set_sort("Количество", false);
         assert_eq!(form.selected_key(), Some(key.as_str()));
+    }
+
+    #[test]
+    fn list_filtered_cache_reuses_result_until_inputs_change() {
+        let mut db = demo_db();
+        add_catalog_items(&mut db, &["Яблоко", "Банан", "Яблочный сок"]);
+        let mut list = ListForm::open(&db, "Номенклатура").unwrap();
+
+        // Identity view: one allocation, then the same shared vector.
+        let first = list.filtered_indices();
+        assert_eq!(*first, vec![0, 1, 2]);
+        let second = list.filtered_indices();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(list.filtered_rows(), vec![0, 1, 2]);
+
+        // Direct mutation of `search` (as the GUI does) invalidates.
+        list.search = "банан".into();
+        let searched = list.filtered_indices();
+        assert!(!Arc::ptr_eq(&second, &searched));
+        assert_eq!(*searched, vec![1]);
+        let repeated = list.filtered_indices();
+        assert!(Arc::ptr_eq(&searched, &repeated));
+
+        // Direct mutation of the legacy quick filter.
+        list.search.clear();
+        list.filter = "000000002".into();
+        let quick = list.filtered_indices();
+        assert_eq!(*quick, vec![1]);
+        assert!(Arc::ptr_eq(&quick, &list.filtered_indices()));
+        list.filter.clear();
+        assert_eq!(list.filtered_rows(), vec![0, 1, 2]);
+
+        // Direct mutation of `sort`.
+        list.sort = Some(ListSort {
+            field: "Наименование".into(),
+            ascending: false,
+        });
+        let sorted = list.filtered_indices();
+        assert_eq!(*sorted, vec![2, 0, 1]);
+        assert!(Arc::ptr_eq(&sorted, &list.filtered_indices()));
+        list.sort.as_mut().unwrap().ascending = true;
+        assert_eq!(list.filtered_rows(), vec![1, 0, 2]);
+
+        // Structured filters (via API and direct vec mutation).
+        list.clear_sort();
+        list.add_filter(
+            "Наименование",
+            Value::String("ябло".into()),
+            CompareOp::Contains,
+        );
+        assert_eq!(list.filtered_rows(), vec![0, 2]);
+        assert_eq!(list.filtered_rows(), vec![0, 2]);
+        list.filters.clear();
+        assert_eq!(list.filtered_rows(), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn list_filtered_cache_tracks_direct_row_mutations() {
+        let mut db = demo_db();
+        add_catalog_items(&mut db, &["Яблоко", "Банан"]);
+        let mut list = ListForm::open(&db, "Номенклатура").unwrap();
+
+        list.add_filter("ПометкаУдаления", Value::Bool(true), CompareOp::Eq);
+        assert!(list.filtered_rows().is_empty());
+        assert!(list.filtered_indices().is_empty());
+
+        // Direct mutation of `rows[i].marked` invalidates the cache.
+        list.rows[0].marked = true;
+        assert_eq!(list.filtered_rows(), vec![0]);
+        let marked_cache = list.filtered_indices();
+        assert!(Arc::ptr_eq(&marked_cache, &list.filtered_indices()));
+        list.rows[0].marked = false;
+        assert!(list.filtered_rows().is_empty());
+
+        // Direct mutation of description / key is visible to search.
+        list.clear_filters();
+        list.search = "банан".into();
+        assert_eq!(list.filtered_rows(), vec![1]);
+        list.rows[0].description = "Банан".into();
+        assert_eq!(list.filtered_rows(), vec![0, 1]);
+        list.rows[0].description = "Яблоко".into();
+        list.search = "000000099".into();
+        list.rows[1].key = "000000099".into();
+        assert_eq!(list.filtered_rows(), vec![1]);
+        list.rows[0].key = "000000099".into();
+        assert_eq!(list.filtered_rows(), vec![0, 1]);
+
+        // Direct mutation of the row's attribute map is visible to filters.
+        list.search.clear();
+        list.add_filter("Цена", Value::Number(5.0), CompareOp::Eq);
+        assert!(list.filtered_rows().is_empty());
+        list.rows[1]
+            .values
+            .insert("Цена".into(), Value::Number(5.0));
+        assert_eq!(list.filtered_rows(), vec![1]);
+    }
+
+    #[test]
+    fn list_filtered_cache_tracks_rows_added_removed_cleared_and_refreshed() {
+        let mut db = demo_db();
+        add_catalog_items(&mut db, &["Яблоко", "Банан"]);
+        let mut list = ListForm::open(&db, "Номенклатура").unwrap();
+
+        let base = list.filtered_indices();
+        assert_eq!(*base, vec![0, 1]);
+
+        let mut extra = list.rows[0].clone();
+        extra.key = "000000003".into();
+        extra.description = "Вишня".into();
+        list.rows.push(extra);
+        list.search = "вишня".into();
+        assert_eq!(list.filtered_rows(), vec![2]);
+        list.search.clear();
+        assert_eq!(list.filtered_rows(), vec![0, 1, 2]);
+
+        list.rows.pop();
+        assert_eq!(list.filtered_rows(), vec![0, 1]);
+        list.rows.clear();
+        assert!(list.filtered_rows().is_empty());
+        assert!(!Arc::ptr_eq(&base, &list.filtered_indices()));
+
+        // Refresh from the database rebuilds the cache for the new rows.
+        add_catalog_items(&mut db, &["Яблоко", "Банан", "Вишня"]);
+        list.refresh(&db);
+        assert_eq!(list.filtered_rows(), vec![0, 1, 2, 3, 4]);
+        list.set_search("000000004");
+        assert_eq!(list.filtered_rows(), vec![3]);
+    }
+
+    #[test]
+    fn register_list_filtered_indices_cache_tracks_changes() {
+        let mut db = register_db();
+        let nom = db
+            .create_catalog_item("Номенклатура", "", "Демо-товар")
+            .unwrap();
+        post_order(&mut db, "10.01.2026 10:00:00", &nom, 1.0);
+        post_order(&mut db, "11.01.2026 10:00:00", &nom, 2.0);
+        let mut form = RegisterListForm::open(&db, "ОстаткиТоваров").unwrap();
+
+        let first = form.filtered_indices();
+        assert_eq!(*first, vec![0, 1]);
+        assert!(Arc::ptr_eq(&first, &form.filtered_indices()));
+
+        form.set_search("11.01.2026");
+        assert_eq!(form.filtered_rows(), vec![1]);
+        assert_eq!(form.filtered_rows(), vec![1]);
+
+        form.set_search("");
+        form.set_sort("Количество", false);
+        assert_eq!(form.filtered_rows(), vec![1, 0]);
+
+        // A refreshed register list reflects newly posted movements.
+        post_order(&mut db, "12.01.2026 10:00:00", &nom, 3.0);
+        form.refresh(&db);
+        form.clear_sort();
+        assert_eq!(form.filtered_rows(), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn list_forms_are_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<ListForm>();
+        assert_send_sync::<RegisterListForm>();
+        assert_send_sync::<ChoiceForm>();
     }
 }

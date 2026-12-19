@@ -12,6 +12,7 @@ pub mod check;
 pub mod diff;
 pub mod editor;
 pub mod model;
+pub mod obj_editor;
 pub mod project;
 
 pub use check::{check_model, check_model_to_string, has_errors, CheckIssue, CheckSeverity};

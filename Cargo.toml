@@ -4,6 +4,43 @@ version = "0.1.0"
 edition = "2021"
 description = "remove-1c: independent Rust project compatible with 1C:Enterprise 8.3 configurations/formats; not a clone, personal use only"
 license = "MIT OR Apache-2.0"
+autobins = false
+
+[[bin]]
+name = "clone1c-rust"
+path = "src/main.rs"
+
+[[bin]]
+name = "cd1config"
+path = "src/bin/cd1config.rs"
+
+[[bin]]
+name = "cd1info"
+path = "src/bin/cd1info.rs"
+
+[[bin]]
+name = "cd1write"
+path = "src/bin/cd1write.rs"
+
+[[bin]]
+name = "dt_info"
+path = "src/bin/dt_info.rs"
+
+[[bin]]
+name = "gui"
+path = "src/bin/gui.rs"
+
+[[bin]]
+name = "load_demo"
+path = "src/bin/load_demo.rs"
+
+[[bin]]
+name = "loop_check"
+path = "src/bin/loop_check.rs"
+
+[[bin]]
+name = "meta_info"
+path = "src/bin/meta_info.rs"
 
 [dependencies]
 eframe = "0.38.1"

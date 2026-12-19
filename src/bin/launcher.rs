@@ -351,6 +351,50 @@ impl Launcher {
             },
         );
 
+        // Title-bar press-drag and resize handles (a drag cancels egui's click
+        // event, so this must run on press; the list stays clickable).
+        let pressed = ctx.input(|i| i.pointer.primary_pressed());
+        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        if pressed {
+            if let Some(pt) = pointer {
+                use egui::{ResizeDirection as RD, ViewportCommand as VC};
+                let (x0, y0, r0, b0) = (x, y, x + rect.width(), y + rect.height());
+                let e = 5.0;
+                let (dl, dr, dt, db) = (pt.x - x0, r0 - pt.x, pt.y - y0, b0 - pt.y);
+                if !maximized {
+                    let dir = if dl >= 0.0 && dt >= 0.0 && dl <= e && dt <= e {
+                        Some(RD::NorthWest)
+                    } else if dr >= 0.0 && dt >= 0.0 && dr <= e && dt <= e {
+                        Some(RD::NorthEast)
+                    } else if dl >= 0.0 && db >= 0.0 && dl <= e && db <= e {
+                        Some(RD::SouthWest)
+                    } else if dr >= 0.0 && db >= 0.0 && dr <= e && db <= e {
+                        Some(RD::SouthEast)
+                    } else if dl >= 0.0 && dl <= e {
+                        Some(RD::West)
+                    } else if dr >= 0.0 && dr <= e {
+                        Some(RD::East)
+                    } else if dt >= 0.0 && dt <= e {
+                        Some(RD::North)
+                    } else if db >= 0.0 && db <= e {
+                        Some(RD::South)
+                    } else {
+                        None
+                    };
+                    if let Some(d) = dir {
+                        ctx.send_viewport_cmd(VC::BeginResize(d));
+                    }
+                }
+                if title_rect.contains(pt) && !close_rect.contains(pt) && self.dialog.is_none() && dl > e && dr > e && dt > e {
+                    if ctx.input(|i| i.pointer.button_double_clicked(egui::PointerButton::Primary)) {
+                        ctx.send_viewport_cmd(VC::Maximized(!maximized));
+                    } else {
+                        ctx.send_viewport_cmd(VC::StartDrag);
+                    }
+                }
+            }
+        }
+
         if clicked {
             if let Some(pt) = pointer {
                 if close_rect.contains(pt) && self.dialog.is_none() {
@@ -358,9 +402,6 @@ impl Launcher {
                         launch: None,
                         exit: true,
                     };
-                }
-                if title_rect.contains(pt) && !close_rect.contains(pt) && self.dialog.is_none() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
             }
         }
