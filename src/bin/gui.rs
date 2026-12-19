@@ -15,6 +15,8 @@ use clone1c_rust::designer::model::{
 };
 use clone1c_rust::designer::project::{default_recent_path, Project, RecentProjects};
 use clone1c_rust::forms::{ElementKind, FormModel, ItemForm, RegisterListForm};
+use clone1c_rust::lang::debug_session::{DebugEvent, DebugSession};
+use clone1c_rust::lang::DebugCommand;
 use clone1c_rust::meta::config_edit::rewrite_configuration_in_file;
 use clone1c_rust::meta::{Attribute, AttributeRole, Configuration, FormKind, MetadataObject, ObjectKind, TypeDef};
 use clone1c_rust::query::constructor::QueryConstructor;
@@ -1723,6 +1725,15 @@ struct App {
     query_order_input: String,
     query_output: String,
     query_error: String,
+    /// Debugger window (F3): module source, breakpoints, active session.
+    debug_window_open: bool,
+    debug_source: String,
+    debug_breakpoints: String,
+    debug_session: Option<DebugSession>,
+    debug_paused: bool,
+    debug_status: String,
+    debug_locals: String,
+    debug_result: String,
 }
 
 impl Default for App {
@@ -1862,6 +1873,14 @@ impl Default for App {
             query_order_input: String::new(),
             query_output: String::new(),
             query_error: String::new(),
+            debug_window_open: false,
+            debug_source: "Перем А;\nА = 1;\nА = А + 1;\nСообщить(А);".to_string(),
+            debug_breakpoints: "3".to_string(),
+            debug_session: None,
+            debug_paused: false,
+            debug_status: "Не запущен".to_string(),
+            debug_locals: String::new(),
+            debug_result: String::new(),
         };
         // Optional startup project: CLONE1C_PROJECT=<path> opens a saved
         // configurator project (designer mode only).
@@ -7110,6 +7129,146 @@ fn draw_delete_confirm(&mut self, p: &egui::Painter, base: egui::Pos2, w: f32, h
         }
     }
 
+    fn debug_send(&mut self, command: DebugCommand) {
+        if let Some(session) = &self.debug_session {
+            session.send_command(command);
+            self.debug_paused = false;
+        }
+    }
+
+    /// Overlay window of the interactive debugger (toggled with F3).
+    fn draw_debug_window(&mut self, ctx: &egui::Context) {
+        let mut events = Vec::new();
+        if let Some(session) = &self.debug_session {
+            while let Some(event) = session.try_recv() {
+                events.push(event);
+            }
+        }
+        for event in events {
+            match event {
+                DebugEvent::Paused { pause, locals } => {
+                    self.debug_paused = true;
+                    let stack: Vec<String> = pause
+                        .stack
+                        .iter()
+                        .map(|f| {
+                            format!(
+                                "{}:{}",
+                                f.routine.clone().unwrap_or_else(|| "<модуль>".into()),
+                                f.line
+                            )
+                        })
+                        .collect();
+                    self.debug_status = format!(
+                        "Пауза: строка {} ({:?}), стек: {}",
+                        pause.position.line,
+                        pause.reason,
+                        stack.join(" > ")
+                    );
+                    let mut lines: Vec<String> = locals
+                        .iter()
+                        .map(|(k, v)| format!("{} = {}", k, v.to_1c_string()))
+                        .collect();
+                    lines.sort();
+                    self.debug_locals = lines.join("\n");
+                }
+                DebugEvent::Finished(result) => {
+                    self.debug_paused = false;
+                    self.debug_session = None;
+                    match result {
+                        Ok(run) => {
+                            self.debug_status = "Завершено".to_string();
+                            self.debug_result = format!("{:?}", run);
+                        }
+                        Err(e) => {
+                            self.debug_status = format!("Ошибка: {}", e);
+                        }
+                    }
+                }
+            }
+        }
+        if !self.debug_window_open {
+            return;
+        }
+        let mut open = self.debug_window_open;
+        egui::Window::new("Отладчик")
+            .open(&mut open)
+            .default_width(560.0)
+            .show(ctx, |ui| {
+                ui.label("Модуль:");
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.debug_source)
+                        .desired_rows(6)
+                        .code_editor(),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("Breakpoint строки:");
+                    ui.text_edit_singleline(&mut self.debug_breakpoints);
+                    if ui.button("Запустить").clicked() {
+                        let breakpoints: Vec<(usize, Option<String>)> = self
+                            .debug_breakpoints
+                            .split(|c: char| c == ',' || c.is_whitespace())
+                            .filter_map(|s| s.trim().parse::<usize>().ok())
+                            .map(|line| (line, None))
+                            .collect();
+                        match DebugSession::spawn(&self.debug_source, breakpoints) {
+                            Ok(session) => {
+                                self.debug_session = Some(session);
+                                self.debug_paused = false;
+                                self.debug_status = "Запущен".to_string();
+                                self.debug_locals.clear();
+                                self.debug_result.clear();
+                            }
+                            Err(e) => self.debug_status = format!("Ошибка запуска: {}", e),
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(self.debug_paused, egui::Button::new("Продолжить"))
+                        .clicked()
+                    {
+                        self.debug_send(DebugCommand::Continue);
+                    }
+                    if ui
+                        .add_enabled(self.debug_paused, egui::Button::new("Шаг"))
+                        .clicked()
+                    {
+                        self.debug_send(DebugCommand::StepInto);
+                    }
+                    if ui
+                        .add_enabled(self.debug_paused, egui::Button::new("Через"))
+                        .clicked()
+                    {
+                        self.debug_send(DebugCommand::StepOver);
+                    }
+                    if ui
+                        .add_enabled(self.debug_paused, egui::Button::new("Выйти"))
+                        .clicked()
+                    {
+                        self.debug_send(DebugCommand::StepOut);
+                    }
+                    if ui
+                        .add_enabled(self.debug_session.is_some(), egui::Button::new("Стоп"))
+                        .clicked()
+                    {
+                        self.debug_send(DebugCommand::Stop);
+                    }
+                });
+                ui.label(&self.debug_status);
+                ui.label("Локальные переменные:");
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.debug_locals)
+                        .desired_rows(4)
+                        .interactive(false),
+                );
+                if !self.debug_result.is_empty() {
+                    ui.label(format!("Результат: {}", self.debug_result));
+                }
+            });
+        self.debug_window_open = open;
+    }
+
     /// Overlay window of the visual query constructor (toggled with F2).
     fn draw_query_constructor(&mut self, ctx: &egui::Context) {
         if !self.query_window_open {
@@ -7652,6 +7811,9 @@ impl eframe::App for App {
         if ctx.input(|i| i.key_pressed(egui::Key::F2)) {
             self.query_window_open = !self.query_window_open;
         }
+        if ctx.input(|i| i.key_pressed(egui::Key::F3)) {
+            self.debug_window_open = !self.debug_window_open;
+        }
         // "Еще" menu is a modal overlay: while open, underlying clicks are
         // suppressed and the wheel scrolls the menu content instead.
         let menu_open = self.menu.is_some();
@@ -7699,6 +7861,7 @@ impl eframe::App for App {
         }
 
         self.draw_query_constructor(&ctx);
+        self.draw_debug_window(&ctx);
         if self.mode_designer {
             self.draw_designer(&p, rect, &ctx, pointer, clicked, now);
             return;

@@ -10,6 +10,7 @@ pub mod ast;
 pub mod parser;
 pub mod check;
 pub mod debug;
+pub mod debug_session;
 pub mod interp;
 
 #[cfg(test)]
