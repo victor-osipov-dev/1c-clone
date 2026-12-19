@@ -96,14 +96,14 @@
 
 - [x] Headless-сервер с базовым HTTP API (8792)
 - [~] Кластер, аутентификация, сеансы, права (права `meta::rights`, сеансы `core::sessions`; кластер и парольная аутентификация — дальше)
-- [~] COM-соединение, внешние источники данных (схема `meta::external`: источник/тип подключения/таблицы/поля; строки `query::external` и запросы через СКД; живая загрузка CSV-файла и CSV по HTTP (`ExternalTableData::load_csv`/`load_http_csv`) с типами по метаданным; ODBC-провайдер через `odbc32.dll` на Windows (`ExternalTableData::load_odbc`, диагностика `SQLGetDiagRecW`; проверен реальным Microsoft Access Text Driver 64-bit: `#[ignore]`-тест `odbc_text_driver_reads_csv` читает CSV+schema.ini с DSN-less connection string — локально проходит); остальные внешние провайдеры — CSV/HTTP
+- [~] COM-соединение, внешние источники данных (схема `meta::external`: источник/тип подключения/таблицы/поля; строки `query::external` и запросы через СКД; живая загрузка CSV-файла и CSV по HTTP (`ExternalTableData::load_csv`/`load_http_csv`) с типами по метаданным; COM-мост `query::com`: 32-битный PowerShell COM automation (`create_com_object`, `connect_1c_file_base` через `V83.COMConnector` и `Query/Execute/Select`), скрипты UTF-8 с BOM; локально проверено создание COM-объектов (`Scripting.Dictionary`) и установленного `V83.COMConnector`, но `Connect` к файловой базе в этом окружении падает с `TYPE_E_LIBNOTREGISTERED` (регистрация typelib установленной 1С требует ремонта/прав); ODBC-провайдер через `odbc32.dll` на Windows (`ExternalTableData::load_odbc`, проверен реальным Microsoft Access Text Driver 64-bit `#[ignore]`-тестом `odbc_text_driver_reads_csv`); внешние CSV/HTTP-провайдеры
 - [~] Расширения конфигурации (модель `meta::extension`: добавление объектов и правка/переопределение модулей, реквизитов, ТЧ, форм; формат файла и применение к базе — дальше)
 - [~] Отчёты и печатные формы (отчёт = СКД + печатный шаблон: области, параметры, повтор строк — `report`; редактор/сохранение шаблонов — дальше)
 - [~] Упаковка под другие ОС (кроссплатформенные `scripts/package.ps1` и `scripts/package.sh` собирают `dist/clone1c-<version>-<platform>.tar.gz` с релизными бинарями; CI `ci-package` в `.github/workflows/package.yml` запускается на push в `main` и проверяет `cargo test --lib`, `cargo test --bin gui` и упаковку на ubuntu/macos/windows; локально проверены создание архива в Windows и синтаксис shell-скрипта; результат GitHub CI подтверждён: run 50463740635 (head bde185f) — success на ubuntu/macos/windows, включая тесты и сборку архива)
 
 ## Проверка
 
-- [x] Юнит-тесты `cargo test --lib` (482+ на момент обновления; сейчас 677 + 1 ignored ODBC Text Driver тест)
+- [x] Юнит-тесты `cargo test --lib` (482+ на момент обновления; сейчас 679 + 2 ignored: ODBC Text Driver и COM-подключение к 1С)
 - [x] Сквозная проверка цикла `loop_check` (проект → применение → предприятие → запись/проведение → сохранение → перезагрузка)
 - [x] Скриншот-проверки GUI против измеренных экранов
 - [x] Проверка записанной базы настоящей 1С на VM (`DumpIB`)

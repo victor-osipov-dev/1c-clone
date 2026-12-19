@@ -45,6 +45,7 @@ mod parser;
 mod exec;
 pub mod dcs;
 pub mod builder;
+pub mod com;
 pub mod constructor;
 pub mod external;
 
