@@ -1774,14 +1774,32 @@ struct App {
 impl Default for App {
     fn default() -> Self {
         let (today_y, today_m, _) = today_ymd();
-        // Data source: optional CLONE1C_BASE=1CD path loads real base and does
-        // not seed; otherwise demo Session, seeded only when CLONE1C_SEED is set.
+        // Data source: optional CLONE1C_BASE=1CD/.dt path loads a real base and
+        // does not seed; otherwise demo Session, seeded only when CLONE1C_SEED is set.
+        let designer_mode =
+            std::env::var("CLONE1C_MODE").ok().as_deref() == Some("designer");
         let base_path = std::env::var("CLONE1C_BASE")
             .ok()
+            .or_else(|| std::env::var("CLONE1C_DT").ok())
             .filter(|p| !p.trim().is_empty());
         let mut loaded_base = false;
         let mut session = if let Some(p) = base_path {
-            match Session::open_base(Path::new(p.trim())) {
+            let path = Path::new(p.trim());
+            let is_dt = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("dt"))
+                .unwrap_or(false);
+            let result = if is_dt {
+                if designer_mode {
+                    Session::open_dt_config(path)
+                } else {
+                    Session::open_dt(path)
+                }
+            } else {
+                Session::open_base(path)
+            };
+            match result {
                 Ok(s) => {
                     loaded_base = true;
                     s
@@ -1796,8 +1814,6 @@ impl Default for App {
         };
         // CLONE1C_PROJECT in enterprise mode: apply the saved project's
         // configuration to the session (designer mode opens it later).
-        let designer_mode =
-            std::env::var("CLONE1C_MODE").ok().as_deref() == Some("designer");
         let mut applied_project = false;
         if !designer_mode {
             if let Some(p) = std::env::var("CLONE1C_PROJECT")
@@ -2698,9 +2714,12 @@ impl App {
         let kinds = [
             ObjectKind::Catalog,
             ObjectKind::Document,
+            ObjectKind::DocumentJournal,
             ObjectKind::Enumeration,
             ObjectKind::AccumulationRegister,
             ObjectKind::InformationRegister,
+            ObjectKind::BusinessProcess,
+            ObjectKind::Task,
             ObjectKind::Report,
             ObjectKind::DataProcessor,
             ObjectKind::Constant,

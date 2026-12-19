@@ -325,6 +325,81 @@ impl InformationRegisterDef {
     }
 }
 
+/// Metadata object of a kind not represented by the editable collections
+/// above (enumerations, constants, reports, document journals, business
+/// processes, tasks, ...), preserved verbatim through model round-trips.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreservedObject {
+    pub kind: ObjectKind,
+    pub name: String,
+    pub synonym: String,
+    /// Canonical V8 text of the full `meta::MetadataObject`.
+    pub raw: String,
+}
+
+impl PreservedObject {
+    fn from_meta(object: &meta::MetadataObject) -> Option<Self> {
+        let value = meta::extension::object_to_v8(object);
+        Some(PreservedObject {
+            kind: object.kind.clone(),
+            name: object.name.clone(),
+            synonym: object.synonym.clone(),
+            raw: meta::v8text::write(&value),
+        })
+    }
+
+    fn to_meta(&self) -> Option<meta::MetadataObject> {
+        let value = meta::v8text::parse(&self.raw).ok()?;
+        meta::extension::object_from_v8(&value).ok()
+    }
+
+    fn from_raw_line(hex_text: &str, line: usize) -> Result<Self, String> {
+        let bytes = decode_hex(hex_text)
+            .map_err(|e| line_error(line, format!("preserved object: {}", e)))?;
+        let raw = String::from_utf8(bytes)
+            .map_err(|e| line_error(line, format!("preserved object utf8: {}", e)))?;
+        let value = meta::v8text::parse(&raw)
+            .map_err(|e| line_error(line, format!("preserved object V8: {}", e)))?;
+        let object = meta::extension::object_from_v8(&value)
+            .map_err(|e| line_error(line, format!("preserved object: {}", e)))?;
+        Ok(PreservedObject {
+            kind: object.kind,
+            name: object.name,
+            synonym: object.synonym,
+            raw,
+        })
+    }
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{:02x}", byte);
+    }
+    out
+}
+
+fn decode_hex(text: &str) -> Result<Vec<u8>, String> {
+    if text.len() % 2 != 0 {
+        return Err("odd hex length".into());
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let nibble = |b: u8| -> Result<u8, String> {
+        match b {
+            b'0'..=b'9' => Ok(b - b'0'),
+            b'a'..=b'f' => Ok(b - b'a' + 10),
+            b'A'..=b'F' => Ok(b - b'A' + 10),
+            _ => Err(format!("invalid hex digit '{}'", b as char)),
+        }
+    };
+    for pair in bytes.chunks_exact(2) {
+        out.push((nibble(pair[0])? << 4) | nibble(pair[1])?);
+    }
+    Ok(out)
+}
+
 /// Editable configuration: name, synonym and the object collections.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConfigModel {
@@ -334,6 +409,13 @@ pub struct ConfigModel {
     pub documents: Vec<DocumentDef>,
     pub accumulation_registers: Vec<AccumulationRegisterDef>,
     pub information_registers: Vec<InformationRegisterDef>,
+    /// Objects of other kinds kept verbatim so loading/modifying an accounting
+    /// configuration does not drop enumerations, constants, reports, etc.
+    pub preserved_objects: Vec<PreservedObject>,
+    /// Original metadata snapshots of the modeled objects (catalogs,
+    /// documents, registers) used to keep form layouts/modules and other
+    /// non-modeled fields across import/export.
+    pub source_objects: Vec<PreservedObject>,
 }
 
 /// Which object an attribute-editing call addresses.
@@ -1512,7 +1594,11 @@ impl ConfigModel {
                 .collect();
             let forms = object.forms.iter().map(form_from_meta).collect();
             match object.kind {
-                ObjectKind::Catalog => model.catalogs.push(CatalogDef {
+                ObjectKind::Catalog => {
+                    if let Some(p) = PreservedObject::from_meta(object) {
+                        model.source_objects.push(p);
+                    }
+                    model.catalogs.push(CatalogDef {
                     name: object.name.clone(),
                     synonym: object.synonym.clone(),
                     module: object.module.clone(),
@@ -1520,8 +1606,13 @@ impl ConfigModel {
                     tabular_sections,
                     forms,
                     code_length: object.number_length as usize,
-                }),
-                ObjectKind::Document => model.documents.push(DocumentDef {
+                    });
+                }
+                ObjectKind::Document => {
+                    if let Some(p) = PreservedObject::from_meta(object) {
+                        model.source_objects.push(p);
+                    }
+                    model.documents.push(DocumentDef {
                     name: object.name.clone(),
                     synonym: object.synonym.clone(),
                     module: object.module.clone(),
@@ -1533,8 +1624,12 @@ impl ConfigModel {
                     number_auto: object.number_auto,
                     // `meta::MetadataObject` has no numbering periodicity.
                     number_periodicity: NumberPeriodicity::NonPeriodic,
-                }),
+                    });
+                }
                 ObjectKind::AccumulationRegister => {
+                    if let Some(p) = PreservedObject::from_meta(object) {
+                        model.source_objects.push(p);
+                    }
                     let (dimensions, resources) = register_fields_from_meta(&object.attributes);
                     model.accumulation_registers.push(AccumulationRegisterDef {
                         name: object.name.clone(),
@@ -1547,6 +1642,9 @@ impl ConfigModel {
                     });
                 }
                 ObjectKind::InformationRegister => {
+                    if let Some(p) = PreservedObject::from_meta(object) {
+                        model.source_objects.push(p);
+                    }
                     let (dimensions, resources) = register_fields_from_meta(&object.attributes);
                     model.information_registers.push(InformationRegisterDef {
                         name: object.name.clone(),
@@ -1556,7 +1654,11 @@ impl ConfigModel {
                         resources,
                     });
                 }
-                _ => {}
+                _ => {
+                    if let Some(preserved) = PreservedObject::from_meta(object) {
+                        model.preserved_objects.push(preserved);
+                    }
+                }
             }
         }
         model
@@ -1579,7 +1681,18 @@ impl ConfigModel {
     /// [`FormKind::Other`] is mapped to the closest standard kind by name.
     pub fn to_configuration(&self) -> meta::Configuration {
         let mut objects = Vec::with_capacity(self.catalogs.len() + self.documents.len());
+        let sources: Vec<meta::MetadataObject> = self
+            .source_objects
+            .iter()
+            .filter_map(|p| p.to_meta())
+            .collect();
+        let source_for = |kind: &ObjectKind, name: &str| -> Option<&meta::MetadataObject> {
+            sources
+                .iter()
+                .find(|o| &o.kind == kind && o.name.eq_ignore_ascii_case(name))
+        };
         for catalog in &self.catalogs {
+            let source = source_for(&ObjectKind::Catalog, &catalog.name);
             objects.push(meta::MetadataObject {
                 name: catalog.name.clone(),
                 synonym: catalog.synonym.clone(),
@@ -1590,7 +1703,7 @@ impl ConfigModel {
                     .iter()
                     .map(tabular_to_meta)
                     .collect(),
-                forms: catalog.forms.iter().map(form_to_meta).collect(),
+                forms: merge_forms(source, &catalog.forms),
                 module: catalog.module.clone(),
                 posting: false,
                 number_length: catalog.code_length as u32,
@@ -1599,6 +1712,7 @@ impl ConfigModel {
             });
         }
         for document in &self.documents {
+            let source = source_for(&ObjectKind::Document, &document.name);
             objects.push(meta::MetadataObject {
                 name: document.name.clone(),
                 synonym: document.synonym.clone(),
@@ -1609,7 +1723,7 @@ impl ConfigModel {
                     .iter()
                     .map(tabular_to_meta)
                     .collect(),
-                forms: document.forms.iter().map(form_to_meta).collect(),
+                forms: merge_forms(source, &document.forms),
                 module: document.module.clone(),
                 posting: document.posting,
                 number_length: document.number_length as u32,
@@ -1618,14 +1732,17 @@ impl ConfigModel {
             });
         }
         for register in &self.accumulation_registers {
+            let source = source_for(&ObjectKind::AccumulationRegister, &register.name);
             objects.push(meta::MetadataObject {
                 name: register.name.clone(),
                 synonym: register.synonym.clone(),
                 kind: ObjectKind::AccumulationRegister,
                 attributes: register_attributes_to_meta(&register.dimensions, &register.resources),
-                tabular_sections: Vec::new(),
-                forms: Vec::new(),
-                module: String::new(),
+                tabular_sections: source
+                    .map(|s| s.tabular_sections.clone())
+                    .unwrap_or_default(),
+                forms: source.map(|s| s.forms.clone()).unwrap_or_default(),
+                module: source.map(|s| s.module.clone()).unwrap_or_default(),
                 posting: false,
                 number_length: 0,
                 number_auto: false,
@@ -1634,19 +1751,27 @@ impl ConfigModel {
             });
         }
         for register in &self.information_registers {
+            let source = source_for(&ObjectKind::InformationRegister, &register.name);
             objects.push(meta::MetadataObject {
                 name: register.name.clone(),
                 synonym: register.synonym.clone(),
                 kind: ObjectKind::InformationRegister,
                 attributes: register_attributes_to_meta(&register.dimensions, &register.resources),
-                tabular_sections: Vec::new(),
-                forms: Vec::new(),
-                module: String::new(),
+                tabular_sections: source
+                    .map(|s| s.tabular_sections.clone())
+                    .unwrap_or_default(),
+                forms: source.map(|s| s.forms.clone()).unwrap_or_default(),
+                module: source.map(|s| s.module.clone()).unwrap_or_default(),
                 posting: false,
                 number_length: 0,
                 number_auto: false,
                 periodic: register.periodic,
             });
+        }
+        for preserved in &self.preserved_objects {
+            if let Some(object) = preserved.to_meta() {
+                objects.push(object);
+            }
         }
         meta::Configuration {
             name: self.name.clone(),
@@ -1707,6 +1832,15 @@ impl ConfigModel {
         }
         for register in &self.information_registers {
             write_information_register(&mut out, register);
+        }
+        for source in &self.source_objects {
+            out.push_str(&format!("source {}\n", encode_hex(source.raw.as_bytes())));
+        }
+        for preserved in &self.preserved_objects {
+            out.push_str(&format!(
+                "preserved {}\n",
+                encode_hex(preserved.raw.as_bytes())
+            ));
         }
         out
     }
@@ -1880,6 +2014,38 @@ fn form_from_meta(form: &meta::FormMeta) -> FormDef {
         module: String::new(),
         elements: Vec::new(),
     }
+}
+
+/// Merge model forms with their original metadata: unchanged imported forms
+/// keep their full layout/events/module, edited modules update both the form
+/// and its parsed layout module, new forms convert from the model.
+fn merge_forms(
+    source: Option<&meta::MetadataObject>,
+    forms: &[FormDef],
+) -> Vec<meta::FormMeta> {
+    forms
+        .iter()
+        .map(|form| {
+            if let Some(original) = source.and_then(|s| {
+                s.forms
+                    .iter()
+                    .find(|f| f.name.eq_ignore_ascii_case(&form.name))
+            }) {
+                if form.module.is_empty() && form.elements.is_empty() {
+                    return original.clone();
+                }
+                let mut merged = original.clone();
+                merged.module = form.module.clone();
+                merged.kind = form_kind_to_meta(&form.kind);
+                if let Some(layout) = &mut merged.layout {
+                    layout.module = form.module.clone();
+                }
+                merged
+            } else {
+                form_to_meta(form)
+            }
+        })
+        .collect()
 }
 
 fn form_to_meta(form: &FormDef) -> meta::FormMeta {
@@ -2349,6 +2515,16 @@ impl Parser {
                 self.model.name = unescape(value, line)?;
             }
             "synonym" => self.set_synonym(value, line)?,
+            "source" => {
+                let source = PreservedObject::from_raw_line(value.trim(), line)?;
+                self.model.source_objects.push(source);
+                self.ctx = Ctx::Root;
+            }
+            "preserved" => {
+                let preserved = PreservedObject::from_raw_line(value.trim(), line)?;
+                self.model.preserved_objects.push(preserved);
+                self.ctx = Ctx::Root;
+            }
             "catalog" => self.push_object(value, line, true)?,
             "document" => self.push_object(value, line, false)?,
             "accumulation_register" => self.push_register(value, line, true)?,
@@ -3070,6 +3246,72 @@ mod tests {
     use super::*;
     use crate::meta::demo::demo_configuration;
 
+    #[test]
+    fn preserved_objects_round_trip_through_model_text_and_configuration() {
+        use crate::meta::{Configuration, FormKind, FormMeta, MetadataObject, ObjectKind};
+        let empty = |kind: ObjectKind, name: &str, synonym: &str| MetadataObject {
+            name: name.into(),
+            synonym: synonym.into(),
+            kind,
+            attributes: Vec::new(),
+            tabular_sections: Vec::new(),
+            forms: Vec::new(),
+            module: String::new(),
+            posting: false,
+            number_length: 0,
+            number_auto: false,
+            periodic: false,
+        };
+        let layout = crate::meta::form_layout::FormLayout {
+            elements: vec![crate::meta::form_layout::FormLayoutElement {
+                tag: 29,
+                name: "Кнопка".into(),
+                geometry: Some((1.0, 2.0, 3.0, 4.0)),
+                parent: None,
+            }],
+            events: Vec::new(),
+            module: "Процедура Тест()\nКонецПроцедуры".into(),
+        };
+        let mut enum_obj = empty(ObjectKind::Enumeration, "СтавкиНДС", "Ставки НДС");
+        enum_obj.forms.push(FormMeta {
+            name: "ФормаЭлемента".into(),
+            kind: FormKind::Item,
+            module: "Процедура Тест()\nКонецПроцедуры".into(),
+            layout: Some(layout),
+        });
+        let config = Configuration {
+            name: "Бухгалтерия".into(),
+            synonym: "Бухгалтерия".into(),
+            version: "3.0".into(),
+            objects: vec![
+                empty(ObjectKind::Catalog, "Валюты", "Валюты"),
+                enum_obj,
+                empty(ObjectKind::Report, "Оборотка", "Оборотка"),
+            ],
+            subsystems: Vec::new(),
+        };
+        let model = ConfigModel::from_configuration(&config);
+        assert_eq!(model.catalogs.len(), 1);
+        assert_eq!(model.preserved_objects.len(), 2);
+        let back = model.to_configuration();
+        assert_eq!(back.object("СтавкиНДС").unwrap().kind, ObjectKind::Enumeration);
+        assert_eq!(
+            back.object("СтавкиНДС").unwrap().forms[0].module,
+            "Процедура Тест()\nКонецПроцедуры"
+        );
+        let layout = back.object("СтавкиНДС").unwrap().forms[0]
+            .layout
+            .as_ref()
+            .expect("layout preserved");
+        assert_eq!(layout.elements.len(), 1);
+        assert_eq!(layout.elements[0].geometry, Some((1.0, 2.0, 3.0, 4.0)));
+        assert_eq!(back.object("Оборотка").unwrap().kind, ObjectKind::Report);
+        let text = model.save_to_str();
+        let parsed = ConfigModel::load_from_str(&text).expect("parse preserved model");
+        assert_eq!(parsed, model);
+        assert_eq!(parsed.preserved_objects.len(), 2);
+    }
+
     fn sample_model() -> ConfigModel {
         let mut model = ConfigModel::new("Клон 1С", "Клон 1С");
         model.add_catalog("Номенклатура", "Номенклатура").unwrap();
@@ -3452,8 +3694,12 @@ mod tests {
         let model = ConfigModel::from_configuration(&demo_configuration());
         let config = model.to_configuration();
         assert_eq!(config.name, "Клон 1С");
-        // catalog, document and the demo accumulation register
-        assert_eq!(config.objects.len(), 3);
+        // catalog, document, the demo accumulation register and the preserved report
+        assert_eq!(config.objects.len(), 4);
+        assert_eq!(
+            config.object("РасчетСтоимостиЗаказа").map(|o| &o.kind),
+            Some(&ObjectKind::Report)
+        );
         let register = config.object("ОстаткиТоваров").unwrap();
         assert_eq!(register.kind, ObjectKind::AccumulationRegister);
         assert_eq!(register.attributes.len(), 2);
@@ -3494,8 +3740,12 @@ mod tests {
         let restored = ConfigModel::from_configuration(&original).to_configuration();
         assert_eq!(restored.name, original.name);
         assert_eq!(restored.synonym, original.synonym);
-        // Registers are modeled now; the report is still dropped.
-        assert_eq!(restored.objects.len(), 3);
+        // Registers are modeled; the report is preserved verbatim.
+        assert_eq!(restored.objects.len(), 4);
+        assert_eq!(
+            restored.object("РасчетСтоимостиЗаказа").unwrap().kind,
+            ObjectKind::Report
+        );
         assert_eq!(
             restored.object("ОстаткиТоваров").unwrap().kind,
             ObjectKind::AccumulationRegister
@@ -4610,8 +4860,11 @@ mod tests {
 
     #[test]
     fn registers_round_trip_through_meta_configuration() {
-        let model = ConfigModel::from_configuration(&demo_configuration());
-        let restored = ConfigModel::from_configuration(&model.to_configuration());
+        let mut model = ConfigModel::from_configuration(&demo_configuration());
+        let mut restored = ConfigModel::from_configuration(&model.to_configuration());
+        // Source snapshots reflect exact original lengths; compare the editable model.
+        model.source_objects.clear();
+        restored.source_objects.clear();
         assert_eq!(restored, model);
     }
 }

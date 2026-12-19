@@ -263,6 +263,24 @@ impl Session {
         Ok(session)
     }
 
+    /// Loads a `.dt` infobase dump (data included) into a session.
+    pub fn open_dt(path: &Path) -> Result<Session, String> {
+        let mut file = std::fs::File::open(path)
+            .map_err(|e| format!("{}: {}", path.display(), e))?;
+        let (_config, db, _tables) = crate::meta::loader::load_dt_database(&mut file)?;
+        Ok(Session::with_db(db))
+    }
+
+    /// Loads only the configuration metadata of a `.dt` infobase dump (no
+    /// table rows). Used by the configurator to open large accounting dumps
+    /// quickly.
+    pub fn open_dt_config(path: &Path) -> Result<Session, String> {
+        let mut file = std::fs::File::open(path)
+            .map_err(|e| format!("{}: {}", path.display(), e))?;
+        let plans = crate::meta::loader::load_dt_plans(&mut file)?;
+        Ok(Session::with_db(Db::new(plans.config)))
+    }
+
     /// Source infobase file this session was opened from, if any.
     pub fn source_base(&self) -> Option<&Path> {
         self.source_base.as_deref()

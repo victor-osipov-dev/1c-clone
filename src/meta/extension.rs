@@ -601,11 +601,123 @@ fn form_to_v8(form: &FormMeta) -> V8Value {
         crate::meta::FormKind::Item => "Item",
         crate::meta::FormKind::Choice => "Choice",
     };
+    let layout = form
+        .layout
+        .as_ref()
+        .map(layout_to_v8)
+        .unwrap_or_else(|| v8_atom(""));
     V8Value::List(vec![
         v8_str(&form.name),
         v8_atom(kind),
         v8_str(&form.module),
+        layout,
     ])
+}
+
+fn layout_to_v8(layout: &crate::meta::form_layout::FormLayout) -> V8Value {
+    let elements = layout
+        .elements
+        .iter()
+        .map(|e| {
+            let geometry = match e.geometry {
+                Some((x, y, w, h)) => V8Value::List(vec![
+                    v8_atom(x),
+                    v8_atom(y),
+                    v8_atom(w),
+                    v8_atom(h),
+                ]),
+                None => v8_atom(""),
+            };
+            let parent = match e.parent {
+                Some(p) => v8_atom(p),
+                None => v8_atom(""),
+            };
+            V8Value::List(vec![
+                v8_atom(e.tag),
+                v8_str(&e.name),
+                geometry,
+                parent,
+            ])
+        })
+        .collect();
+    let events = layout
+        .events
+        .iter()
+        .map(|ev| V8Value::List(vec![v8_str(&ev.event), v8_str(&ev.handler_guid)]))
+        .collect();
+    V8Value::List(vec![
+        V8Value::List(elements),
+        V8Value::List(events),
+        v8_str(&layout.module),
+    ])
+}
+
+fn layout_from_v8(
+    value: &V8Value,
+) -> Result<Option<crate::meta::form_layout::FormLayout>, ExtensionError> {
+    if matches!(value, V8Value::Atom(text) if text.is_empty()) {
+        return Ok(None);
+    }
+    let list = as_list(value)?;
+    if list.len() < 3 {
+        return Err(ExtensionError::InvalidFormat("short form layout".into()));
+    }
+    let mut elements = Vec::new();
+    for item in as_list(&list[0])? {
+        let fields = as_list(item)?;
+        if fields.len() < 4 {
+            return Err(ExtensionError::InvalidFormat("short layout element".into()));
+        }
+        let tag = as_text(&fields[0])?
+            .parse::<i64>()
+            .map_err(|_| ExtensionError::InvalidFormat("bad layout tag".into()))?;
+        let name = as_text(&fields[1])?;
+        let geometry = match &fields[2] {
+            V8Value::Atom(s) if s.is_empty() => None,
+            other => {
+                let g = as_list(other)?;
+                if g.len() < 4 {
+                    return Err(ExtensionError::InvalidFormat("short geometry".into()));
+                }
+                let num = |v: &V8Value| -> Result<f64, ExtensionError> {
+                    as_text(v)?
+                        .parse::<f64>()
+                        .map_err(|_| ExtensionError::InvalidFormat("bad geometry number".into()))
+                };
+                Some((num(&g[0])?, num(&g[1])?, num(&g[2])?, num(&g[3])?))
+            }
+        };
+        let parent = match &fields[3] {
+            V8Value::Atom(s) if s.is_empty() => None,
+            other => Some(
+                as_text(other)?
+                    .parse::<usize>()
+                    .map_err(|_| ExtensionError::InvalidFormat("bad layout parent".into()))?,
+            ),
+        };
+        elements.push(crate::meta::form_layout::FormLayoutElement {
+            tag,
+            name,
+            geometry,
+            parent,
+        });
+    }
+    let mut events = Vec::new();
+    for item in as_list(&list[1])? {
+        let fields = as_list(item)?;
+        if fields.len() < 2 {
+            return Err(ExtensionError::InvalidFormat("short layout event".into()));
+        }
+        events.push(crate::meta::form_layout::FormEventBinding {
+            event: as_text(&fields[0])?,
+            handler_guid: as_text(&fields[1])?,
+        });
+    }
+    Ok(Some(crate::meta::form_layout::FormLayout {
+        elements,
+        events,
+        module: as_text(&list[2])?,
+    }))
 }
 
 fn form_from_v8(value: &V8Value) -> Result<FormMeta, ExtensionError> {
@@ -624,15 +736,19 @@ fn form_from_v8(value: &V8Value) -> Result<FormMeta, ExtensionError> {
             )))
         }
     };
+    let layout = match list.get(3) {
+        Some(value) => layout_from_v8(value)?,
+        None => None,
+    };
     Ok(FormMeta {
         name: as_text(&list[0])?,
         kind,
         module: as_text(&list[2])?,
-        layout: None,
+        layout,
     })
 }
 
-fn object_to_v8(object: &MetadataObject) -> V8Value {
+pub(crate) fn object_to_v8(object: &MetadataObject) -> V8Value {
     V8Value::List(vec![
         v8_atom(kind_name(&object.kind)),
         v8_str(&object.name),
@@ -648,7 +764,7 @@ fn object_to_v8(object: &MetadataObject) -> V8Value {
     ])
 }
 
-fn object_from_v8(value: &V8Value) -> Result<MetadataObject, ExtensionError> {
+pub(crate) fn object_from_v8(value: &V8Value) -> Result<MetadataObject, ExtensionError> {
     let list = as_list(value)?;
     if list.len() < 11 {
         return Err(ExtensionError::InvalidFormat("short object".into()));
