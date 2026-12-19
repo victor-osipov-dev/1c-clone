@@ -319,6 +319,153 @@ fn main() {
                             None => println!("    config guid: none"),
                         }
                     }
+                    let missing_regs: Vec<&clone1c_rust::meta::MetadataObject> = config
+                        .objects
+                        .iter()
+                        .filter(|o| {
+                            matches!(
+                                o.kind,
+                                ObjectKind::AccumulationRegister
+                                    | ObjectKind::InformationRegister
+                                    | ObjectKind::Constant
+                            ) && !planned_objects.contains(o.name.as_str())
+                        })
+                        .collect();
+                    println!(
+                        "register/constant objects without a plan: {}",
+                        missing_regs.len()
+                    );
+                    for o in missing_regs.iter() {
+                        let prefix = match o.kind {
+                            ObjectKind::InformationRegister => "InfoRg",
+                            ObjectKind::AccumulationRegister => "AccumRg",
+                            ObjectKind::Constant => "Const",
+                            _ => "?",
+                        };
+                        let guids: Vec<&clone1c_rust::meta::loader::ConfigObjectGuid> = plans
+                            .config_guids
+                            .iter()
+                            .filter(|g| g.object_name == o.name)
+                            .collect();
+                        let map = plans.mappings.iter().find(|m| m.name == o.name);
+                        println!(
+                            "  {:?} {} attrs={} mappings={} guids={}",
+                            o.kind,
+                            o.name,
+                            o.attributes.len(),
+                            map.is_some(),
+                            guids.len()
+                        );
+                        for g in &guids {
+                            let hit = plans.db_names.iter().find(|e| {
+                                e.name.eq_ignore_ascii_case(prefix)
+                                    && (e.guid.eq_ignore_ascii_case(&g.object_guid)
+                                        || e.guid.eq_ignore_ascii_case(&g.type_guid)
+                                        || e.guid.eq_ignore_ascii_case(&g.file_guid))
+                            });
+                            let any_hit: Vec<_> = plans
+                                .db_names
+                                .iter()
+                                .filter(|e| {
+                                    e.guid.eq_ignore_ascii_case(&g.object_guid)
+                                        || e.guid.eq_ignore_ascii_case(&g.type_guid)
+                                        || e.guid.eq_ignore_ascii_case(&g.file_guid)
+                                })
+                                .map(|e| (e.name.as_str(), e.id))
+                                .collect();
+                            println!(
+                                "    guid obj={} type={} file={} dbname_hit={:?} any={:?}",
+                                g.object_guid,
+                                g.type_guid,
+                                g.file_guid,
+                                hit.map(|e| (e.id, e.guid.as_str())),
+                                any_hit
+                            );
+                        }
+                        if guids.is_empty() {
+                            println!("    (no ConfigObjectGuid entry)");
+                        }
+                    }
+                    println!(
+                        "config_guids total={} names_not_in_config={}",
+                        plans.config_guids.len(),
+                        plans
+                            .config_guids
+                            .iter()
+                            .filter(|g| config.object(&g.object_name).is_none())
+                            .count()
+                    );
+                    let constant_names: Vec<&str> = config
+                        .objects
+                        .iter()
+                        .filter(|o| o.kind == ObjectKind::Constant)
+                        .map(|o| o.name.as_str())
+                        .collect();
+                    println!("config constants: {:?}", constant_names);
+                    for plan in tables.iter().filter(|p| p.kind == ObjectKind::Constant) {
+                        println!("  planned constant {} -> {}", plan.object, plan.table);
+                    }
+                    for prefix in ["InfoRg", "AccumRg", "Const", "DocumentJournal", "BPr", "BPrPoints"] {
+                        let in_db: Vec<_> = plans
+                            .db_names
+                            .iter()
+                            .filter(|e| e.name.starts_with(prefix))
+                            .collect();
+                        let mut db_kinds: BTreeMap<&str, usize> = BTreeMap::new();
+                        for e in &in_db {
+                            *db_kinds.entry(e.name.as_str()).or_default() += 1;
+                        }
+                        let in_schema: Vec<_> = schema
+                            .tables
+                            .iter()
+                            .filter(|t| t.name.starts_with(prefix))
+                            .collect();
+                        let unplanned_schema: Vec<_> = in_schema
+                            .iter()
+                            .filter(|t| !planned.contains(t.name.as_str()))
+                            .collect();
+                        println!(
+                            "prefix {} db_names={} kinds={:?} schema={} unplanned_schema={}",
+                            prefix,
+                            in_db.len(),
+                            db_kinds,
+                            in_schema.len(),
+                            unplanned_schema.len()
+                        );
+                        for t in unplanned_schema.iter().take(6) {
+                            let id = t.name.trim_start_matches(prefix);
+                            let entries: Vec<_> = in_db
+                                .iter()
+                                .filter(|e| e.id.to_string() == id)
+                                .collect();
+                            println!(
+                                "  unplanned schema {} fields={} dbmatches={:?}",
+                                t.name,
+                                t.fields.len(),
+                                entries
+                                    .iter()
+                                    .map(|e| (e.name.as_str(), e.id, e.guid.as_str()))
+                                    .collect::<Vec<_>>()
+                            );
+                            for e in &entries {
+                                for g in &plans.config_guids {
+                                    if g.object_guid.eq_ignore_ascii_case(&e.guid)
+                                        || g.type_guid.eq_ignore_ascii_case(&e.guid)
+                                        || g.file_guid.eq_ignore_ascii_case(&e.guid)
+                                    {
+                                        println!(
+                                            "      matches config object {} obj={} type={} kind={:?} planned={}",
+                                            g.object_name,
+                                            g.object_guid,
+                                            g.type_guid,
+                                            config.object(&g.object_name).map(|o| format!("{:?}", o.kind)),
+                                            planned_objects.contains(g.object_name.as_str())
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                     // GUID formats: compare the DBNames entries of the tables
                     // that have no plan with the CONFIG object GUIDs above.
                     let unplanned_ids: HashSet<u32> = schema

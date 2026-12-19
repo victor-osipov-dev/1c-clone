@@ -1881,9 +1881,14 @@ fn build_configuration_from_files(
         let mapping = mappings
             .iter()
             .find(|m| m.object_guid.eq_ignore_ascii_case(&draft.desc.guid));
-        let kind = mapping
-            .and_then(|m| m.object_kind())
-            .or_else(|| kind_from_header_code(draft.header_code));
+        // If a Params `.si` mapping exists, trust it: an unmodeled mapping
+        // kind (DocumentJournal, BusinessProcess, Task, ...) must be skipped
+        // rather than falling back to a header code that collides with a
+        // modeled kind (which used to create bogus registers/constants).
+        let kind = match mapping {
+            Some(m) => m.object_kind(),
+            None => kind_from_header_code(draft.header_code),
+        };
         let Some(kind) = kind else {
             continue;
         };
@@ -2201,6 +2206,51 @@ pub fn load_dt_plans<R: std::io::Read + std::io::Seek>(
     let build_seconds = started.elapsed().as_secs_f64();
     let started = std::time::Instant::now();
     let config_guids = config_object_guids(&files);
+    // `header_code` fallback is ambiguous without a Params `.si` mapping and
+    // can turn metadata files of unmodeled kinds (DocumentJournal, ...) into
+    // bogus AccumulationRegister/Constant objects. Keep a table-backed object
+    // only when DBNames actually has a table of the expected prefix bound to
+    // one of its GUIDs (descriptor, type or metadata file).
+    if !db_names.is_empty() {
+        let db_keys: std::collections::HashSet<(String, String)> = db_names
+            .iter()
+            .map(|e| {
+                (
+                    e.name.to_ascii_lowercase(),
+                    e.guid.to_ascii_lowercase(),
+                )
+            })
+            .collect();
+        let mut guids_by_name: HashMap<&str, Vec<&str>> = HashMap::new();
+        for g in &config_guids {
+            let entry = guids_by_name.entry(g.object_name.as_str()).or_default();
+            entry.push(g.object_guid.as_str());
+            if !g.type_guid.is_empty() {
+                entry.push(g.type_guid.as_str());
+            }
+            if !g.file_guid.is_empty() {
+                entry.push(g.file_guid.as_str());
+            }
+        }
+        config.objects.retain(|o| {
+            let prefix = match o.kind {
+                ObjectKind::Catalog => "Reference",
+                ObjectKind::Document => "Document",
+                ObjectKind::Enumeration => "Enum",
+                ObjectKind::AccumulationRegister => "AccumRg",
+                ObjectKind::InformationRegister => "InfoRg",
+                ObjectKind::Constant => "Const",
+                _ => return true,
+            };
+            let Some(guids) = guids_by_name.get(o.name.as_str()) else {
+                return true;
+            };
+            let prefix = prefix.to_ascii_lowercase();
+            guids.iter().any(|g| {
+                db_keys.contains(&(prefix.clone(), g.to_ascii_lowercase()))
+            })
+        });
+    }
     let mut guid_to_name: HashMap<String, &str> = HashMap::new();
     for g in &config_guids {
         guid_to_name
@@ -3039,6 +3089,35 @@ mod tests {
         assert_eq!(object.forms.len(), 1);
         assert_eq!(object.forms[0].name, "ФормаЭлемента");
         assert_eq!(object.forms[0].kind, FormKind::Item);
+    }
+
+    #[test]
+    fn unmodeled_mapping_does_not_fall_back_to_header_code() {
+        let object_guid = "11111111-1111-1111-1111-111111111111";
+        let type_guid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+        let object_text = r#"{1,{30,TYPE_GUID,TYPE_GUID,TYPE_GUID,{0,{1,{0,0,OBJECT_GUID},"Процесс",{1,"ru","Процесс"},"",0,0,00000000-0000-0000-0000-000000000000,0}},0,0,0,0,0},0,0,0}"#
+            .replace("TYPE_GUID", type_guid)
+            .replace("OBJECT_GUID", object_guid);
+        let mapping_text =
+            r#"{0,{1,"BusinessProcess.Процесс","Бизнес-процесс",OBJECT_GUID,1,0,"BPr7",7,TYPE_GUID}}"#
+                .replace("OBJECT_GUID", object_guid)
+                .replace("TYPE_GUID", type_guid);
+        let files = vec![ConfigFile {
+            filename: "object".into(),
+            value: parse_v8_json(&object_text).unwrap(),
+            has_config_name: false,
+        }];
+        let mappings = parse_name_mapping("m.si", &parse_v8_json(&mapping_text).unwrap());
+        assert_eq!(mappings.len(), 1);
+        let config = build_configuration_from_files(&files, &mappings, None).unwrap();
+        // Header code 30 alone would mean InformationRegister, but the
+        // unmodeled BusinessProcess mapping must win and skip the object.
+        assert!(config.objects.is_empty());
+
+        // Without a mapping the same file still uses the header-code fallback.
+        let fallback = build_configuration_from_files(&files, &[], None).unwrap();
+        assert_eq!(fallback.objects.len(), 1);
+        assert_eq!(fallback.objects[0].kind, ObjectKind::InformationRegister);
     }
 
     #[test]
