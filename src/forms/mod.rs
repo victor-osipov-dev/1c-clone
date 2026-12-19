@@ -192,6 +192,24 @@ impl FormModel {
                 })
                 .collect();
         }
+        let commands: Vec<FormCommand> = layout
+            .elements
+            .iter()
+            .filter(|e| {
+                e.tag == 29
+                    && (e.name.to_lowercase().starts_with("команда")
+                        || e.name.to_lowercase().starts_with("command"))
+            })
+            .map(|e| FormCommand {
+                name: e.name.clone(),
+                title: e.name.clone(),
+                action: e.name.to_lowercase(),
+                enabled_when: None,
+            })
+            .collect();
+        if !commands.is_empty() {
+            self.commands = commands;
+        }
         if !form.module.is_empty() {
             let _ = self.attach_module(&form.module);
         }

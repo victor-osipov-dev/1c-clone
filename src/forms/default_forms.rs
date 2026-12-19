@@ -677,11 +677,13 @@ mod tests {
     #[test]
     fn configured_form_uses_parsed_layout_geometry_and_events() {
         use crate::meta::form_layout::{FormEventBinding, FormLayout, FormLayoutElement};
-        let module = "Процедура ПриОткрытии(Отказ)\nКонецПроцедуры".to_string();
+        let module =
+            "Процедура ПриОткрытии(Отказ)\nКонецПроцедуры\nПроцедура КомандаПоиск()\nКонецПроцедуры"
+                .to_string();
         let layout = FormLayout {
             elements: vec![FormLayoutElement {
                 tag: 29,
-                name: "Команда1".into(),
+                name: "КомандаПоиск".into(),
                 geometry: None,
             }],
             events: vec![FormEventBinding {
@@ -698,13 +700,21 @@ mod tests {
         }]);
         let model = item_form(&configured);
         assert_eq!(
-            model.layout_geometry.get("Команда1"),
+            model.layout_geometry.get("КомандаПоиск"),
             Some(&(8.0, 8.0, 96.0, 24.0))
         );
         assert!(matches!(
-            model.element("Команда1").map(|e| &e.kind),
+            model.element("КомандаПоиск").map(|e| &e.kind),
             Some(ElementKind::Button)
         ));
+        assert_eq!(
+            model.command("КомандаПоиск").map(|c| c.name.as_str()),
+            Some("КомандаПоиск")
+        );
+        assert_eq!(
+            model.command_handler("КомандаПоиск"),
+            Some("КомандаПоиск")
+        );
         assert_eq!(
             model.events.get("ПриОткрытии").map(String::as_str),
             Some("ПриОткрытии")
@@ -713,7 +723,7 @@ mod tests {
         let rendered = model.render_layout(800.0, 600.0);
         let button = rendered
             .iter()
-            .find(|r| r.name == "Команда1")
+            .find(|r| r.name == "КомандаПоиск")
             .expect("rendered button");
         assert_eq!(
             (button.x, button.y, button.width, button.height),
