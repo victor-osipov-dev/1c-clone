@@ -391,6 +391,8 @@ pub enum FormExtensionError {
     DuplicateElement(String),
     DuplicateCommand(String),
     UnknownElement(String),
+    /// Malformed form extension file payload.
+    InvalidFormat(String),
 }
 
 impl fmt::Display for FormExtensionError {
@@ -407,6 +409,9 @@ impl fmt::Display for FormExtensionError {
             }
             FormExtensionError::UnknownElement(name) => {
                 write!(f, "unknown form element '{}'", name)
+            }
+            FormExtensionError::InvalidFormat(message) => {
+                write!(f, "invalid form extension format: {}", message)
             }
         }
     }
@@ -654,6 +659,279 @@ impl FormExtension {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Form extension V8 text file format
+// ---------------------------------------------------------------------------
+
+use crate::meta::v8text::{self, V8Value};
+use crate::meta::TypeDef;
+
+fn fx_list(value: &V8Value) -> Result<&[V8Value], FormExtensionError> {
+    match value {
+        V8Value::List(items) => Ok(items),
+        _ => Err(FormExtensionError::InvalidFormat("expected list".into())),
+    }
+}
+
+fn fx_text(value: &V8Value) -> Result<String, FormExtensionError> {
+    match value {
+        V8Value::String(text) | V8Value::Atom(text) => Ok(text.clone()),
+        _ => Err(FormExtensionError::InvalidFormat("expected text".into())),
+    }
+}
+
+fn fx_opt(value: &V8Value) -> Result<Option<String>, FormExtensionError> {
+    let text = fx_text(value)?;
+    Ok(if text.is_empty() { None } else { Some(text) })
+}
+
+fn fx_item<'a>(
+    list: &'a [V8Value],
+    index: usize,
+) -> Result<&'a V8Value, FormExtensionError> {
+    list.get(index)
+        .ok_or_else(|| FormExtensionError::InvalidFormat("missing field".into()))
+}
+
+fn fx_type_to_v8(ty: &TypeDef) -> V8Value {
+    match ty {
+        TypeDef::String { length } => {
+            V8Value::List(vec![V8Value::Atom("String".into()), V8Value::Atom(length.to_string())])
+        }
+        TypeDef::Number { length, precision } => V8Value::List(vec![
+            V8Value::Atom("Number".into()),
+            V8Value::Atom(length.to_string()),
+            V8Value::Atom(precision.to_string()),
+        ]),
+        TypeDef::Date => V8Value::List(vec![V8Value::Atom("Date".into())]),
+        TypeDef::Boolean => V8Value::List(vec![V8Value::Atom("Boolean".into())]),
+        TypeDef::Ref { object } => V8Value::List(vec![
+            V8Value::Atom("Ref".into()),
+            V8Value::String(object.clone()),
+        ]),
+        TypeDef::Any => V8Value::List(vec![V8Value::Atom("Any".into())]),
+    }
+}
+
+fn fx_type_from_v8(value: &V8Value) -> Result<TypeDef, FormExtensionError> {
+    let list = fx_list(value)?;
+    let tag = fx_text(fx_item(list, 0)?)?;
+    let num = |i: usize| -> Result<u32, FormExtensionError> {
+        fx_text(fx_item(list, i)?)?
+            .parse::<u32>()
+            .map_err(|_| FormExtensionError::InvalidFormat("bad number".into()))
+    };
+    Ok(match tag.as_str() {
+        "String" => TypeDef::String { length: num(1)? },
+        "Number" => TypeDef::Number { length: num(1)?, precision: num(2)? },
+        "Date" => TypeDef::Date,
+        "Boolean" => TypeDef::Boolean,
+        "Ref" => TypeDef::Ref { object: fx_text(fx_item(list, 1)?)? },
+        "Any" => TypeDef::Any,
+        other => {
+            return Err(FormExtensionError::InvalidFormat(format!(
+                "unknown type {}",
+                other
+            )))
+        }
+    })
+}
+
+fn fx_attribute_to_v8(attribute: &FormAttribute) -> V8Value {
+    V8Value::List(vec![
+        V8Value::String(attribute.name.clone()),
+        V8Value::Atom(if attribute.main { "1" } else { "0" }.into()),
+        attribute
+            .ty
+            .as_ref()
+            .map(fx_type_to_v8)
+            .unwrap_or_else(|| V8Value::Atom(String::new())),
+    ])
+}
+
+fn fx_attribute_from_v8(value: &V8Value) -> Result<FormAttribute, FormExtensionError> {
+    let list = fx_list(value)?;
+    let ty = match fx_item(list, 2)? {
+        V8Value::Atom(text) if text.is_empty() => None,
+        other => Some(fx_type_from_v8(other)?),
+    };
+    Ok(FormAttribute {
+        name: fx_text(fx_item(list, 0)?)?,
+        main: fx_text(fx_item(list, 1)?)? == "1",
+        ty,
+    })
+}
+
+fn fx_element_to_v8(element: &FormElement) -> V8Value {
+    let kind = match element.kind {
+        super::ElementKind::Field => "Field",
+        super::ElementKind::Table => "Table",
+        super::ElementKind::Button => "Button",
+        super::ElementKind::Label => "Label",
+    };
+    V8Value::List(vec![
+        V8Value::String(element.name.clone()),
+        V8Value::Atom(kind.into()),
+        V8Value::String(element.data_path.clone()),
+        V8Value::String(element.title.clone()),
+        V8Value::List(element.children.iter().map(fx_element_to_v8).collect()),
+        V8Value::Atom(if element.visible { "1" } else { "0" }.into()),
+    ])
+}
+
+fn fx_element_from_v8(value: &V8Value) -> Result<FormElement, FormExtensionError> {
+    let list = fx_list(value)?;
+    let kind = match fx_text(fx_item(list, 1)?)?.as_str() {
+        "Field" => super::ElementKind::Field,
+        "Table" => super::ElementKind::Table,
+        "Button" => super::ElementKind::Button,
+        "Label" => super::ElementKind::Label,
+        other => {
+            return Err(FormExtensionError::InvalidFormat(format!(
+                "unknown element kind {}",
+                other
+            )))
+        }
+    };
+    let children = fx_list(fx_item(list, 4)?)?
+        .iter()
+        .map(fx_element_from_v8)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(FormElement {
+        name: fx_text(fx_item(list, 0)?)?,
+        kind,
+        data_path: fx_text(fx_item(list, 2)?)?,
+        title: fx_text(fx_item(list, 3)?)?,
+        children,
+        visible: fx_text(fx_item(list, 5)?)? == "1",
+    })
+}
+
+fn fx_command_to_v8(command: &FormCommand) -> V8Value {
+    V8Value::List(vec![
+        V8Value::String(command.name.clone()),
+        V8Value::String(command.title.clone()),
+        V8Value::String(command.action.clone()),
+        V8Value::String(command.enabled_when.clone().unwrap_or_default()),
+    ])
+}
+
+fn fx_command_from_v8(value: &V8Value) -> Result<FormCommand, FormExtensionError> {
+    let list = fx_list(value)?;
+    Ok(FormCommand {
+        name: fx_text(fx_item(list, 0)?)?,
+        title: fx_text(fx_item(list, 1)?)?,
+        action: fx_text(fx_item(list, 2)?)?,
+        enabled_when: fx_opt(fx_item(list, 3)?)?,
+    })
+}
+
+fn fx_pairs(value: &V8Value) -> Result<Vec<(String, String)>, FormExtensionError> {
+    fx_list(value)?
+        .iter()
+        .map(|pair| {
+            let p = fx_list(pair)?;
+            Ok((fx_text(fx_item(p, 0)?)?, fx_text(fx_item(p, 1)?)?))
+        })
+        .collect()
+}
+
+impl FormExtension {
+    /// Serializes the form extension to a V8 value tree.
+    pub fn to_v8(&self) -> V8Value {
+        V8Value::List(vec![
+            V8Value::Atom("1".into()),
+            V8Value::String(self.name.clone()),
+            V8Value::String(self.form.clone()),
+            V8Value::String(self.title.clone().unwrap_or_default()),
+            V8Value::List(self.added_attributes.iter().map(fx_attribute_to_v8).collect()),
+            V8Value::List(self.added_elements.iter().map(fx_element_to_v8).collect()),
+            V8Value::List(self.added_commands.iter().map(fx_command_to_v8).collect()),
+            V8Value::List(
+                self.event_overrides
+                    .iter()
+                    .map(|(e, h)| V8Value::List(vec![V8Value::String(e.clone()), V8Value::String(h.clone())]))
+                    .collect(),
+            ),
+            V8Value::List(
+                self.element_titles
+                    .iter()
+                    .map(|(n, t)| V8Value::List(vec![V8Value::String(n.clone()), V8Value::String(t.clone())]))
+                    .collect(),
+            ),
+            V8Value::List(
+                self.hidden_elements
+                    .iter()
+                    .map(|n| V8Value::String(n.clone()))
+                    .collect(),
+            ),
+        ])
+    }
+
+    /// Parses a form extension from a V8 value tree.
+    pub fn from_v8(value: &V8Value) -> Result<Self, FormExtensionError> {
+        let list = fx_list(value)?;
+        if fx_text(fx_item(list, 0)?)? != "1" {
+            return Err(FormExtensionError::InvalidFormat(
+                "unsupported form extension version".into(),
+            ));
+        }
+        let added_attributes = fx_list(fx_item(list, 4)?)?
+            .iter()
+            .map(fx_attribute_from_v8)
+            .collect::<Result<Vec<_>, _>>()?;
+        let added_elements = fx_list(fx_item(list, 5)?)?
+            .iter()
+            .map(fx_element_from_v8)
+            .collect::<Result<Vec<_>, _>>()?;
+        let added_commands = fx_list(fx_item(list, 6)?)?
+            .iter()
+            .map(fx_command_from_v8)
+            .collect::<Result<Vec<_>, _>>()?;
+        let hidden_elements = fx_list(fx_item(list, 9)?)?
+            .iter()
+            .map(fx_text)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(FormExtension {
+            name: fx_text(fx_item(list, 1)?)?,
+            form: fx_text(fx_item(list, 2)?)?,
+            title: fx_opt(fx_item(list, 3)?)?,
+            added_attributes,
+            added_elements,
+            added_commands,
+            event_overrides: fx_pairs(fx_item(list, 7)?)?.into_iter().collect(),
+            element_titles: fx_pairs(fx_item(list, 8)?)?.into_iter().collect(),
+            hidden_elements,
+        })
+    }
+
+    /// Serializes the extension to the V8 text file format.
+    pub fn to_file_text(&self) -> String {
+        v8text::write(&self.to_v8())
+    }
+
+    /// Parses an extension from the V8 text file format.
+    pub fn from_file_text(text: &str) -> Result<Self, FormExtensionError> {
+        let value =
+            v8text::parse(text).map_err(|e| FormExtensionError::InvalidFormat(e.to_string()))?;
+        Self::from_v8(&value)
+    }
+
+    /// Saves the extension to `path`.
+    pub fn save_to_file(&self, path: impl AsRef<std::path::Path>) -> Result<(), String> {
+        std::fs::write(path, self.to_file_text()).map_err(|e| e.to_string())
+    }
+
+    /// Loads an extension from `path`.
+    pub fn load_from_file(
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<Self, FormExtensionError> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| FormExtensionError::InvalidFormat(e.to_string()))?;
+        Self::from_file_text(&text)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -668,6 +946,45 @@ mod tests {
 
     fn field(name: &str) -> FormElement {
         FormElement::field(name, name, name)
+    }
+
+    #[test]
+    fn form_extension_file_round_trip() {
+        let mut table = FormElement::field("Таблица", "Таблица", "Таблица");
+        table.kind = crate::forms::ElementKind::Table;
+        table.children.push(field("Колонка"));
+        let extension = FormExtension::new("РасшФормы", "ФормаЭлемента")
+            .with_title("Новый заголовок")
+            .add_attribute(FormAttribute {
+                name: "ДопРеквизит".into(),
+                ty: Some(TypeDef::Number { length: 10, precision: 2 }),
+                main: false,
+            })
+            .add_element(table)
+            .add_command(FormCommand {
+                name: "Команда".into(),
+                title: "Команда".into(),
+                action: "cmd".into(),
+                enabled_when: Some("Истина".into()),
+            })
+            .override_event("ПриОткрытии", "ПриОткрытииРасш")
+            .rename_element("Поле1", "Новое имя")
+            .hide_element("Поле2");
+        let text = extension.to_file_text();
+        let parsed = FormExtension::from_file_text(&text).expect("parse form extension");
+        assert_eq!(format!("{:?}", parsed), format!("{:?}", extension));
+        let path = std::env::temp_dir().join(format!(
+            "clone1c_form_extension_{}.fext",
+            std::process::id()
+        ));
+        extension.save_to_file(&path).unwrap();
+        let loaded = FormExtension::load_from_file(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(format!("{:?}", loaded), format!("{:?}", extension));
+        assert!(matches!(
+            FormExtension::from_file_text("{2}"),
+            Err(FormExtensionError::InvalidFormat(_))
+        ));
     }
 
     #[test]
